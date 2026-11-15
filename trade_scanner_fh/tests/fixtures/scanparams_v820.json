@@ -1,0 +1,1357 @@
+[
+[
+"start_date",
+"<class 'datetime.date'>",
+"datetime.date(2025, 1, 1)"
+],
+[
+"end_date",
+"<class 'datetime.date'>",
+"<factory today>"
+],
+[
+"sma1_enabled",
+"<class 'bool'>",
+"True"
+],
+[
+"sma1_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"sma1_period",
+"<class 'int'>",
+"200"
+],
+[
+"sma2_enabled",
+"<class 'bool'>",
+"True"
+],
+[
+"sma2_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"sma2_period",
+"<class 'int'>",
+"50"
+],
+[
+"sti_enabled",
+"<class 'bool'>",
+"True"
+],
+[
+"sti_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"sti_short_lb",
+"<class 'int'>",
+"7"
+],
+[
+"sti_long_lb",
+"<class 'int'>",
+"65"
+],
+[
+"sti_threshold",
+"<class 'float'>",
+"1.05"
+],
+[
+"dist_high_enabled",
+"<class 'bool'>",
+"True"
+],
+[
+"dist_high_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"dist_high_max_pct",
+"<class 'float'>",
+"5.0"
+],
+[
+"pct_gain_enabled",
+"<class 'bool'>",
+"True"
+],
+[
+"pct_gain_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"pct_gain_min",
+"<class 'float'>",
+"20.0"
+],
+[
+"top_pct_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"top_pct_cutoff",
+"<class 'float'>",
+"10.0"
+],
+[
+"consec_gaps_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_gaps_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_gaps_min",
+"<class 'int'>",
+"2"
+],
+[
+"current_gap_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"current_gap_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"current_gap_min_pct",
+"<class 'float'>",
+"2.0"
+],
+[
+"consec_gaps_down_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_gaps_down_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_gaps_down_min",
+"<class 'int'>",
+"2"
+],
+[
+"max_gap_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"max_gap_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"max_gap_min_pct",
+"<class 'float'>",
+"5.0"
+],
+[
+"max_neg_gap_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"max_neg_gap_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"max_neg_gap_min_pct",
+"<class 'float'>",
+"-5.0"
+],
+[
+"surge_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"surge_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"surge_min_pct",
+"<class 'float'>",
+"40.0"
+],
+[
+"surge_days",
+"<class 'int'>",
+"7"
+],
+[
+"surge_mode",
+"<class 'str'>",
+"'trend'"
+],
+[
+"surge_use_high_low",
+"<class 'bool'>",
+"False"
+],
+[
+"surge_max_drawdown_pct",
+"<class 'float'>",
+"25.0"
+],
+[
+"surge_ignition_vol_mult",
+"<class 'float'>",
+"2.0"
+],
+[
+"surge_ignition_min_pct",
+"<class 'float'>",
+"5.0"
+],
+[
+"adr_enabled",
+"<class 'bool'>",
+"True"
+],
+[
+"adr_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"adr_lookback",
+"<class 'int'>",
+"20"
+],
+[
+"adr_min_pct",
+"<class 'float'>",
+"3.0"
+],
+[
+"adr_dollar_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"adr_dollar_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"adr_dollar_min",
+"<class 'float'>",
+"0.5"
+],
+[
+"adr_stop_multiplier",
+"<class 'float'>",
+"1.0"
+],
+[
+"atr_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"atr_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"atr_period",
+"<class 'int'>",
+"14"
+],
+[
+"atr_min",
+"<class 'float'>",
+"0.5"
+],
+[
+"atr_max",
+"<class 'float'>",
+"999.0"
+],
+[
+"atr_stop_multiplier",
+"<class 'float'>",
+"2.0"
+],
+[
+"bbw_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"bbw_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"bbw_period",
+"<class 'int'>",
+"20"
+],
+[
+"bbw_num_std",
+"<class 'float'>",
+"2.0"
+],
+[
+"bbw_max",
+"<class 'float'>",
+"0.1"
+],
+[
+"atr_ratio_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"atr_ratio_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"atr_short",
+"<class 'int'>",
+"5"
+],
+[
+"atr_long",
+"<class 'int'>",
+"50"
+],
+[
+"atr_max_ratio",
+"<class 'float'>",
+"0.75"
+],
+[
+"hv_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"hv_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"hv_lookback",
+"<class 'int'>",
+"20"
+],
+[
+"hv_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"hv_max",
+"<class 'float'>",
+"300.0"
+],
+[
+"yz_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"yz_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"yz_lookback",
+"<class 'int'>",
+"20"
+],
+[
+"yz_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"yz_max",
+"<class 'float'>",
+"300.0"
+],
+[
+"atr_pct_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"atr_pct_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"atr_pct_period",
+"<class 'int'>",
+"14"
+],
+[
+"atr_pct_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"atr_pct_max",
+"<class 'float'>",
+"50.0"
+],
+[
+"hv_rank_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"hv_rank_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"hv_rank_lookback",
+"<class 'int'>",
+"20"
+],
+[
+"hv_rank_window",
+"<class 'int'>",
+"252"
+],
+[
+"hv_rank_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"hv_rank_max",
+"<class 'float'>",
+"100.0"
+],
+[
+"hv_pct_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"hv_pct_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"hv_pct_lookback",
+"<class 'int'>",
+"20"
+],
+[
+"hv_pct_window",
+"<class 'int'>",
+"252"
+],
+[
+"hv_pct_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"hv_pct_max",
+"<class 'float'>",
+"100.0"
+],
+[
+"price_zscore_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"price_zscore_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"price_zscore_period",
+"<class 'str'>",
+"'1y'"
+],
+[
+"price_zscore_min",
+"<class 'float'>",
+"-5.0"
+],
+[
+"price_zscore_max",
+"<class 'float'>",
+"5.0"
+],
+[
+"beta_calc_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"beta_calc_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"beta_calc_lookback",
+"<class 'int'>",
+"252"
+],
+[
+"beta_calc_frequency",
+"<class 'str'>",
+"'daily'"
+],
+[
+"beta_calc_min",
+"<class 'float'>",
+"-5.0"
+],
+[
+"beta_calc_max",
+"<class 'float'>",
+"10.0"
+],
+[
+"finviz_filters",
+"<class 'dict'>",
+"<factory dict>"
+],
+[
+"vol_dryup_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"vol_dryup_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"vol_dryup_recent",
+"<class 'int'>",
+"10"
+],
+[
+"vol_dryup_prior",
+"<class 'int'>",
+"20"
+],
+[
+"vol_dryup_max_ratio",
+"<class 'float'>",
+"0.7"
+],
+[
+"min_price_enabled",
+"<class 'bool'>",
+"True"
+],
+[
+"min_price_floor",
+"<class 'float'>",
+"10.0"
+],
+[
+"avg_vol_enabled",
+"<class 'bool'>",
+"True"
+],
+[
+"avg_vol_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"avg_vol_lookback",
+"<class 'int'>",
+"20"
+],
+[
+"avg_vol_min",
+"<class 'float'>",
+"200000"
+],
+[
+"dollar_vol_enabled",
+"<class 'bool'>",
+"True"
+],
+[
+"dollar_vol_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"dollar_vol_lookback",
+"<class 'int'>",
+"20"
+],
+[
+"dollar_vol_min",
+"<class 'float'>",
+"5000000"
+],
+[
+"rvol_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"rvol_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"rvol_lookback",
+"<class 'int'>",
+"20"
+],
+[
+"rvol_min",
+"<class 'float'>",
+"1.5"
+],
+[
+"rs_market_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"rs_market_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"rs_market_lookback",
+"<class 'int'>",
+"20"
+],
+[
+"rs_market_scan_window",
+"<class 'bool'>",
+"False"
+],
+[
+"rs_market_min",
+"<class 'float'>",
+"1.0"
+],
+[
+"rs_nasdaq_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"rs_nasdaq_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"rs_nasdaq_lookback",
+"<class 'int'>",
+"20"
+],
+[
+"rs_nasdaq_scan_window",
+"<class 'bool'>",
+"False"
+],
+[
+"rs_nasdaq_min",
+"<class 'float'>",
+"1.0"
+],
+[
+"rs_sector_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"rs_sector_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"rs_sector_lookback",
+"<class 'int'>",
+"20"
+],
+[
+"rs_sector_scan_window",
+"<class 'bool'>",
+"False"
+],
+[
+"rs_sector_min",
+"<class 'float'>",
+"1.0"
+],
+[
+"earnings_dates_only",
+"<class 'bool'>",
+"False"
+],
+[
+"earnings_data_only",
+"<class 'bool'>",
+"False"
+],
+[
+"match_color_tolerance_days",
+"<class 'int'>",
+"1"
+],
+[
+"days_since_earnings_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"days_since_earnings_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"days_since_min",
+"<class 'int'>",
+"0"
+],
+[
+"days_since_max",
+"<class 'int'>",
+"90"
+],
+[
+"days_until_earnings_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"days_until_earnings_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"days_until_min",
+"<class 'int'>",
+"5"
+],
+[
+"days_until_max_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"days_until_max_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"days_until_max",
+"<class 'int'>",
+"0"
+],
+[
+"reported_eps_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"reported_eps_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"reported_eps_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"surprise_eps_dollar_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"surprise_eps_dollar_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"surprise_eps_dollar_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"surprise_eps_pct_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"surprise_eps_pct_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"surprise_eps_pct_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"reported_rev_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"reported_rev_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"reported_rev_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"surprise_rev_dollar_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"surprise_rev_dollar_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"surprise_rev_dollar_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"surprise_rev_pct_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"surprise_rev_pct_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"surprise_rev_pct_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"yoy_eps_pct_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"yoy_eps_pct_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"yoy_eps_pct_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"yoy_rev_pct_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"yoy_rev_pct_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"yoy_rev_pct_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"consec_eps_beats_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_eps_beats_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_eps_beats_min",
+"<class 'int'>",
+"3"
+],
+[
+"consec_eps_beats_threshold_pct",
+"<class 'float'>",
+"0.0"
+],
+[
+"consec_eps_beats_quarter_cap",
+"<class 'int'>",
+"0"
+],
+[
+"consec_eps_beats_selection",
+"<class 'str'>",
+"'longest'"
+],
+[
+"consec_eps_beats_backward_only",
+"<class 'bool'>",
+"True"
+],
+[
+"consec_rev_beats_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_rev_beats_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_rev_beats_min",
+"<class 'int'>",
+"3"
+],
+[
+"consec_rev_beats_threshold_pct",
+"<class 'float'>",
+"0.0"
+],
+[
+"consec_rev_beats_quarter_cap",
+"<class 'int'>",
+"0"
+],
+[
+"consec_rev_beats_selection",
+"<class 'str'>",
+"'longest'"
+],
+[
+"consec_rev_beats_backward_only",
+"<class 'bool'>",
+"True"
+],
+[
+"consec_eps_growth_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_eps_growth_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_eps_growth_min",
+"<class 'int'>",
+"3"
+],
+[
+"consec_eps_growth_threshold_pct",
+"<class 'float'>",
+"0.0"
+],
+[
+"consec_eps_growth_quarter_cap",
+"<class 'int'>",
+"0"
+],
+[
+"consec_eps_growth_selection",
+"<class 'str'>",
+"'longest'"
+],
+[
+"consec_eps_growth_backward_only",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_rev_growth_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_rev_growth_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_rev_growth_min",
+"<class 'int'>",
+"3"
+],
+[
+"consec_rev_growth_threshold_pct",
+"<class 'float'>",
+"0.0"
+],
+[
+"consec_rev_growth_quarter_cap",
+"<class 'int'>",
+"0"
+],
+[
+"consec_rev_growth_selection",
+"<class 'str'>",
+"'longest'"
+],
+[
+"consec_rev_growth_backward_only",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_eps_surp_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_eps_surp_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_eps_surp_min_start_pct",
+"<class 'float'>",
+"0.0"
+],
+[
+"accel_eps_surp_min_step_pct",
+"<class 'float'>",
+"5.0"
+],
+[
+"accel_eps_surp_min_count",
+"<class 'int'>",
+"3"
+],
+[
+"accel_eps_surp_quarter_cap",
+"<class 'int'>",
+"0"
+],
+[
+"accel_eps_surp_selection",
+"<class 'str'>",
+"'longest'"
+],
+[
+"accel_eps_surp_backward_only",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_rev_surp_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_rev_surp_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_rev_surp_min_start_pct",
+"<class 'float'>",
+"0.0"
+],
+[
+"accel_rev_surp_min_step_pct",
+"<class 'float'>",
+"5.0"
+],
+[
+"accel_rev_surp_min_count",
+"<class 'int'>",
+"3"
+],
+[
+"accel_rev_surp_quarter_cap",
+"<class 'int'>",
+"0"
+],
+[
+"accel_rev_surp_selection",
+"<class 'str'>",
+"'longest'"
+],
+[
+"accel_rev_surp_backward_only",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_eps_yoy_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_eps_yoy_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_eps_yoy_min_start_pct",
+"<class 'float'>",
+"0.0"
+],
+[
+"accel_eps_yoy_min_step_pct",
+"<class 'float'>",
+"5.0"
+],
+[
+"accel_eps_yoy_min_count",
+"<class 'int'>",
+"3"
+],
+[
+"accel_eps_yoy_quarter_cap",
+"<class 'int'>",
+"0"
+],
+[
+"accel_eps_yoy_selection",
+"<class 'str'>",
+"'longest'"
+],
+[
+"accel_eps_yoy_backward_only",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_rev_yoy_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_rev_yoy_display_only",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_rev_yoy_min_start_pct",
+"<class 'float'>",
+"0.0"
+],
+[
+"accel_rev_yoy_min_step_pct",
+"<class 'float'>",
+"5.0"
+],
+[
+"accel_rev_yoy_min_count",
+"<class 'int'>",
+"3"
+],
+[
+"accel_rev_yoy_quarter_cap",
+"<class 'int'>",
+"0"
+],
+[
+"accel_rev_yoy_selection",
+"<class 'str'>",
+"'longest'"
+],
+[
+"accel_rev_yoy_backward_only",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_eps_beats_period_avg_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_eps_beats_period_avg_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"consec_eps_beats_period_max_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_eps_beats_period_max_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"consec_rev_beats_period_avg_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_rev_beats_period_avg_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"consec_rev_beats_period_max_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_rev_beats_period_max_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"consec_eps_growth_period_avg_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_eps_growth_period_avg_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"consec_eps_growth_period_max_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_eps_growth_period_max_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"consec_rev_growth_period_avg_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_rev_growth_period_avg_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"consec_rev_growth_period_max_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"consec_rev_growth_period_max_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"accel_eps_surp_period_avg_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_eps_surp_period_avg_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"accel_eps_surp_period_max_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_eps_surp_period_max_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"accel_rev_surp_period_avg_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_rev_surp_period_avg_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"accel_rev_surp_period_max_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_rev_surp_period_max_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"accel_eps_yoy_period_avg_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_eps_yoy_period_avg_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"accel_eps_yoy_period_max_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_eps_yoy_period_max_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"accel_rev_yoy_period_avg_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_rev_yoy_period_avg_min",
+"<class 'float'>",
+"0.0"
+],
+[
+"accel_rev_yoy_period_max_enabled",
+"<class 'bool'>",
+"False"
+],
+[
+"accel_rev_yoy_period_max_min",
+"<class 'float'>",
+"0.0"
+]
+]

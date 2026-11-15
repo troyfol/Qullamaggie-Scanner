@@ -1,0 +1,428 @@
+"""The filter registry: every family, the orderings v8.2.0 used, and the
+generators the scanner and the GUI build themselves from.
+
+Adding a family (v9.0.0 on): write one `FilterSpec` in the group module it
+belongs to, one pure function in `indicators.py`, and tests. Nothing here
+needs editing unless the new family must sit at a specific position: by
+default a new family's panel row goes to the end of its section, its compute
+step and funnel stage after every existing one (before the Period Avg / Max
+stages), and its columns after every non-finviz column.
+
+The pinned lists below exist because v8.2.0 used FIVE different orders —
+panel, `ScanParams` field, per-ticker compute (which fixes the result frame's
+column order), funnel, and results-table column — and a registry that
+re-derived them would move things. They are data, kept in one place.
+"""
+from __future__ import annotations
+
+from datetime import date
+from functools import lru_cache
+from typing import Optional
+
+from . import (
+    earnings_block, earnings_current, earnings_dates, finviz, gaps, quarter_series,
+    relative_strength, trend, volatility, volume,
+)
+from .formatting import _fmt_date
+from .spec import BuildContext, Column, ComputeContext, ExtraField, FilterSpec
+
+# ─────────────────────────────────────────────────────────────────────────
+# The families
+# ─────────────────────────────────────────────────────────────────────────
+
+_GROUP_MODULES = (trend, gaps, volatility, volume, relative_strength,
+                  earnings_dates, earnings_current, quarter_series)
+
+STANDARD_SPECS: tuple = tuple(s for m in _GROUP_MODULES for s in m.SPECS)
+FINVIZ_SPECS: tuple = finviz.field_specs()
+ALL_SPECS: tuple = STANDARD_SPECS + FINVIZ_SPECS
+
+REGISTRY: dict = {s.key: s for s in ALL_SPECS}
+BY_PREFIX: dict = {s.prefix: s for s in STANDARD_SPECS}
+
+if len(REGISTRY) != len(ALL_SPECS):                       # pragma: no cover
+    raise RuntimeError("duplicate filter key in the registry")
+
+
+def get(key: str) -> FilterSpec:
+    return REGISTRY[key]
+
+
+def specs(*, kind: Optional[str] = None, group: Optional[str] = None) -> list:
+    return [s for s in ALL_SPECS
+            if (kind is None or s.kind == kind) and (group is None or s.group == group)]
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Core columns and run-wide fields (no family owns them)
+# ─────────────────────────────────────────────────────────────────────────
+
+CORE_COLUMNS: tuple = (
+    Column("symbol", "Ticker", str),
+    # F2 watchlist diffing: "NEW" when absent from the previous run of the
+    # same (preset, period) key.
+    Column("chg", "Chg", lambda x: str(x) if x else ""),
+    Column("close", "Close", lambda x: f"${x:.2f}"),
+    Column("pct_gain", "% Gain", lambda x: f"{x:.1f}%"),
+    Column("gain_start_date", "Gain Start", _fmt_date),
+    # Post-split-anchored momentum: a DIFFERENT measurement, N/A unless a
+    # split falls inside the scan window.
+    Column("pct_gain_post_split", "% Gain P/S", lambda x: f"{x:.1f}%"),
+    Column("post_split_start_date", "P/S Start", _fmt_date),
+)
+
+RUN_START = ExtraField("start_date", date, date(2025, 1, 1))
+RUN_END = ExtraField("end_date", date, default_factory=date.today)
+FINVIZ_FILTERS = ExtraField("finviz_filters", dict, default_factory=dict)
+EARNINGS_DATES_ONLY = ExtraField("earnings_dates_only", bool, False)
+EARNINGS_DATA_ONLY = ExtraField("earnings_data_only", bool, False)
+MATCH_TOLERANCE = ExtraField("match_color_tolerance_days", int, 1)
+
+_DEFERRED = object()     # FIELD_LAYOUT marker: every family's deferred tail
+
+# ─────────────────────────────────────────────────────────────────────────
+# Pinned v8.2.0 orderings
+# ─────────────────────────────────────────────────────────────────────────
+
+FIELD_LAYOUT: tuple = (
+    RUN_START, RUN_END,
+    "sma1", "sma2", "sti", "dist_high", "pct_gain", "top_pct", "consec_gaps",
+    "current_gap", "consec_gaps_down", "max_gap", "max_neg_gap", "surge", "adr",
+    "adr_dollar", "atr", "bbw", "atr_ratio", "hv", "yz", "atr_pct", "hv_rank",
+    "hv_pct", "price_zscore", "beta_calc",
+    FINVIZ_FILTERS,
+    "vol_dryup", "min_price", "avg_vol", "dollar_vol", "rvol",
+    "rs_market", "rs_nasdaq", "rs_sector",
+    EARNINGS_DATES_ONLY, EARNINGS_DATA_ONLY, MATCH_TOLERANCE,
+    "days_since_er", "days_until_er", "days_until_er_max",
+    "reported_eps", "surprise_eps_dollar", "surprise_eps_pct", "reported_rev",
+    "surprise_rev_dollar", "surprise_rev_pct", "yoy_eps_pct", "yoy_rev_pct",
+    "consec_eps_beats", "consec_rev_beats", "consec_eps_growth",
+    "consec_rev_growth", "accel_eps_surp", "accel_rev_surp", "accel_eps_yoy",
+    "accel_rev_yoy",
+    _DEFERRED,
+)
+
+GROUP_EARNINGS_DATES = "@earnings_dates"
+GROUP_EARNINGS_HISTORY = "@earnings_history"
+
+COMPUTE_ORDER: tuple = (
+    "sma1", "sma2", "sti", "dist_high", "consec_gaps", "consec_gaps_down",
+    "current_gap", "max_gap", "max_neg_gap", "surge", "adr", "adr_dollar", "atr",
+    "bbw", "hv", "yz", "atr_pct", "hv_rank", "hv_pct", "beta_calc",
+    "price_zscore", "atr_ratio", "vol_dryup", "avg_vol", "dollar_vol", "rvol",
+    "rs_market", "rs_nasdaq", "rs_sector",
+    GROUP_EARNINGS_DATES, GROUP_EARNINGS_HISTORY,
+)
+
+STAGE_FINVIZ = "@finviz"
+STAGE_PERIOD_STATS = "@period_stats"
+
+STAGE_ORDER: tuple = (
+    "min_price", "avg_vol", "dollar_vol", "sma1", "sma2", "sti", "dist_high",
+    "pct_gain", "consec_gaps", "consec_gaps_down", "current_gap", "max_gap",
+    "max_neg_gap", "surge", "adr", "adr_dollar", "atr", "bbw", "atr_ratio",
+    STAGE_FINVIZ,
+    "hv", "yz", "atr_pct", "hv_rank", "hv_pct", "price_zscore", "beta_calc",
+    "vol_dryup", "rvol", "rs_market", "rs_nasdaq", "rs_sector",
+    "days_since_er", "days_until_er", "days_until_er_max",
+    "reported_eps", "surprise_eps_dollar", "surprise_eps_pct", "reported_rev",
+    "surprise_rev_dollar", "surprise_rev_pct", "yoy_eps_pct", "yoy_rev_pct",
+    "consec_eps_beats", "consec_rev_beats", "consec_eps_growth",
+    "consec_rev_growth", "accel_eps_surp", "accel_rev_surp", "accel_eps_yoy",
+    "accel_rev_yoy",
+    STAGE_PERIOD_STATS,
+)
+
+COLUMN_ORDER: tuple = (
+    "symbol", "chg", "close", "pct_gain", "gain_start_date",
+    "pct_gain_post_split", "post_split_start_date", "sti", "dist_high_pct",
+    "adr_pct", "adr_dollar", "adr_stop", "atr", "atr_stop", "bbw", "atr_ratio",
+    "hv", "yz_vol", "atr_pct", "hv_rank", "hv_pct", "price_zscore", "beta_calc",
+    "consec_gaps", "up_gap_start_date", "consec_gaps_down",
+    "down_gap_start_date", "current_gap_pct", "max_gap_pct", "max_gap_date",
+    "max_neg_gap_pct", "min_gap_date", "surge_pct", "surge_start_date",
+    "surge_window", "vol_dryup", "rvol", "avg_vol", "dollar_vol", "rs_market",
+    "rs_market_post_split", "rs_nasdaq", "rs_sector", "days_since_er",
+    "days_until_er",
+    "reported_eps", "surprise_eps_dollar", "surprise_eps_pct", "yoy_eps_pct",
+    "reported_rev", "surprise_rev_dollar", "surprise_rev_pct", "yoy_rev_pct",
+    "last_report_date",
+    *(f"consec_{side}_growth{suffix}" for side in ("eps", "rev")
+      for suffix in ("", "_span", "_vals", "_start_date", "_end_date",
+                     "_period_avg", "_period_max")),
+    *(f"{p}{suffix}" for p in ("accel_eps_surp", "accel_rev_surp",
+                               "accel_eps_yoy", "accel_rev_yoy")
+      for suffix in ("_len", "_span", "_vals", "_start_date", "_end_date",
+                     "_period_avg", "_period_max")),
+)
+
+SECTION_ORDER: tuple = (
+    "Trend Filters", "Momentum / Prior Move", "Volatility Contraction",
+    "Volume / Liquidity", "Volatility", "Earnings Filters",
+    "Per-Quarter Earnings (Zacks)", "Consecutive YoY Growth",
+    "Consecutive Accelerating Quarters", "Options", "Finviz Additional",
+)
+
+PANEL_ORDER: tuple = (
+    "sma1", "sma2", "sti", "dist_high", "rs_market", "rs_nasdaq", "rs_sector",
+    "pct_gain", "top_pct", "consec_gaps", "consec_gaps_down", "current_gap",
+    "max_gap", "max_neg_gap", "surge", "adr", "adr_dollar", "atr",
+    "bbw", "atr_ratio",
+    "vol_dryup", "min_price", "avg_vol", "dollar_vol", "rvol",
+    "hv", "yz", "atr_pct", "hv_rank", "hv_pct", "price_zscore",
+    "days_since_er", "days_until_er", "days_until_er_max",
+    "reported_eps", "surprise_eps_dollar", "surprise_eps_pct", "reported_rev",
+    "surprise_rev_dollar", "surprise_rev_pct", "yoy_eps_pct", "yoy_rev_pct",
+    "consec_eps_beats", "consec_rev_beats",
+    "consec_eps_growth", "consec_rev_growth",
+    "accel_eps_surp", "accel_rev_surp", "accel_eps_yoy", "accel_rev_yoy",
+    "beta_calc",
+)
+
+
+def _ordered(pinned: tuple, extra: list) -> list:
+    """`pinned` then any `extra` key not already in it, in declaration order."""
+    seen = set(pinned)
+    return list(pinned) + [k for k in extra if k not in seen]
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# ScanParams
+# ─────────────────────────────────────────────────────────────────────────
+
+def scanparams_fields() -> list:
+    """`[(name, annotation, default, default_factory)]` in v8.2.0 order."""
+    layout = list(FIELD_LAYOUT)
+    pinned = {x for x in layout if isinstance(x, str)}
+    new = [s.key for s in STANDARD_SPECS if s.key not in pinned]
+    i = layout.index(_DEFERRED)
+    layout[i:i] = new
+    out, seen = [], set()
+    for item in layout:
+        if isinstance(item, ExtraField):
+            rows = [(item.name, item.annotation, item.default, item.default_factory)]
+        elif item is _DEFERRED:
+            rows = []
+            for spec in STANDARD_SPECS:
+                rows.extend(spec.deferred())
+        else:
+            rows = REGISTRY[item].own_fields()
+        for name, ann, dflt, fac in rows:
+            if name in seen:
+                raise RuntimeError(f"ScanParams field {name!r} declared twice")
+            seen.add(name)
+            out.append((name, ann, dflt, fac))
+    return out
+
+
+def max_trailing_bars(p) -> int:
+    """How many bars BEFORE start_date any indicator can read (see
+    `ScanParams.max_trailing_bars`). The v8.2.0 classic lookbacks count
+    unconditionally; every other family counts only when it will run."""
+    bars = [1]
+    for spec in STANDARD_SPECS:
+        if spec.trailing is None:
+            continue
+        if spec.trailing_when_live and not spec.is_live(p):
+            continue
+        bars.append(spec.trailing(p))
+    return max(bars)
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Per-ticker compute, funnel stages, display-only flags
+# ─────────────────────────────────────────────────────────────────────────
+
+def compute_family(key: str, ctx: ComputeContext) -> None:
+    """Run one family's compute step if it is live (Filter or Display Only)."""
+    spec = REGISTRY[key]
+    if spec.compute is not None and spec.is_live(ctx.params):
+        spec.compute(ctx)
+
+
+GROUP_COMPUTE: dict = {
+    GROUP_EARNINGS_DATES: earnings_dates.compute_group,
+    GROUP_EARNINGS_HISTORY: earnings_block.compute_group,
+}
+
+
+def compute_group(name: str, ctx: ComputeContext) -> None:
+    """Run a shared compute step (one block that serves several families)."""
+    GROUP_COMPUTE[name](ctx)
+
+
+@lru_cache(maxsize=1)
+def compute_order() -> tuple:
+    pinned = set(COMPUTE_ORDER)
+    new = [s.key for s in STANDARD_SPECS
+           if s.compute is not None and s.key not in pinned]
+    out = list(COMPUTE_ORDER)
+    i = out.index(GROUP_EARNINGS_DATES)
+    out[i:i] = new
+    return tuple(out)
+
+
+def family_stages(key: str, params, bctx: BuildContext) -> list:
+    """`[(stage name, mask fn)]` for one family (empty when it is not
+    filtering)."""
+    spec = REGISTRY[key]
+    if spec.stage_hook is not None:
+        return list(spec.stage_hook(params, bctx))
+    if not spec.checks or not spec.is_filtering(params):
+        return []
+    return [(chk.label(params), chk.mask_fn(params)) for chk in spec.checks]
+
+
+@lru_cache(maxsize=1)
+def stage_order() -> tuple:
+    pinned = set(STAGE_ORDER)
+    new = [s.key for s in STANDARD_SPECS
+           if (s.checks or s.stage_hook) and s.key not in pinned]
+    out = list(STAGE_ORDER)
+    i = out.index(STAGE_PERIOD_STATS)
+    out[i:i] = new
+    return tuple(out)
+
+
+def build_stages(params) -> list:
+    """The whole funnel, in order."""
+    bctx = BuildContext()
+    stages = []
+    for key in stage_order():
+        if key == STAGE_FINVIZ:
+            stages.extend(finviz.stages(params, bctx))
+        elif key == STAGE_PERIOD_STATS:
+            stages.extend(quarter_series.period_stats_stages(params, bctx))
+        else:
+            stages.extend(family_stages(key, params, bctx))
+    return stages
+
+
+def family_flags(key: str, params, row: dict, fails: dict) -> None:
+    """Add one family's display-only fail flags for `row` to `fails`. The
+    flag comes from the SAME declaration as the funnel stage."""
+    spec = REGISTRY[key]
+    if spec.flag_hook is not None:
+        spec.flag_hook(params, row, fails)
+        return
+    for chk in spec.checks:
+        chk.apply_flag(params, row, fails, spec.display_attr)
+
+
+def display_only_fails(params, row: dict) -> dict:
+    fails: dict = {}
+    for spec in STANDARD_SPECS:
+        family_flags(spec.key, params, row, fails)
+    return fails
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Results-table columns, tooltips, hide types
+# ─────────────────────────────────────────────────────────────────────────
+
+def declared_columns() -> dict:
+    cols = {c.key: c for c in CORE_COLUMNS}
+    cols[earnings_current.LAST_REPORT_COLUMN.key] = earnings_current.LAST_REPORT_COLUMN
+    for spec in STANDARD_SPECS:
+        for c in spec.columns:
+            if c.key in cols:
+                raise RuntimeError(f"column {c.key!r} declared twice")
+            cols[c.key] = c
+    return cols
+
+
+def result_columns() -> list:
+    """`[(header, key, formatter)]` — the table's static column list."""
+    cols = declared_columns()
+    keys = _ordered(COLUMN_ORDER, list(cols))
+    out = [(cols[k].header, cols[k].key, cols[k].fmt) for k in keys]
+    out.extend(finviz.result_columns())
+    return out
+
+
+def header_tooltips() -> dict:
+    return {c.key: c.tooltip for c in declared_columns().values() if c.tooltip}
+
+
+def family_of_column(key: str) -> Optional[str]:
+    for spec in ALL_SPECS:
+        if any(c.key == key for c in spec.columns):
+            return spec.key
+    return None
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Panel
+# ─────────────────────────────────────────────────────────────────────────
+
+def panel_layout() -> list:
+    """`[("section", title) | ("row", spec, target_title or None) |
+    ("collapsible", title)]` in panel order."""
+    by_section: dict = {}
+    for key in _ordered(PANEL_ORDER, [s.key for s in STANDARD_SPECS]):
+        spec = REGISTRY[key]
+        by_section.setdefault(spec.section, []).append(spec)
+    for spec in FINVIZ_SPECS:
+        by_section.setdefault(spec.section, []).append(spec)
+    sections = _ordered(SECTION_ORDER, list(by_section))
+    out = []
+    for title in sections:
+        out.append(("section", title))
+        open_sub = None
+        for spec in by_section.get(title, []):
+            if spec.subsection != (open_sub or ""):
+                if spec.subsection:
+                    out.append(("collapsible", spec.subsection))
+                open_sub = spec.subsection or None
+            out.append(("row", spec, open_sub))
+    return out
+
+
+def build_kwargs(rows: dict) -> dict:
+    """`ScanParams` keyword arguments read off the panel's rows (everything
+    except the run-wide start / end / toolbar settings)."""
+    kwargs: dict = {}
+    for spec in STANDARD_SPECS:
+        family_kwargs(spec.key, rows, kwargs)
+    kwargs["finviz_filters"] = finviz.scan_params(rows)
+    return kwargs
+
+
+def family_kwargs(key: str, rows: dict, kwargs: dict) -> dict:
+    spec = REGISTRY[key]
+    row = rows[key]
+    kwargs[spec.enabled_attr] = row.is_enabled()
+    if spec.display_only_supported:
+        kwargs[spec.display_attr] = row.is_display_only()
+    for prm in spec.params:
+        if prm.field:
+            kwargs[prm.field] = prm.to_field(row.value(prm.name))
+    if spec.build_hook is not None:
+        spec.build_hook(row, kwargs)
+    return kwargs
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# describe (Phase 8's CLI builds on this)
+# ─────────────────────────────────────────────────────────────────────────
+
+def describe() -> list:
+    out = []
+    for spec in ALL_SPECS:
+        out.append({
+            "key": spec.key, "prefix": spec.prefix, "kind": spec.kind,
+            "label": spec.label, "section": spec.section,
+            "subsection": spec.subsection, "group": spec.group,
+            "display_only": spec.display_only_supported,
+            "default_enabled": spec.default_enabled,
+            "params": [{"name": p.name, "field": p.field, "label": p.label,
+                        "type": p.kind, "default": p.default, "min": p.min,
+                        "max": p.max, "step": p.step,
+                        "choices": [c[0] for c in p.choices] or None}
+                       for p in spec.params],
+            "columns": [{"key": c.key, "header": c.header} for c in spec.columns],
+            "needs": sorted(spec.needs), "point_in_time": spec.point_in_time,
+            "lookup": spec.lookup, "score": spec.score, "notes": spec.notes,
+        })
+    return out

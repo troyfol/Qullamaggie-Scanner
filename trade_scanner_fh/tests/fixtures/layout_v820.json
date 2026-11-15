@@ -1,0 +1,1738 @@
+{
+"result_columns": [
+[
+"Ticker",
+"symbol"
+],
+[
+"Chg",
+"chg"
+],
+[
+"Close",
+"close"
+],
+[
+"% Gain",
+"pct_gain"
+],
+[
+"Gain Start",
+"gain_start_date"
+],
+[
+"% Gain P/S",
+"pct_gain_post_split"
+],
+[
+"P/S Start",
+"post_split_start_date"
+],
+[
+"STI",
+"sti"
+],
+[
+"Dist High %",
+"dist_high_pct"
+],
+[
+"ADR%",
+"adr_pct"
+],
+[
+"$ADR",
+"adr_dollar"
+],
+[
+"ADR Stop",
+"adr_stop"
+],
+[
+"ATR",
+"atr"
+],
+[
+"ATR Stop",
+"atr_stop"
+],
+[
+"BBW",
+"bbw"
+],
+[
+"ATR Ratio",
+"atr_ratio"
+],
+[
+"HV",
+"hv"
+],
+[
+"Yang-Zhang",
+"yz_vol"
+],
+[
+"ATR%",
+"atr_pct"
+],
+[
+"HV Rank",
+"hv_rank"
+],
+[
+"HV Pctile",
+"hv_pct"
+],
+[
+"Price Z",
+"price_zscore"
+],
+[
+"Beta (calc)",
+"beta_calc"
+],
+[
+"ConsecGaps",
+"consec_gaps"
+],
+[
+"Up Gap Start",
+"up_gap_start_date"
+],
+[
+"ConsecGapDn",
+"consec_gaps_down"
+],
+[
+"Down Gap Start",
+"down_gap_start_date"
+],
+[
+"Gap%",
+"current_gap_pct"
+],
+[
+"Max Gap%",
+"max_gap_pct"
+],
+[
+"Max Gap Date",
+"max_gap_date"
+],
+[
+"Max NegGap%",
+"max_neg_gap_pct"
+],
+[
+"Min Gap Date",
+"min_gap_date"
+],
+[
+"Surge%",
+"surge_pct"
+],
+[
+"Surge Start",
+"surge_start_date"
+],
+[
+"Surge Window",
+"surge_window"
+],
+[
+"VolDryUp",
+"vol_dryup"
+],
+[
+"RVOL",
+"rvol"
+],
+[
+"Avg Vol",
+"avg_vol"
+],
+[
+"$ Vol",
+"dollar_vol"
+],
+[
+"RS S&P",
+"rs_market"
+],
+[
+"RS S&P P/S",
+"rs_market_post_split"
+],
+[
+"RS Nas",
+"rs_nasdaq"
+],
+[
+"RS Sec",
+"rs_sector"
+],
+[
+"Days Since ER",
+"days_since_er"
+],
+[
+"Days Until ER",
+"days_until_er"
+],
+[
+"Curr Reported EPS",
+"reported_eps"
+],
+[
+"Curr Surp EPS $",
+"surprise_eps_dollar"
+],
+[
+"Curr Surp EPS %",
+"surprise_eps_pct"
+],
+[
+"Curr YoY EPS %",
+"yoy_eps_pct"
+],
+[
+"Curr Reported Rev",
+"reported_rev"
+],
+[
+"Curr Surp Rev $",
+"surprise_rev_dollar"
+],
+[
+"Curr Surp Rev %",
+"surprise_rev_pct"
+],
+[
+"Curr YoY Rev %",
+"yoy_rev_pct"
+],
+[
+"Last Report Date",
+"last_report_date"
+],
+[
+"Consec YoY EPS Grw",
+"consec_eps_growth"
+],
+[
+"Consec YoY EPS Grw Span",
+"consec_eps_growth_span"
+],
+[
+"Consec YoY EPS Grw V",
+"consec_eps_growth_vals"
+],
+[
+"Consec YoY EPS Grw Start",
+"consec_eps_growth_start_date"
+],
+[
+"Consec YoY EPS Grw End",
+"consec_eps_growth_end_date"
+],
+[
+"Consec YoY EPS Grw Avg",
+"consec_eps_growth_period_avg"
+],
+[
+"Consec YoY EPS Grw Max",
+"consec_eps_growth_period_max"
+],
+[
+"Consec YoY Rev Grw",
+"consec_rev_growth"
+],
+[
+"Consec YoY Rev Grw Span",
+"consec_rev_growth_span"
+],
+[
+"Consec YoY Rev Grw V",
+"consec_rev_growth_vals"
+],
+[
+"Consec YoY Rev Grw Start",
+"consec_rev_growth_start_date"
+],
+[
+"Consec YoY Rev Grw End",
+"consec_rev_growth_end_date"
+],
+[
+"Consec YoY Rev Grw Avg",
+"consec_rev_growth_period_avg"
+],
+[
+"Consec YoY Rev Grw Max",
+"consec_rev_growth_period_max"
+],
+[
+"Accel EPS Surp Q",
+"accel_eps_surp_len"
+],
+[
+"Accel EPS Surp Span",
+"accel_eps_surp_span"
+],
+[
+"Accel EPS Surp V",
+"accel_eps_surp_vals"
+],
+[
+"Accel EPS Surp Start",
+"accel_eps_surp_start_date"
+],
+[
+"Accel EPS Surp End",
+"accel_eps_surp_end_date"
+],
+[
+"Accel EPS Surp Avg",
+"accel_eps_surp_period_avg"
+],
+[
+"Accel EPS Surp Max",
+"accel_eps_surp_period_max"
+],
+[
+"Accel Rev Surp Q",
+"accel_rev_surp_len"
+],
+[
+"Accel Rev Surp Span",
+"accel_rev_surp_span"
+],
+[
+"Accel Rev Surp V",
+"accel_rev_surp_vals"
+],
+[
+"Accel Rev Surp Start",
+"accel_rev_surp_start_date"
+],
+[
+"Accel Rev Surp End",
+"accel_rev_surp_end_date"
+],
+[
+"Accel Rev Surp Avg",
+"accel_rev_surp_period_avg"
+],
+[
+"Accel Rev Surp Max",
+"accel_rev_surp_period_max"
+],
+[
+"Accel YoY EPS Q",
+"accel_eps_yoy_len"
+],
+[
+"Accel YoY EPS Span",
+"accel_eps_yoy_span"
+],
+[
+"Accel YoY EPS V",
+"accel_eps_yoy_vals"
+],
+[
+"Accel YoY EPS Start",
+"accel_eps_yoy_start_date"
+],
+[
+"Accel YoY EPS End",
+"accel_eps_yoy_end_date"
+],
+[
+"Accel YoY EPS Avg",
+"accel_eps_yoy_period_avg"
+],
+[
+"Accel YoY EPS Max",
+"accel_eps_yoy_period_max"
+],
+[
+"Accel YoY Rev Q",
+"accel_rev_yoy_len"
+],
+[
+"Accel YoY Rev Span",
+"accel_rev_yoy_span"
+],
+[
+"Accel YoY Rev V",
+"accel_rev_yoy_vals"
+],
+[
+"Accel YoY Rev Start",
+"accel_rev_yoy_start_date"
+],
+[
+"Accel YoY Rev End",
+"accel_rev_yoy_end_date"
+],
+[
+"Accel YoY Rev Avg",
+"accel_rev_yoy_period_avg"
+],
+[
+"Accel YoY Rev Max",
+"accel_rev_yoy_period_max"
+],
+[
+"FV Beta (finviz, 5Y monthly)",
+"finviz_beta"
+],
+[
+"FV Volatility W %",
+"volatility_week_pct"
+],
+[
+"FV Volatility M %",
+"volatility_month_pct"
+],
+[
+"FV Optionable",
+"optionable"
+],
+[
+"FV Shortable",
+"shortable"
+],
+[
+"FV Market Cap",
+"market_cap"
+],
+[
+"FV Enterprise Value",
+"enterprise_value"
+],
+[
+"FV P/E",
+"pe"
+],
+[
+"FV Forward P/E",
+"forward_pe"
+],
+[
+"FV PEG",
+"peg"
+],
+[
+"FV P/S",
+"ps"
+],
+[
+"FV P/B",
+"pb"
+],
+[
+"FV P/C",
+"pc"
+],
+[
+"FV P/FCF",
+"pfcf"
+],
+[
+"FV EV/EBITDA",
+"ev_ebitda"
+],
+[
+"FV EV/Sales",
+"ev_sales"
+],
+[
+"FV Target Price",
+"target_price"
+],
+[
+"FV Recom",
+"recom"
+],
+[
+"FV Income",
+"income"
+],
+[
+"FV Sales",
+"sales"
+],
+[
+"FV Book/sh",
+"book_per_sh"
+],
+[
+"FV Cash/sh",
+"cash_per_sh"
+],
+[
+"FV Quick Ratio",
+"quick_ratio"
+],
+[
+"FV Current Ratio",
+"current_ratio"
+],
+[
+"FV Debt/Eq",
+"debt_eq"
+],
+[
+"FV LT Debt/Eq",
+"lt_debt_eq"
+],
+[
+"FV Employees",
+"employees"
+],
+[
+"FV Dividend Est",
+"dividend_est"
+],
+[
+"FV Dividend Est %",
+"dividend_est_pct"
+],
+[
+"FV Dividend TTM",
+"dividend_ttm"
+],
+[
+"FV Dividend TTM %",
+"dividend_ttm_pct"
+],
+[
+"FV Div Growth 3Y %",
+"dividend_gr_3y"
+],
+[
+"FV Div Growth 5Y %",
+"dividend_gr_5y"
+],
+[
+"FV Payout %",
+"payout_pct"
+],
+[
+"FV EPS (ttm)",
+"eps_ttm"
+],
+[
+"FV EPS next Y $",
+"eps_next_y"
+],
+[
+"FV EPS next Q $",
+"eps_next_q"
+],
+[
+"FV EPS this Y %",
+"eps_this_y_pct"
+],
+[
+"FV EPS next Y %",
+"eps_next_y_pct"
+],
+[
+"FV EPS next 5Y %",
+"eps_next_5y_pct"
+],
+[
+"FV EPS past 3Y %",
+"eps_past_3y_pct"
+],
+[
+"FV EPS past 5Y %",
+"eps_past_5y_pct"
+],
+[
+"FV Sales past 3Y %",
+"sales_past_3y_pct"
+],
+[
+"FV Sales past 5Y %",
+"sales_past_5y_pct"
+],
+[
+"FV EPS Y/Y TTM %",
+"eps_yoy_ttm_pct"
+],
+[
+"FV Sales Y/Y TTM %",
+"sales_yoy_ttm_pct"
+],
+[
+"FV EPS Q/Q %",
+"eps_qoq_pct"
+],
+[
+"FV Sales Q/Q %",
+"sales_qoq_pct"
+],
+[
+"FV EPS Surprise %",
+"eps_surprise_pct"
+],
+[
+"FV Sales Surprise %",
+"sales_surprise_pct"
+],
+[
+"FV Insider Own %",
+"insider_own_pct"
+],
+[
+"FV Insider Trans %",
+"insider_trans_pct"
+],
+[
+"FV Inst Own %",
+"inst_own_pct"
+],
+[
+"FV Inst Trans %",
+"inst_trans_pct"
+],
+[
+"FV Shs Outstanding",
+"shs_outstanding"
+],
+[
+"FV Shs Float",
+"shs_float"
+],
+[
+"FV Short Float %",
+"short_float_pct"
+],
+[
+"FV Short Ratio",
+"short_ratio"
+],
+[
+"FV Short Interest",
+"short_interest"
+],
+[
+"FV ROA %",
+"roa_pct"
+],
+[
+"FV ROE %",
+"roe_pct"
+],
+[
+"FV ROIC %",
+"roic_pct"
+],
+[
+"FV Gross Margin %",
+"gross_margin_pct"
+],
+[
+"FV Oper Margin %",
+"oper_margin_pct"
+],
+[
+"FV Profit Margin %",
+"profit_margin_pct"
+],
+[
+"FV SMA20 %",
+"sma20_pct"
+],
+[
+"FV SMA50 %",
+"sma50_pct"
+],
+[
+"FV SMA200 %",
+"sma200_pct"
+],
+[
+"FV 52W High",
+"high_52w"
+],
+[
+"FV 52W High Dist %",
+"high_52w_pct"
+],
+[
+"FV 52W Low",
+"low_52w"
+],
+[
+"FV 52W Low Dist %",
+"low_52w_pct"
+],
+[
+"FV RSI 14 (fv)",
+"finviz_rsi14"
+],
+[
+"FV Perf Week %",
+"perf_week_pct"
+],
+[
+"FV Perf Month %",
+"perf_month_pct"
+],
+[
+"FV Perf Quarter %",
+"perf_quarter_pct"
+],
+[
+"FV Perf Half Y %",
+"perf_half_y_pct"
+],
+[
+"FV Perf YTD %",
+"perf_ytd_pct"
+],
+[
+"FV Perf Year %",
+"perf_year_pct"
+],
+[
+"FV Perf 3Y %",
+"perf_3y_pct"
+],
+[
+"FV Perf 5Y %",
+"perf_5y_pct"
+],
+[
+"FV Perf 10Y %",
+"perf_10y_pct"
+],
+[
+"FV Index",
+"index_membership"
+],
+[
+"FV Dividend Ex-Date",
+"dividend_ex_date"
+],
+[
+"FV IPO Date",
+"ipo_date"
+],
+[
+"FV Earnings Date (fv)",
+"earnings_timing"
+],
+[
+"FV ATR 14 (fv)",
+"finviz_atr14"
+],
+[
+"FV Rel Volume (fv)",
+"finviz_rel_volume"
+],
+[
+"FV Avg Volume (fv)",
+"finviz_avg_volume"
+],
+[
+"FV Volume (latest)",
+"finviz_volume"
+],
+[
+"FV Price (latest)",
+"finviz_price"
+],
+[
+"FV Prev Close (latest)",
+"finviz_prev_close"
+],
+[
+"FV Change % (latest)",
+"finviz_change_pct"
+]
+],
+"panel_rows": [
+"sma1",
+"sma2",
+"sti",
+"dist_high",
+"rs_market",
+"rs_nasdaq",
+"rs_sector",
+"pct_gain",
+"top_pct",
+"consec_gaps",
+"consec_gaps_down",
+"current_gap",
+"max_gap",
+"max_neg_gap",
+"surge",
+"adr",
+"adr_dollar",
+"atr",
+"bbw",
+"atr_ratio",
+"vol_dryup",
+"min_price",
+"avg_vol",
+"dollar_vol",
+"rvol",
+"hv",
+"yz",
+"atr_pct",
+"hv_rank",
+"hv_pct",
+"price_zscore",
+"days_since_er",
+"days_until_er",
+"days_until_er_max",
+"reported_eps",
+"surprise_eps_dollar",
+"surprise_eps_pct",
+"reported_rev",
+"surprise_rev_dollar",
+"surprise_rev_pct",
+"yoy_eps_pct",
+"yoy_rev_pct",
+"consec_eps_beats",
+"consec_rev_beats",
+"consec_eps_growth",
+"consec_rev_growth",
+"accel_eps_surp",
+"accel_rev_surp",
+"accel_eps_yoy",
+"accel_rev_yoy",
+"beta_calc",
+"fv_finviz_beta",
+"fv_volatility_week_pct",
+"fv_volatility_month_pct",
+"fv_optionable",
+"fv_shortable",
+"fv_market_cap",
+"fv_enterprise_value",
+"fv_pe",
+"fv_forward_pe",
+"fv_peg",
+"fv_ps",
+"fv_pb",
+"fv_pc",
+"fv_pfcf",
+"fv_ev_ebitda",
+"fv_ev_sales",
+"fv_target_price",
+"fv_recom",
+"fv_income",
+"fv_sales",
+"fv_book_per_sh",
+"fv_cash_per_sh",
+"fv_quick_ratio",
+"fv_current_ratio",
+"fv_debt_eq",
+"fv_lt_debt_eq",
+"fv_employees",
+"fv_dividend_est",
+"fv_dividend_est_pct",
+"fv_dividend_ttm",
+"fv_dividend_ttm_pct",
+"fv_dividend_gr_3y",
+"fv_dividend_gr_5y",
+"fv_payout_pct",
+"fv_eps_ttm",
+"fv_eps_next_y",
+"fv_eps_next_q",
+"fv_eps_this_y_pct",
+"fv_eps_next_y_pct",
+"fv_eps_next_5y_pct",
+"fv_eps_past_3y_pct",
+"fv_eps_past_5y_pct",
+"fv_sales_past_3y_pct",
+"fv_sales_past_5y_pct",
+"fv_eps_yoy_ttm_pct",
+"fv_sales_yoy_ttm_pct",
+"fv_eps_qoq_pct",
+"fv_sales_qoq_pct",
+"fv_eps_surprise_pct",
+"fv_sales_surprise_pct",
+"fv_insider_own_pct",
+"fv_insider_trans_pct",
+"fv_inst_own_pct",
+"fv_inst_trans_pct",
+"fv_shs_outstanding",
+"fv_shs_float",
+"fv_short_float_pct",
+"fv_short_ratio",
+"fv_short_interest",
+"fv_roa_pct",
+"fv_roe_pct",
+"fv_roic_pct",
+"fv_gross_margin_pct",
+"fv_oper_margin_pct",
+"fv_profit_margin_pct",
+"fv_sma20_pct",
+"fv_sma50_pct",
+"fv_sma200_pct",
+"fv_high_52w",
+"fv_high_52w_pct",
+"fv_low_52w",
+"fv_low_52w_pct",
+"fv_finviz_rsi14",
+"fv_perf_week_pct",
+"fv_perf_month_pct",
+"fv_perf_quarter_pct",
+"fv_perf_half_y_pct",
+"fv_perf_ytd_pct",
+"fv_perf_year_pct",
+"fv_perf_3y_pct",
+"fv_perf_5y_pct",
+"fv_perf_10y_pct",
+"fv_finviz_price",
+"fv_finviz_prev_close",
+"fv_finviz_change_pct",
+"fv_finviz_volume",
+"fv_finviz_avg_volume",
+"fv_finviz_rel_volume",
+"fv_finviz_atr14",
+"fv_index_membership",
+"fv_earnings_timing",
+"fv_dividend_ex_date",
+"fv_ipo_date"
+],
+"panel_layout": [
+[
+"label",
+1,
+"Filter"
+],
+[
+"label",
+1,
+"Display"
+],
+[
+"label",
+0,
+"Trend Filters"
+],
+[
+"row",
+0,
+"sma1"
+],
+[
+"row",
+0,
+"sma2"
+],
+[
+"row",
+0,
+"sti"
+],
+[
+"row",
+0,
+"dist_high"
+],
+[
+"row",
+0,
+"rs_market"
+],
+[
+"row",
+0,
+"rs_nasdaq"
+],
+[
+"row",
+0,
+"rs_sector"
+],
+[
+"label",
+0,
+"Momentum / Prior Move"
+],
+[
+"row",
+0,
+"pct_gain"
+],
+[
+"row",
+0,
+"top_pct"
+],
+[
+"row",
+0,
+"consec_gaps"
+],
+[
+"row",
+0,
+"consec_gaps_down"
+],
+[
+"row",
+0,
+"current_gap"
+],
+[
+"row",
+0,
+"max_gap"
+],
+[
+"row",
+0,
+"max_neg_gap"
+],
+[
+"row",
+0,
+"surge"
+],
+[
+"row",
+0,
+"adr"
+],
+[
+"row",
+0,
+"adr_dollar"
+],
+[
+"row",
+0,
+"atr"
+],
+[
+"label",
+0,
+"Volatility Contraction"
+],
+[
+"row",
+0,
+"bbw"
+],
+[
+"row",
+0,
+"atr_ratio"
+],
+[
+"label",
+0,
+"Volume / Liquidity"
+],
+[
+"row",
+0,
+"vol_dryup"
+],
+[
+"row",
+0,
+"min_price"
+],
+[
+"row",
+0,
+"avg_vol"
+],
+[
+"row",
+0,
+"dollar_vol"
+],
+[
+"row",
+0,
+"rvol"
+],
+[
+"label",
+0,
+"Volatility"
+],
+[
+"row",
+0,
+"hv"
+],
+[
+"row",
+0,
+"yz"
+],
+[
+"row",
+0,
+"atr_pct"
+],
+[
+"row",
+0,
+"hv_rank"
+],
+[
+"row",
+0,
+"hv_pct"
+],
+[
+"row",
+0,
+"price_zscore"
+],
+[
+"label",
+0,
+"Earnings Filters"
+],
+[
+"row",
+0,
+"days_since_er"
+],
+[
+"row",
+0,
+"days_until_er"
+],
+[
+"row",
+0,
+"days_until_er_max"
+],
+[
+"label",
+0,
+"Per-Quarter Earnings (Zacks)"
+],
+[
+"row",
+0,
+"reported_eps"
+],
+[
+"row",
+0,
+"surprise_eps_dollar"
+],
+[
+"row",
+0,
+"surprise_eps_pct"
+],
+[
+"row",
+0,
+"reported_rev"
+],
+[
+"row",
+0,
+"surprise_rev_dollar"
+],
+[
+"row",
+0,
+"surprise_rev_pct"
+],
+[
+"row",
+0,
+"yoy_eps_pct"
+],
+[
+"row",
+0,
+"yoy_rev_pct"
+],
+[
+"row",
+0,
+"consec_eps_beats"
+],
+[
+"row",
+0,
+"consec_rev_beats"
+],
+[
+"label",
+0,
+"Consecutive YoY Growth"
+],
+[
+"row",
+0,
+"consec_eps_growth"
+],
+[
+"row",
+0,
+"consec_rev_growth"
+],
+[
+"label",
+0,
+"Consecutive Accelerating Quarters"
+],
+[
+"row",
+0,
+"accel_eps_surp"
+],
+[
+"row",
+0,
+"accel_rev_surp"
+],
+[
+"row",
+0,
+"accel_eps_yoy"
+],
+[
+"row",
+0,
+"accel_rev_yoy"
+],
+[
+"label",
+0,
+"Options"
+],
+[
+"row",
+0,
+"beta_calc"
+],
+[
+"row",
+0,
+"fv_finviz_beta"
+],
+[
+"row",
+0,
+"fv_volatility_week_pct"
+],
+[
+"row",
+0,
+"fv_volatility_month_pct"
+],
+[
+"row",
+0,
+"fv_optionable"
+],
+[
+"row",
+0,
+"fv_shortable"
+],
+[
+"label",
+0,
+"Finviz Additional"
+],
+[
+"collapsible",
+0,
+"\u25b8  Valuation"
+],
+[
+"row",
+1,
+"fv_market_cap"
+],
+[
+"row",
+1,
+"fv_enterprise_value"
+],
+[
+"row",
+1,
+"fv_pe"
+],
+[
+"row",
+1,
+"fv_forward_pe"
+],
+[
+"row",
+1,
+"fv_peg"
+],
+[
+"row",
+1,
+"fv_ps"
+],
+[
+"row",
+1,
+"fv_pb"
+],
+[
+"row",
+1,
+"fv_pc"
+],
+[
+"row",
+1,
+"fv_pfcf"
+],
+[
+"row",
+1,
+"fv_ev_ebitda"
+],
+[
+"row",
+1,
+"fv_ev_sales"
+],
+[
+"row",
+1,
+"fv_target_price"
+],
+[
+"row",
+1,
+"fv_recom"
+],
+[
+"collapsible",
+0,
+"\u25b8  Financials"
+],
+[
+"row",
+1,
+"fv_income"
+],
+[
+"row",
+1,
+"fv_sales"
+],
+[
+"row",
+1,
+"fv_book_per_sh"
+],
+[
+"row",
+1,
+"fv_cash_per_sh"
+],
+[
+"row",
+1,
+"fv_quick_ratio"
+],
+[
+"row",
+1,
+"fv_current_ratio"
+],
+[
+"row",
+1,
+"fv_debt_eq"
+],
+[
+"row",
+1,
+"fv_lt_debt_eq"
+],
+[
+"row",
+1,
+"fv_employees"
+],
+[
+"collapsible",
+0,
+"\u25b8  Dividends"
+],
+[
+"row",
+1,
+"fv_dividend_est"
+],
+[
+"row",
+1,
+"fv_dividend_est_pct"
+],
+[
+"row",
+1,
+"fv_dividend_ttm"
+],
+[
+"row",
+1,
+"fv_dividend_ttm_pct"
+],
+[
+"row",
+1,
+"fv_dividend_gr_3y"
+],
+[
+"row",
+1,
+"fv_dividend_gr_5y"
+],
+[
+"row",
+1,
+"fv_payout_pct"
+],
+[
+"collapsible",
+0,
+"\u25b8  Growth & Estimates"
+],
+[
+"row",
+1,
+"fv_eps_ttm"
+],
+[
+"row",
+1,
+"fv_eps_next_y"
+],
+[
+"row",
+1,
+"fv_eps_next_q"
+],
+[
+"row",
+1,
+"fv_eps_this_y_pct"
+],
+[
+"row",
+1,
+"fv_eps_next_y_pct"
+],
+[
+"row",
+1,
+"fv_eps_next_5y_pct"
+],
+[
+"row",
+1,
+"fv_eps_past_3y_pct"
+],
+[
+"row",
+1,
+"fv_eps_past_5y_pct"
+],
+[
+"row",
+1,
+"fv_sales_past_3y_pct"
+],
+[
+"row",
+1,
+"fv_sales_past_5y_pct"
+],
+[
+"row",
+1,
+"fv_eps_yoy_ttm_pct"
+],
+[
+"row",
+1,
+"fv_sales_yoy_ttm_pct"
+],
+[
+"row",
+1,
+"fv_eps_qoq_pct"
+],
+[
+"row",
+1,
+"fv_sales_qoq_pct"
+],
+[
+"row",
+1,
+"fv_eps_surprise_pct"
+],
+[
+"row",
+1,
+"fv_sales_surprise_pct"
+],
+[
+"collapsible",
+0,
+"\u25b8  Ownership & Short"
+],
+[
+"row",
+1,
+"fv_insider_own_pct"
+],
+[
+"row",
+1,
+"fv_insider_trans_pct"
+],
+[
+"row",
+1,
+"fv_inst_own_pct"
+],
+[
+"row",
+1,
+"fv_inst_trans_pct"
+],
+[
+"row",
+1,
+"fv_shs_outstanding"
+],
+[
+"row",
+1,
+"fv_shs_float"
+],
+[
+"row",
+1,
+"fv_short_float_pct"
+],
+[
+"row",
+1,
+"fv_short_ratio"
+],
+[
+"row",
+1,
+"fv_short_interest"
+],
+[
+"collapsible",
+0,
+"\u25b8  Margins & Returns"
+],
+[
+"row",
+1,
+"fv_roa_pct"
+],
+[
+"row",
+1,
+"fv_roe_pct"
+],
+[
+"row",
+1,
+"fv_roic_pct"
+],
+[
+"row",
+1,
+"fv_gross_margin_pct"
+],
+[
+"row",
+1,
+"fv_oper_margin_pct"
+],
+[
+"row",
+1,
+"fv_profit_margin_pct"
+],
+[
+"collapsible",
+0,
+"\u25b8  Technicals"
+],
+[
+"row",
+1,
+"fv_sma20_pct"
+],
+[
+"row",
+1,
+"fv_sma50_pct"
+],
+[
+"row",
+1,
+"fv_sma200_pct"
+],
+[
+"row",
+1,
+"fv_high_52w"
+],
+[
+"row",
+1,
+"fv_high_52w_pct"
+],
+[
+"row",
+1,
+"fv_low_52w"
+],
+[
+"row",
+1,
+"fv_low_52w_pct"
+],
+[
+"row",
+1,
+"fv_finviz_rsi14"
+],
+[
+"collapsible",
+0,
+"\u25b8  Performance"
+],
+[
+"row",
+1,
+"fv_perf_week_pct"
+],
+[
+"row",
+1,
+"fv_perf_month_pct"
+],
+[
+"row",
+1,
+"fv_perf_quarter_pct"
+],
+[
+"row",
+1,
+"fv_perf_half_y_pct"
+],
+[
+"row",
+1,
+"fv_perf_ytd_pct"
+],
+[
+"row",
+1,
+"fv_perf_year_pct"
+],
+[
+"row",
+1,
+"fv_perf_3y_pct"
+],
+[
+"row",
+1,
+"fv_perf_5y_pct"
+],
+[
+"row",
+1,
+"fv_perf_10y_pct"
+],
+[
+"collapsible",
+0,
+"\u25b8  Info"
+],
+[
+"row",
+1,
+"fv_finviz_price"
+],
+[
+"row",
+1,
+"fv_finviz_prev_close"
+],
+[
+"row",
+1,
+"fv_finviz_change_pct"
+],
+[
+"row",
+1,
+"fv_finviz_volume"
+],
+[
+"row",
+1,
+"fv_finviz_avg_volume"
+],
+[
+"row",
+1,
+"fv_finviz_rel_volume"
+],
+[
+"row",
+1,
+"fv_finviz_atr14"
+],
+[
+"row",
+1,
+"fv_index_membership"
+],
+[
+"row",
+1,
+"fv_earnings_timing"
+],
+[
+"row",
+1,
+"fv_dividend_ex_date"
+],
+[
+"row",
+1,
+"fv_ipo_date"
+]
+]
+}

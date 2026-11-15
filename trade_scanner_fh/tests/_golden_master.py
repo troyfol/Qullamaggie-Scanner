@@ -731,15 +731,18 @@ def cmd_compare(args):
     report.append(f"STATIC: {'identical' if not sd else f'{len(sd)} difference(s)'}")
     report += ["  " + d for d in sd]
     mb = json.loads((base / "meta.json").read_text())
-    mn = json.loads((new / "meta.json").read_text())
+    # A capture still running has no meta.json yet: compare what exists.
+    mn = (json.loads((new / "meta.json").read_text())
+          if (new / "meta.json").exists() else {"partial": True})
     total_cells = 0
     n_runs = 0
     changed_runs = []
     for r in mb["runs"]:
         f_new = new / "runs" / r["file"]
         if not f_new.exists():
-            report.append(f"MISSING in new: {r['run_id']}")
-            changed_runs.append(r["run_id"])
+            if not mn.get("partial"):
+                report.append(f"MISSING in new: {r['run_id']}")
+                changed_runs.append(r["run_id"])
             continue
         a = pickle.loads((base / "runs" / r["file"]).read_bytes())
         b = pickle.loads(f_new.read_bytes())

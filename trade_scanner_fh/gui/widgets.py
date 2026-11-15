@@ -33,6 +33,10 @@ from PyQt6.QtWidgets import (
 )
 
 from .. import config
+from ..filters import registry as _reg
+from ..filters.formatting import (  # noqa: F401 (re-exported: identity matters)
+    _fmt_date, _fmt_fv_bool, _fmt_fv_num, _fmt_period_pct,
+)
 
 log = logging.getLogger("scanner.gui")
 
@@ -472,14 +476,6 @@ class IndicatorRow(QWidget):
 # Indicator controls panel
 # ============================================================================
 
-# The four Accelerating Quarters rows. Their eight ScanParams fields are
-# identical in shape, so they are unrolled from one list rather than
-# written out thirty-two times in `build_scan_params`.
-_ACCEL_ROW_KEYS: tuple[str, ...] = (
-    "accel_eps_surp", "accel_rev_surp", "accel_eps_yoy", "accel_rev_yoy",
-)
-
-
 # The relative-strength rows. Each carries a `Scan Window` box that swaps its
 # Days lookback for the scan's own Start → End range.
 _RS_ROW_KEYS: tuple[str, ...] = ("rs_market", "rs_nasdaq", "rs_sector")
@@ -493,22 +489,6 @@ _SERIES_ROW_KEYS: tuple = (
     "consec_eps_growth", "consec_rev_growth",
     "accel_eps_surp", "accel_rev_surp", "accel_eps_yoy", "accel_rev_yoy",
 )
-
-
-def _accel_scan_params(rows: dict) -> dict:
-    """Read the four accelerating rows into their ScanParams kwargs."""
-    out: dict = {}
-    for key in _ACCEL_ROW_KEYS:
-        row = rows[key]
-        out[f"{key}_enabled"] = row.is_enabled()
-        out[f"{key}_display_only"] = row.is_display_only()
-        out[f"{key}_min_start_pct"] = row.value("min_start_pct")
-        out[f"{key}_min_step_pct"] = row.value("min_step_pct")
-        out[f"{key}_min_count"] = int(row.value("min_count"))
-        out[f"{key}_quarter_cap"] = int(row.value("quarter_cap"))
-        out[f"{key}_selection"] = row.value("selection")
-        out[f"{key}_backward_only"] = bool(row.value("backward_only"))
-    return out
 
 
 # The Period Avg / Period Max threshold controls carried by all eight series
@@ -529,124 +509,10 @@ _PERIOD_STATS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _finviz_range_fields(name: str) -> list[dict]:
-    """Min / Max spec for one finviz attribute row, scaled to the field.
-
-    Bounds, defaults, step and decimals all come from
-    `finviz_snapshot.field_range`, so a Market Cap row steps in hundreds of
-    millions while a PEG row steps in halves. The previous shared +/-1e12
-    sentinel made the panel unreadable and gave no clue what scale a field is
-    measured on.
-
-    A bound left AT its limit is read as "no limit on this side" by
-    `_finviz_scan_params`, so the defaults stay inert: enabling a row without
-    touching it filters nothing, exactly as before.
-    """
-    from .. import finviz_snapshot as _fvs
-    lo, hi, dlo, dhi, step, dp = _fvs.field_range(name)
-    human = _fvs.is_big_number(name)
-    return [
-        {"name": "fv_min", "label": "Min", "type": "float",
-         "default": dlo, "min": lo, "max": hi, "step": step, "decimals": dp,
-         "human": human},
-        {"name": "fv_max", "label": "Max", "type": "float",
-         "default": dhi, "min": lo, "max": hi, "step": step, "decimals": dp,
-         "human": human},
-    ]
-
-
-def _finviz_scan_params(rows: dict) -> dict:
-    """Read every `fv_*` row into the single `finviz_filters` dict.
-
-    Only rows the user actually switched on are emitted. An untouched row
-    contributes NO key at all, which keeps a preset small and makes
-    `active_finviz_filters()` cheap regardless of how many fields exist. The
-    emitted keys are also exactly the fields `run_scan` joins, i.e. the FV
-    columns the table shows (v8.0.0).
-
-    A bound sitting at its spinbox limit becomes None so the filter treats
-    that side as OPEN. Without this, asking for "Short Float >= 20" would also
-    silently assert "<= 100".
-    """
-    from .. import finviz_snapshot as _fvs
-    out: dict = {}
-    for name in _fvs.FILTERABLE_FIELDS:
-        row = rows.get(f"fv_{name}")
-        if row is None:
-            continue
-        enabled = row.is_enabled()
-        display_only = row.is_display_only()
-        if not (enabled or display_only):
-            continue
-        lo = row.value("fv_min")
-        hi = row.value("fv_max")
-        out[name] = {
-            "enabled": bool(enabled),
-            "display_only": bool(display_only),
-            "min": None if _fvs.is_open_bound(name, lo, upper=False) else float(lo),
-            "max": None if _fvs.is_open_bound(name, hi, upper=True) else float(hi),
-        }
-    # The two yes/no rows ride in the same dict using min==max==1.0 / 0.0, so
-    # the scanner needs no separate boolean code path: the stored values are
-    # real 1/0 floats in the parquet.
-    for name in _fvs.BOOL_FIELDS:
-        row = rows.get(f"fv_{name}")
-        if row is None:
-            continue
-        if not (row.is_enabled() or row.is_display_only()):
-            continue
-        want = row.value("want")
-        if want not in ("yes", "no"):
-            continue
-        target = 1.0 if want == "yes" else 0.0
-        out[name] = {
-            "enabled": bool(row.is_enabled()),
-            "display_only": bool(row.is_display_only()),
-            "min": target, "max": target,
-        }
-    # Info fields (v8.0.0) have no band to filter on — their row only asks for
-    # the column. Emitted as display-only with open bounds whatever the Filter
-    # toggle says (it is disabled in the panel, but a hand-edited preset could
-    # still set it), so they can never reach `active_finviz_filters()`.
-    for name, _label in _fvs.INFO_FIELDS:
-        row = rows.get(f"fv_{name}")
-        if row is None:
-            continue
-        if not (row.is_enabled() or row.is_display_only()):
-            continue
-        out[name] = {"enabled": False, "display_only": True,
-                     "min": None, "max": None}
-    return out
-
-
-def _period_stat_fields() -> list[dict]:
-    out: list[dict] = []
-    for stat, label in _PERIOD_STATS:
-        out.append({"name": f"{stat}_on", "label": label,
-                    "type": "checkbox", "default": False})
-        out.append({"name": f"{stat}_min", "label": ">=", "type": "float",
-                    "default": 0.0, "min": -9999.0, "max": 9999.0,
-                    "step": 1.0})
-    return out
-
-
-def _period_stat_scan_params(rows: dict) -> dict:
-    """Read the Period Avg / Max controls off all eight series rows.
-
-    Keyed off `_SERIES_ROW_KEYS` so a future series filter picks the controls
-    up by being added to that tuple, the same way Series / Backward Only
-    already work. `.value()` falls back to the field default when a row
-    predates a field, which keeps a partially-restored preset from raising.
-    """
-    out: dict = {}
-    for key in _SERIES_ROW_KEYS:
-        row = rows.get(key)
-        if row is None:
-            continue
-        for stat, _label in _PERIOD_STATS:
-            out[f"{key}_{stat}_enabled"] = bool(row.value(f"{stat}_on"))
-            out[f"{key}_{stat}_min"] = float(row.value(f"{stat}_min") or 0.0)
-    return out
+# v9.0.0: moved to the Qt-free registry (`filters/finviz.py`); the old
+# names stay as aliases.
+_finviz_range_fields = _reg.finviz.range_fields
+_finviz_scan_params = _reg.finviz.scan_params
 
 
 class IndicatorPanel(QScrollArea):
@@ -725,556 +591,23 @@ class IndicatorPanel(QScrollArea):
         # to assert / restore open-closed state.
         self._collapsible_sections: dict = {}
 
-        # --- Trend Filters ---
-        self._section("Trend Filters")
-
-        self._add("sma1", "Price > SMA (1st)", [
-            {"name": "period", "label": "Period", "type": "int", "default": 200, "min": 1, "max": 500},
-        ])
-        self._add("sma2", "Price > SMA (2nd)", [
-            {"name": "period", "label": "Period", "type": "int", "default": 50, "min": 1, "max": 500},
-        ])
-        self._add("sti", "Stockbee Trend Intensity", [
-            {"name": "short_lb", "label": "Short", "type": "int", "default": 7, "min": 1, "max": 200},
-            {"name": "long_lb", "label": "Long", "type": "int", "default": 65, "min": 1, "max": 500},
-            {"name": "threshold", "label": "Min", "type": "float", "default": 1.05, "min": 0.5, "max": 3.0, "step": 0.01},
-        ])
-        self._add("dist_high", "Distance from High (%)", [
-            {"name": "max_pct", "label": "Max %", "type": "float", "default": 5.0, "min": 0.0, "max": 100.0, "step": 0.5},
-        ])
-
-        # `Scan Window` measures RS over the scan's Start → End range instead
-        # of the last N days, and greys out Days; see `_wire_rs_scan_window`.
-        self._add("rs_market", "RS vs S&P 500 (SPY)", [
-            {"name": "lookback", "label": "Days", "type": "int", "default": 20, "min": 5, "max": 252},
-            {"name": "scan_window", "label": "Scan Window", "type": "checkbox", "default": False},
-            {"name": "min_ratio", "label": "Min", "type": "float", "default": 1.0, "min": 0.0, "max": 10.0, "step": 0.05},
-        ])
-        self.rows["rs_market"].set_enabled(False)
-
-        self._add("rs_nasdaq", "RS vs NASDAQ (ONEQ)", [
-            {"name": "lookback", "label": "Days", "type": "int", "default": 20, "min": 5, "max": 252},
-            {"name": "scan_window", "label": "Scan Window", "type": "checkbox", "default": False},
-            {"name": "min_ratio", "label": "Min", "type": "float", "default": 1.0, "min": 0.0, "max": 10.0, "step": 0.05},
-        ])
-        self.rows["rs_nasdaq"].set_enabled(False)
-
-        self._add("rs_sector", "RS vs Sector ETF", [
-            {"name": "lookback", "label": "Days", "type": "int", "default": 20, "min": 5, "max": 252},
-            {"name": "scan_window", "label": "Scan Window", "type": "checkbox", "default": False},
-            {"name": "min_ratio", "label": "Min", "type": "float", "default": 1.0, "min": 0.0, "max": 10.0, "step": 0.05},
-        ])
-        self.rows["rs_sector"].set_enabled(False)
-        for _key in _RS_ROW_KEYS:
-            self._wire_rs_scan_window(_key)
-
-        # --- Momentum / Prior Move ---
-        self._section("Momentum / Prior Move")
-
-        self._add("pct_gain", "% Gain over Period", [
-            {"name": "min_gain", "label": "Min %", "type": "float", "default": 20.0, "min": -999.0, "max": 9999.0, "step": 1.0},
-        ])
-        # top_pct is a population-level filter — there's no per-ticker
-        # "value" to display alongside the existing pct_gain column, so
-        # display-only would be a no-op. Suppress the checkbox.
-        self._add("top_pct", "Top X Percentile (of Gain)", [
-            {"name": "cutoff", "label": "Top %", "type": "float", "default": 10.0, "min": 0.1, "max": 100.0, "step": 1.0},
-        ], display_only_supported=False)
-        self.rows["top_pct"].set_enabled(False)
-
-        self._add("consec_gaps", "Consecutive Gap-Ups", [
-            {"name": "min_gaps", "label": "Min", "type": "int", "default": 2, "min": 1, "max": 50},
-        ])
-        self.rows["consec_gaps"].set_enabled(False)
-
-        self._add("consec_gaps_down", "Consecutive Gap-Downs", [
-            {"name": "min_gaps", "label": "Min", "type": "int", "default": 2, "min": 1, "max": 50},
-        ])
-        self.rows["consec_gaps_down"].set_enabled(False)
-
-        self._add("current_gap", "Current Gap %", [
-            {"name": "min_pct", "label": "Min %", "type": "float", "default": 2.0, "min": 0.0, "max": 100.0, "step": 0.5},
-        ])
-        self.rows["current_gap"].set_enabled(False)
-
-        self._add("max_gap", "Positive Gap %", [
-            {"name": "min_pct", "label": "Lowest Acceptable %", "type": "float", "default": 5.0, "min": 0.0, "max": 9999.0, "step": 0.5},
-        ])
-        self.rows["max_gap"].set_enabled(False)
-
-        self._add("max_neg_gap", "Negative Gap %", [
-            {"name": "min_pct", "label": "Highest Acceptable %", "type": "float", "default": -5.0, "min": -9999.0, "max": 0.0, "step": 0.5},
-        ])
-        self.rows["max_neg_gap"].set_enabled(False)
-
-        self._add("surge", "Surge Detection", [
-            {"name": "min_pct", "label": "Min %", "type": "float", "default": 40.0, "min": 1.0, "max": 9999.0, "step": 5.0, "decimals": 1},
-            # Mode selector — Trend-Continuous is the default for
-            # studying episodic pivots (large sustained moves).
-            # Ignition builds on top of trend (same drawdown gating)
-            # but re-anchors the START to the first high-volume up
-            # day inside the rally — the catalyst bar.
-            # The legacy fixed-window modes stay available for users
-            # comparing against the prior behavior.
-            {"name": "mode", "label": "Mode", "type": "combo",
-             "choices": [
-                 ("trend",    "Trend-Continuous"),
-                 ("ignition", "Ignition (Trend + Catalyst Bar)"),
-                 ("close",    "Close-to-Close (N-day)"),
-                 ("high_low", "Low→High (N-day)"),
-             ],
-             "default": "trend", "width": 220},
-            {"name": "max_dd", "label": "Max DD %", "type": "float",
-             "default": 25.0, "min": 1.0, "max": 95.0, "step": 1.0, "decimals": 1},
-            {"name": "days", "label": "Days", "type": "int", "default": 7, "min": 1, "max": 252},
-            # Ignition-only knobs — greyed out in every other mode.
-            # vol_mult: ignition bar's volume must be >= N x median of
-            #           the prior 20 days' volumes.
-            # ig_min_pct: ignition bar's day-over-day close gain >= N%.
-            {"name": "vol_mult", "label": "Vol x", "type": "float",
-             "default": 2.0, "min": 1.0, "max": 50.0, "step": 0.25, "decimals": 2},
-            {"name": "ig_min_pct", "label": "Day %", "type": "float",
-             "default": 5.0, "min": 0.5, "max": 100.0, "step": 0.5, "decimals": 1},
-        ])
-        self.rows["surge"].set_enabled(False)
-        # Wire the mode combobox to grey out the field that doesn't
-        # apply: `days` is unused in Trend-Continuous mode (the rally
-        # is bounded by the drawdown threshold, not a fixed window),
-        # and `Max DD %` is unused in the legacy fixed-window modes.
-        self._wire_surge_mode_dependent_fields()
-
-        # ADR% — 2026-06: classic ratio form mean(100×(High/Low−1)),
-        # default lookback 14 → 20. Presets that stored a lookback keep
-        # their stored value (from_dict only overwrites present keys).
-        self._add("adr", "ADR% (Avg Daily Range)", [
-            {"name": "lookback", "label": "Days", "type": "int", "default": 20, "min": 1, "max": 200},
-            {"name": "min_pct", "label": "Min %", "type": "float", "default": 3.0, "min": 0.0, "max": 100.0, "step": 0.5},
-        ])
-        # $ADR — ADR% in dollars at the End-date close. Shares the ADR%
-        # row's "Days" lookback (one lookback drives both, so the two
-        # always agree). "Stop ×" feeds the informational ADR Stop
-        # column ONLY (stop = Close − mult × $ADR) — it never affects
-        # the Min $ filter.
-        self._add("adr_dollar", "$ADR (Avg Daily Range $)", [
-            {"name": "min_val", "label": "Min $", "type": "float", "default": 0.50, "min": 0.05, "max": 100.0, "step": 0.05},
-            {"name": "stop_mult", "label": "Stop col ×", "type": "float", "default": 1.0, "min": 0.1, "max": 10.0, "step": 0.1, "decimals": 1},
-        ])
-        self.rows["adr_dollar"].set_enabled(False)
-        self.rows["adr_dollar"].spinboxes["stop_mult"].setToolTip(
-            "Multiplier for the ADR Stop results column only "
-            "(stop = Close − mult × $ADR). Does not affect the $ADR filter."
-        )
-        # ATR row — "Stop ×" mirrors the $ADR row's: it scales the
-        # informational ATR Stop column (Close − mult × ATR) and has no
-        # effect on the Min/Max $ range filter.
-        self._add("atr", "ATR (Avg True Range $)", [
-            {"name": "period", "label": "Period", "type": "int", "default": 14, "min": 1, "max": 200},
-            {"name": "min_val", "label": "Min $", "type": "float", "default": 0.50, "min": 0.0, "max": 9999.0, "step": 0.25},
-            {"name": "max_val", "label": "Max $", "type": "float", "default": 999.0, "min": 0.0, "max": 9999.0, "step": 1.0},
-            {"name": "stop_mult", "label": "Stop col ×", "type": "float", "default": 2.0, "min": 0.1, "max": 10.0, "step": 0.1, "decimals": 1},
-        ])
-        self.rows["atr"].set_enabled(False)
-        self.rows["atr"].spinboxes["stop_mult"].setToolTip(
-            "Multiplier for the ATR Stop results column only "
-            "(stop = Close − mult × ATR). Does not affect the ATR filter."
-        )
-
-        # --- Volatility Contraction ---
-        self._section("Volatility Contraction")
-
-        self._add("bbw", "Bollinger Band Width", [
-            {"name": "period", "label": "Period", "type": "int", "default": 20, "min": 1, "max": 200},
-            {"name": "num_std", "label": "Std", "type": "float", "default": 2.0, "min": 0.1, "max": 5.0, "step": 0.1},
-            {"name": "max_bbw", "label": "Max", "type": "float", "default": 0.10, "min": 0.0, "max": 5.0, "step": 0.01},
-        ])
-        self.rows["bbw"].set_enabled(False)
-
-        self._add("atr_ratio", "ATR Ratio (Short/Long)", [
-            {"name": "short", "label": "Short", "type": "int", "default": 5, "min": 1, "max": 100},
-            {"name": "long", "label": "Long", "type": "int", "default": 50, "min": 1, "max": 500},
-            {"name": "max_ratio", "label": "Max", "type": "float", "default": 0.75, "min": 0.0, "max": 5.0, "step": 0.05},
-        ])
-        self.rows["atr_ratio"].set_enabled(False)
-
-        # --- Volume / Liquidity ---
-        self._section("Volume / Liquidity")
-
-        self._add("vol_dryup", "Volume Dry-Up Ratio", [
-            {"name": "recent", "label": "Recent", "type": "int", "default": 10, "min": 1, "max": 200},
-            {"name": "prior", "label": "Prior", "type": "int", "default": 20, "min": 1, "max": 200},
-            {"name": "max_ratio", "label": "Max", "type": "float", "default": 0.70, "min": 0.0, "max": 5.0, "step": 0.05},
-        ])
-        self.rows["vol_dryup"].set_enabled(False)
-
-        # min_price's "value" is just `price`, which is always shown.
-        # A display-only mode would be a no-op — suppress the checkbox.
-        self._add("min_price", "Minimum Price", [
-            {"name": "floor", "label": "$", "type": "float", "default": 10.0, "min": 0.0, "max": 99999.0, "step": 1.0},
-        ], display_only_supported=False)
-        self._add("avg_vol", "Average Volume (shares)", [
-            {"name": "lookback", "label": "Days", "type": "int", "default": 20, "min": 1, "max": 200},
-            {"name": "min_vol", "label": "Min", "type": "float", "default": 200000.0, "min": 0.0, "max": 999999999.0, "step": 10000.0, "decimals": 0},
-        ])
-        self._add("dollar_vol", "Average Dollar Volume", [
-            {"name": "lookback", "label": "Days", "type": "int", "default": 20, "min": 1, "max": 200},
-            {"name": "min_dv", "label": "Min $", "type": "float", "default": 5000000.0, "min": 0.0, "max": 999999999999.0, "step": 1000000.0, "decimals": 0},
-        ])
-
-        # RVOL — last bar's volume vs the mean of the prior N bars
-        # (excluding the last bar). Simple mean-based latest-bar ratio;
-        # independent of surge_ignition's median-based volume gate.
-        self._add("rvol", "Relative Volume (RVOL)", [
-            {"name": "lookback", "label": "Days", "type": "int", "default": 20, "min": 1, "max": 200},
-            {"name": "min_ratio", "label": "Min", "type": "float", "default": 1.5, "min": 0.1, "max": 50.0, "step": 0.1},
-        ])
-        self.rows["rvol"].set_enabled(False)
-
-        # --- Earnings Filters ---
-        # --- Realized volatility + price dispersion (v7.0.0) ---
-        # Every figure here is annualized and in percent so it can be read
-        # straight against an options implied-vol quote; HV Rank / Percentile
-        # are 0-100. Defaults on every band are wide enough to be inert, so
-        # ticking a row on without touching its bounds filters nothing.
-        self._section("Volatility")
-
-        self._add("hv", "Historical Volatility (ann.)", [
-            {"name": "lookback", "label": "Lookback", "type": "int", "default": 20, "min": 2, "max": 504},
-            {"name": "min_hv", "label": "Min %", "type": "float", "default": 0.0, "min": 0.0, "max": 300.0, "step": 5.0},
-            {"name": "max_hv", "label": "Max %", "type": "float", "default": 300.0, "min": 0.0, "max": 300.0, "step": 5.0},
-        ])
-        self.rows["hv"].set_enabled(False)
-
-        self._add("yz", "Yang-Zhang Volatility (ann.)", [
-            {"name": "lookback", "label": "Lookback", "type": "int", "default": 20, "min": 2, "max": 504},
-            {"name": "min_yz", "label": "Min %", "type": "float", "default": 0.0, "min": 0.0, "max": 300.0, "step": 5.0},
-            {"name": "max_yz", "label": "Max %", "type": "float", "default": 300.0, "min": 0.0, "max": 300.0, "step": 5.0},
-        ])
-        self.rows["yz"].set_enabled(False)
-
-        self._add("atr_pct", "ATR % of Price", [
-            {"name": "period", "label": "Period", "type": "int", "default": 14, "min": 2, "max": 200},
-            {"name": "min_atr_pct", "label": "Min %", "type": "float", "default": 0.0, "min": 0.0, "max": 50.0, "step": 0.5},
-            {"name": "max_atr_pct", "label": "Max %", "type": "float", "default": 50.0, "min": 0.0, "max": 50.0, "step": 0.5},
-        ])
-        self.rows["atr_pct"].set_enabled(False)
-
-        self._add("hv_rank", "HV Rank (0-100)", [
-            {"name": "lookback", "label": "HV LB", "type": "int", "default": 20, "min": 2, "max": 504},
-            {"name": "window", "label": "Window", "type": "int", "default": 252, "min": 20, "max": 1260},
-            {"name": "min_rank", "label": "Min", "type": "float", "default": 0.0, "min": 0.0, "max": 100.0, "step": 5.0},
-            {"name": "max_rank", "label": "Max", "type": "float", "default": 100.0, "min": 0.0, "max": 100.0, "step": 5.0},
-        ])
-        self.rows["hv_rank"].set_enabled(False)
-
-        self._add("hv_pct", "HV Percentile (0-100)", [
-            {"name": "lookback", "label": "HV LB", "type": "int", "default": 20, "min": 2, "max": 504},
-            {"name": "window", "label": "Window", "type": "int", "default": 252, "min": 20, "max": 1260},
-            {"name": "min_pct", "label": "Min", "type": "float", "default": 0.0, "min": 0.0, "max": 100.0, "step": 5.0},
-            {"name": "max_pct", "label": "Max", "type": "float", "default": 100.0, "min": 0.0, "max": 100.0, "step": 5.0},
-        ])
-        self.rows["hv_pct"].set_enabled(False)
-
-        # Standard deviations of the scan-end close from the comparison
-        # period's mean close. 5Y / 1Y / 6M measure backward from the scan END
-        # date, not from today, so a backdated scan sees only what its own end
-        # date could have seen. "P" uses the scan period itself.
-        self._add("price_zscore", "Price Std Devs from Mean", [
-            {"name": "period", "label": "Period", "type": "combo",
-             "default": "1y", "width": 140,
-             "choices": [("5y", "5Y"), ("1y", "1Y"), ("6m", "6M"),
-                         ("p", "P (scan period)")]},
-            {"name": "min_z", "label": "Min SD", "type": "float", "default": -5.0, "min": -5.0, "max": 5.0, "step": 0.25},
-            {"name": "max_z", "label": "Max SD", "type": "float", "default": 5.0, "min": -5.0, "max": 5.0, "step": 0.25},
-        ])
-        self.rows["price_zscore"].set_enabled(False)
-
-        self._section("Earnings Filters")
-
-        # NOTE: per-row "Include No Data" checkboxes were removed —
-        # NaN handling is now driven by TWO global toolbar toggles in
-        # MainWindow: "Earnings Dates" (gates days_since/until filters)
-        # and "Earnings Data" (gates the 6 Zacks per-quarter filters
-        # and consec beats). Defaults (both off) are "NaN passes the
-        # filter" so non-earnings filters can still operate on tickers
-        # Zacks doesn't cover. See ScanParams.earnings_dates_only and
-        # ScanParams.earnings_data_only.
-        self._add("days_since_er", "Days Since Last Earnings", [
-            {"name": "min_days", "label": "Min", "type": "int", "default": 0, "min": 0, "max": 365},
-            {"name": "max_days", "label": "Max", "type": "int", "default": 90, "min": 0, "max": 365},
-        ])
-        self.rows["days_since_er"].set_enabled(False)
-
-        self._add("days_until_er", "Days Until Next Earnings", [
-            {"name": "min_days", "label": "Min", "type": "int", "default": 5, "min": 0, "max": 365},
-        ])
-        self.rows["days_until_er"].set_enabled(False)
-
-        self._add("days_until_er_max", "Days Until ER (Max)", [
-            {"name": "max_days", "label": "Max", "type": "int", "default": 0, "min": 0, "max": 365},
-        ])
-        self.rows["days_until_er_max"].set_enabled(False)
-
-        # --- Per-quarter Earnings (Zacks) — Phase 7 §7.1 ---
-        self._section("Per-Quarter Earnings (Zacks)")
-
-        self._add("reported_eps", "Current Reported EPS (min)", [
-            {"name": "min_val", "label": "Min", "type": "float", "default": 0.0, "min": -9999.0, "max": 9999.0, "step": 0.05},
-        ])
-        self.rows["reported_eps"].set_enabled(False)
-
-        self._add("surprise_eps_dollar", "Current Surprise EPS $ (min)", [
-            {"name": "min_val", "label": "Min $", "type": "float", "default": 0.0, "min": -9999.0, "max": 9999.0, "step": 0.05},
-        ])
-        self.rows["surprise_eps_dollar"].set_enabled(False)
-
-        self._add("surprise_eps_pct", "Current Surprise EPS % (min)", [
-            {"name": "min_val", "label": "Min %", "type": "float", "default": 0.0, "min": -9999.0, "max": 9999.0, "step": 1.0},
-        ])
-        self.rows["surprise_eps_pct"].set_enabled(False)
-
-        self._add("reported_rev", "Current Reported Revenue (min, $M)", [
-            {"name": "min_val", "label": "Min $M", "type": "float", "default": 0.0, "min": 0.0, "max": 9999999.0, "step": 10.0},
-        ])
-        self.rows["reported_rev"].set_enabled(False)
-
-        self._add("surprise_rev_dollar", "Current Surprise Rev $ (min, $M)", [
-            {"name": "min_val", "label": "Min $M", "type": "float", "default": 0.0, "min": -999999.0, "max": 999999.0, "step": 10.0},
-        ])
-        self.rows["surprise_rev_dollar"].set_enabled(False)
-
-        self._add("surprise_rev_pct", "Current Surprise Rev % (min)", [
-            {"name": "min_val", "label": "Min %", "type": "float", "default": 0.0, "min": -9999.0, "max": 9999.0, "step": 1.0},
-        ])
-        self.rows["surprise_rev_pct"].set_enabled(False)
-
-        # YoY % filters — derived at fill-finalize time from the same-
-        # quarter-prior-year row. NaN when prior year missing; behaves
-        # like the surprise % filters under earnings_data_only.
-        self._add("yoy_eps_pct", "Current YoY EPS % (min)", [
-            {"name": "min_val", "label": "Min %", "type": "float", "default": 0.0, "min": -9999.0, "max": 9999.0, "step": 1.0},
-        ])
-        self.rows["yoy_eps_pct"].set_enabled(False)
-
-        self._add("yoy_rev_pct", "Current YoY Rev % (min)", [
-            {"name": "min_val", "label": "Min %", "type": "float", "default": 0.0, "min": -9999.0, "max": 9999.0, "step": 1.0},
-        ])
-        self.rows["yoy_rev_pct"].set_enabled(False)
-
-        # --- Consecutive Beats — Phase 7 §7.3 ---
-        # When checked, the individual EPS/Rev filters above are greyed
-        # out (handled by _on_beats_toggled below) and Sequenced Run is
-        # locked out (main_window listens to beats_filter_toggled).
-
-        # Min spinbox allows 0 — when set to 0, the streak filter passes
-        # everyone (streak >= 0 is always true) AND the display-only
-        # red-on-fail never fires (streak < 0 is impossible). Lets the
-        # user surface the streak count + Q-i blocks for context without
-        # any threshold gating or red coloring.
-        # Quarter Cap spinbox: 0 = no cap; 1-20 limits the quarters this
-        # row's streak is counted over. How many Q-i blocks the table shows
-        # is shared by every active quarter row — the highest cap wins, no
-        # cap = 20 (`scanner.q_block_count`, v8.0.2).
-        self._add("consec_eps_beats", "Consecutive EPS Beats", [
-            {"name": "min_count", "label": "Min", "type": "int", "default": 3, "min": 0, "max": 50},
-            {"name": "threshold_pct", "label": "Threshold %", "type": "float", "default": 0.0, "min": -9999.0, "max": 9999.0, "step": 0.5},
-            {"name": "quarter_cap", "label": "Q Cap", "type": "int", "default": 0, "min": 0, "max": 20},
-            # v6.3.0: the same Series / Backward Only pair the accelerating
-            # rows carry. Backward Only DEFAULTS ON here, which is exactly the
-            # trailing-streak behaviour beats always had — an existing preset
-            # selects identically. Unticking it lets a streak that ended a few
-            # quarters ago still qualify.
-                {"name": "selection", "label": "Series", "type": "combo",
-                 "default": "longest", "width": 120,
-                 "choices": [("longest", "Longest"),
-                             ("most_recent", "Most Recent")]},
-                {"name": "backward_only", "label": "Backward Only",
-                 "type": "checkbox", "default": True},
-                *_period_stat_fields(),
-        ])
-        self.rows["consec_eps_beats"].set_enabled(False)
-        self._wire_backward_only_fields("consec_eps_beats")
-        self._wire_period_stat_fields("consec_eps_beats")
-
-        self._add("consec_rev_beats", "Consecutive Rev Beats", [
-            {"name": "min_count", "label": "Min", "type": "int", "default": 3, "min": 0, "max": 50},
-            {"name": "threshold_pct", "label": "Threshold %", "type": "float", "default": 0.0, "min": -9999.0, "max": 9999.0, "step": 0.5},
-            {"name": "quarter_cap", "label": "Q Cap", "type": "int", "default": 0, "min": 0, "max": 20},
-                {"name": "selection", "label": "Series", "type": "combo",
-                 "default": "longest", "width": 120,
-                 "choices": [("longest", "Longest"),
-                             ("most_recent", "Most Recent")]},
-                {"name": "backward_only", "label": "Backward Only",
-                 "type": "checkbox", "default": True},
-                *_period_stat_fields(),
-        ])
-        self.rows["consec_rev_beats"].set_enabled(False)
-        self._wire_backward_only_fields("consec_rev_beats")
-        self._wire_period_stat_fields("consec_rev_beats")
-
-        # Wire grey-out behavior — beats checkbox disables the matching
-        # individual filter rows, and emits beats_filter_toggled so the
-        # main window can lock out Sequenced Run.
-        self.rows["consec_eps_beats"].toggle.toggled.connect(
-            self._on_eps_beats_toggled
-        )
-        self.rows["consec_rev_beats"].toggle.toggled.connect(
-            self._on_rev_beats_toggled
-        )
-
-        # --- Consecutive YoY Growth (earnings-filters-spec Part 1) ---
-        # Same shape as the beats rows above (Min / Threshold / Q Cap),
-        # measuring YoY growth instead of surprise. Unlike beats these
-        # do NOT lock the individual EPS/Rev rows or the Sequenced Run
-        # controls: they add three scalar columns rather than a wide
-        # multi-quarter block, so there is nothing to conflict with.
-        # Q Cap: 0 = no cap; 1-40 restricts the pool to that many of the
-        # most recently reported quarters.
-        self._section("Consecutive YoY Growth")
-
-        # v6.3.0: Series / Backward Only, defaulting to the historical
-        # behaviour — longest run ANYWHERE in the pool, no anchor. Ticking
-        # Backward Only is what "the streak must still be live" requires;
-        # before this the only approximation was Q Cap == Min.
-        self._add("consec_eps_growth", "Consecutive YoY EPS Growth", [
-            {"name": "min_count", "label": "Min", "type": "int", "default": 3, "min": 0, "max": 50},
-            {"name": "threshold_pct", "label": "Growth %", "type": "float", "default": 0.0, "min": -9999.0, "max": 9999.0, "step": 1.0},
-            {"name": "quarter_cap", "label": "Q Cap", "type": "int", "default": 0, "min": 0, "max": 40},
-                {"name": "selection", "label": "Series", "type": "combo",
-                 "default": "longest", "width": 120,
-                 "choices": [("longest", "Longest"),
-                             ("most_recent", "Most Recent")]},
-                {"name": "backward_only", "label": "Backward Only",
-                 "type": "checkbox", "default": False},
-                *_period_stat_fields(),
-        ])
-        self.rows["consec_eps_growth"].set_enabled(False)
-        self._wire_backward_only_fields("consec_eps_growth")
-        self._wire_period_stat_fields("consec_eps_growth")
-
-        self._add("consec_rev_growth", "Consecutive YoY Rev Growth", [
-            {"name": "min_count", "label": "Min", "type": "int", "default": 3, "min": 0, "max": 50},
-            {"name": "threshold_pct", "label": "Growth %", "type": "float", "default": 0.0, "min": -9999.0, "max": 9999.0, "step": 1.0},
-            {"name": "quarter_cap", "label": "Q Cap", "type": "int", "default": 0, "min": 0, "max": 40},
-                {"name": "selection", "label": "Series", "type": "combo",
-                 "default": "longest", "width": 120,
-                 "choices": [("longest", "Longest"),
-                             ("most_recent", "Most Recent")]},
-                {"name": "backward_only", "label": "Backward Only",
-                 "type": "checkbox", "default": False},
-                *_period_stat_fields(),
-        ])
-        self.rows["consec_rev_growth"].set_enabled(False)
-        self._wire_backward_only_fields("consec_rev_growth")
-        self._wire_period_stat_fields("consec_rev_growth")
-
-        # --- Accelerating Quarters (spec Part 2) ---
-        # Four discrete rows rather than one row with a metric selector,
-        # matching the pattern the beats filters already set (one row
-        # per metric) — and so that two metrics can be required at once.
-        #
-        # `Min Count` floors at 2 (spec Part 5 item 2): a "series" of one
-        # quarter contains no acceleration step and cannot mean anything.
-        # `Step pp` is in PERCENTAGE POINTS — 20 -> 25 is +5, not +25%.
-        # `Backward Only` greys out `Selection`; see
-        # `_wire_backward_only_fields`.
-        self._section("Consecutive Accelerating Quarters")
-
-        for _key, _label in (
-            ("accel_eps_surp", "Accel Quarters — EPS Surprise"),
-            ("accel_rev_surp", "Accel Quarters — Rev Surprise"),
-            ("accel_eps_yoy", "Accel Quarters — YoY EPS Growth"),
-            ("accel_rev_yoy", "Accel Quarters — YoY Rev Growth"),
-        ):
-            self._add(_key, _label, [
-                {"name": "min_start_pct", "label": "Start %", "type": "float",
-                 "default": 0.0, "min": -9999.0, "max": 9999.0, "step": 1.0},
-                {"name": "min_step_pct", "label": "Step pp", "type": "float",
-                 "default": 5.0, "min": 0.0, "max": 9999.0, "step": 1.0},
-                {"name": "min_count", "label": "Min Count", "type": "int",
-                 "default": 3, "min": 2, "max": 40},
-                {"name": "quarter_cap", "label": "Q Cap", "type": "int",
-                 "default": 0, "min": 0, "max": 40},
-                {"name": "selection", "label": "Series", "type": "combo",
-                 "default": "longest", "width": 120,
-                 "choices": [("longest", "Longest"),
-                             ("most_recent", "Most Recent")]},
-                {"name": "backward_only", "label": "Backward Only",
-                 "type": "checkbox", "default": False},
-                *_period_stat_fields(),
-            ])
-            self.rows[_key].set_enabled(False)
-            self._wire_backward_only_fields(_key)
-            self._wire_period_stat_fields(_key)
-
-        # --- Options (v7.0.0, goal 3) ---
-        # Scraped finviz characteristics plus the per-period computed Beta.
-        # These do NOT vary by scan period: no history is kept for them, so
-        # filtering on them filters every period of a multi-timeframe run
-        # against the same most-recent values. That is deliberate.
-        self._section("Options")
-
-        from .. import finviz_snapshot as _fvs
-
-        # Frequency (v8.0.0) sits BEFORE Lookback on purpose: a preset
-        # restores parameters in this order, and choosing a frequency by hand
-        # resets Lookback to that frequency's natural span (see
-        # `_wire_beta_frequency`) — restoring Lookback second keeps the
-        # preset's own value. Weekly / Monthly use simple period returns,
-        # the convention finviz's 5Y monthly Beta follows.
-        self._add("beta_calc", "Beta (calc, vs SPY)", [
-            {"name": "frequency", "label": "Returns", "type": "combo",
-             "default": "daily", "width": 100,
-             "choices": [("daily", "Daily"), ("weekly", "Weekly"),
-                         ("monthly", "Monthly")]},
-            {"name": "lookback", "label": "Lookback", "type": "int",
-             "default": 252, "min": 12, "max": 1260},
-            {"name": "min_beta", "label": "Min", "type": "float",
-             "default": -5.0, "min": -5.0, "max": 10.0, "step": 0.1},
-            {"name": "max_beta", "label": "Max", "type": "float",
-             "default": 10.0, "min": -5.0, "max": 10.0, "step": 0.1},
-        ])
-        self.rows["beta_calc"].set_enabled(False)
-        self._wire_beta_frequency()
-
-        for _key, _label in _fvs.OPTIONS_FIELDS:
-            if _key in _fvs.BOOL_FIELDS:
-                # Optionable / Shortable are yes-no, so a min/max band would
-                # be nonsense. A tri-state combo keeps "don't care" available
-                # as the default without needing a second checkbox.
-                self._add(f"fv_{_key}", _label, [
-                    {"name": "want", "label": "Require", "type": "combo",
-                     "default": "any", "width": 110,
-                     "choices": [("any", "Any"), ("yes", "Yes"), ("no", "No")]},
-                ])
+        # Every row comes from its registry entry (`filters/`), in the
+        # v8.2.0 panel order: section headers, rows, and the collapsible
+        # Finviz Additional sub-sections (all CLOSED, so a user who never
+        # touches finviz filters sees a few header lines, not 80 rows).
+        # Each row's starting Filter state, control tooltips and wiring
+        # (greyouts, the beats lock, Info rows' disabled Filter) are part of
+        # its entry — see `_add_spec`.
+        _body = None
+        for _item in _reg.panel_layout():
+            if _item[0] == "section":
+                self._section(_item[1])
+                _body = None
+            elif _item[0] == "collapsible":
+                _body = self._collapsible(_item[1])
             else:
-                self._add(f"fv_{_key}", _label, _finviz_range_fields(_key))
-            self.rows[f"fv_{_key}"].set_enabled(False)
-
-        # --- Finviz Additional (v7.0.0, goal 4) ---
-        # 80 range filters. Every sub-section starts COLLAPSED so a user who
-        # never touches these sees eight header lines rather than eighty rows.
-        self._section("Finviz Additional")
-        for _title, _items in _fvs.FINVIZ_GROUPS:
-            _body = self._collapsible(_title)
-            for _key, _label in _items:
-                self._add(f"fv_{_key}", _label, _finviz_range_fields(_key),
-                          target=_body)
-                self.rows[f"fv_{_key}"].set_enabled(False)
-
-        # Info (v8.0.0): the eleven parsed fields that are shown but never
-        # filtered — latest-day price/volume figures and the free-text cells.
-        # Display Only is the only meaningful state, so the Filter toggle is
-        # switched off and disabled rather than removed, keeping every row's
-        # two checkboxes in the same columns down the panel.
-        _body = self._collapsible("Info")
-        for _key, _label in _fvs.INFO_FIELDS:
-            self._add(f"fv_{_key}", _label, [], target=_body)
-            _row = self.rows[f"fv_{_key}"]
-            _row.set_enabled(False)
-            _row.toggle.setEnabled(False)
-            _row.toggle.setToolTip(
-                "Info fields are shown, never filtered — use Display Only "
-                "(the red box) to add this column to the results.")
+                _kind, _spec, _sub = _item
+                self._add_spec(_spec.key, target=_body if _sub else None)
 
         self.vbox.addStretch()
         self.setWidget(container)
@@ -1326,6 +659,29 @@ class IndicatorPanel(QScrollArea):
         )
 
     # ── Accelerating-quarters field greyout ──────────────────────────
+
+    def _wire_series_row(self, key: str):
+        """A series row's wiring: Backward Only greys Series, each Period
+        checkbox greys its threshold (v9.0.0 registry panel hook)."""
+        self._wire_backward_only_fields(key)
+        self._wire_period_stat_fields(key)
+
+    def _wire_beats_row(self, key: str):
+        """A beats row also locks its side's current-quarter rows."""
+        self._wire_series_row(key)
+        slot = (self._on_eps_beats_toggled if key == "consec_eps_beats"
+                else self._on_rev_beats_toggled)
+        self.rows[key].toggle.toggled.connect(slot)
+
+    def _finviz_info_row(self, key: str):
+        """Info rows are shown, never filtered: Filter is switched off
+        and disabled rather than removed, keeping every row's two
+        checkboxes in the same columns down the panel."""
+        row = self.rows[key]
+        row.toggle.setEnabled(False)
+        row.toggle.setToolTip(
+            "Info fields are shown, never filtered — use Display Only "
+            "(the red box) to add this column to the results.")
 
     def _wire_backward_only_fields(self, key: str):
         """Grey out a series row's `Series` selector while `Backward Only`
@@ -1380,7 +736,7 @@ class IndicatorPanel(QScrollArea):
 
     # ── Surge-mode field greyout ─────────────────────────────────────
 
-    def _wire_surge_mode_dependent_fields(self):
+    def _wire_surge_mode_dependent_fields(self, key: str = "surge"):
         """Connect the surge-mode combobox so only fields relevant to
         the selected algorithm are interactive.
 
@@ -1396,7 +752,7 @@ class IndicatorPanel(QScrollArea):
         `:disabled` look only mutes text by ~10% which is easy to
         miss on `#3c3c3c` background. The explicit style drops text
         to `#666` and background to `#2a2a2a`."""
-        row = self.rows["surge"]
+        row = self.rows[key]
         combo = row.spinboxes["mode"]
         days_widget = row.spinboxes.get("days")
         max_dd_widget = row.spinboxes.get("max_dd")
@@ -1526,12 +882,12 @@ class IndicatorPanel(QScrollArea):
     # monthly — the last is finviz's own Beta basis.
     _BETA_FREQ_LOOKBACK = {"daily": 252, "weekly": 104, "monthly": 60}
 
-    def _wire_beta_frequency(self):
+    def _wire_beta_frequency(self, key: str = "beta_calc"):
         """Choosing Daily / Weekly / Monthly by hand resets Lookback to that
         frequency's natural span, so 252 daily periods do not silently become
         252 months. `activated` fires only on a user's choice, never on a
         preset restore, so a saved Lookback is left exactly as saved."""
-        row = self.rows["beta_calc"]
+        row = self.rows[key]
         combo = row.spinboxes["frequency"]
         tip = ("Beta of the stock's returns against SPY, computed from the "
                "scan's own prices as of the scan END date.\n"
@@ -1551,6 +907,24 @@ class IndicatorPanel(QScrollArea):
                 row.set_value("lookback", self._BETA_FREQ_LOOKBACK[freq])
 
         combo.activated.connect(_on_activated)
+
+    def _add_spec(self, key: str, *, target=None):
+        """Build one family's row from its registry entry (v9.0.0): its
+        controls, its starting Filter state, any control tooltips, then
+        its wiring hook (greyouts, locks)."""
+        spec = _reg.get(key)
+        self._add(key, spec.label, [prm.control_spec() for prm in spec.params],
+                  display_only_supported=spec.display_only_supported,
+                  target=target)
+        row = self.rows[key]
+        if not spec.default_enabled:
+            row.set_enabled(False)
+        for prm in spec.params:
+            if prm.tooltip:
+                row.spinboxes[prm.name].setToolTip(prm.tooltip)
+        if spec.panel_hook:
+            getattr(self, spec.panel_hook)(key)
+        return row
 
     def _add(self, key: str, label: str, params: list[dict],
              *, display_only_supported: bool = True, target=None):
@@ -1614,275 +988,16 @@ class IndicatorPanel(QScrollArea):
         the ResultsTable color-pairing. Default 1 — covers timing
         offsets like after-hours report vs next-day price reaction.
         Persisted via QSettings; passed through from MainWindow."""
-        r = self.rows
         return self._ScanParams(
             start_date=start,
             end_date=end,
             earnings_dates_only=earnings_dates_only,
             earnings_data_only=earnings_data_only,
             match_color_tolerance_days=int(match_color_tolerance_days),
-            # SMA 1
-            sma1_enabled=r["sma1"].is_enabled(),
-            sma1_display_only=r["sma1"].is_display_only(),
-            sma1_period=r["sma1"].value("period"),
-            # SMA 2
-            sma2_enabled=r["sma2"].is_enabled(),
-            sma2_display_only=r["sma2"].is_display_only(),
-            sma2_period=r["sma2"].value("period"),
-            # STI
-            sti_enabled=r["sti"].is_enabled(),
-            sti_display_only=r["sti"].is_display_only(),
-            sti_short_lb=r["sti"].value("short_lb"),
-            sti_long_lb=r["sti"].value("long_lb"),
-            sti_threshold=r["sti"].value("threshold"),
-            # Distance from high
-            dist_high_enabled=r["dist_high"].is_enabled(),
-            dist_high_display_only=r["dist_high"].is_display_only(),
-            dist_high_max_pct=r["dist_high"].value("max_pct"),
-            # % Gain
-            pct_gain_enabled=r["pct_gain"].is_enabled(),
-            pct_gain_display_only=r["pct_gain"].is_display_only(),
-            pct_gain_min=r["pct_gain"].value("min_gain"),
-            # Top percentile (no display-only — population-level filter)
-            top_pct_enabled=r["top_pct"].is_enabled(),
-            top_pct_cutoff=r["top_pct"].value("cutoff"),
-            # Consecutive gaps
-            consec_gaps_enabled=r["consec_gaps"].is_enabled(),
-            consec_gaps_display_only=r["consec_gaps"].is_display_only(),
-            consec_gaps_min=int(r["consec_gaps"].value("min_gaps")),
-            # Consecutive gap-downs
-            consec_gaps_down_enabled=r["consec_gaps_down"].is_enabled(),
-            consec_gaps_down_display_only=r["consec_gaps_down"].is_display_only(),
-            consec_gaps_down_min=int(r["consec_gaps_down"].value("min_gaps")),
-            # Current gap
-            current_gap_enabled=r["current_gap"].is_enabled(),
-            current_gap_display_only=r["current_gap"].is_display_only(),
-            current_gap_min_pct=r["current_gap"].value("min_pct"),
-            # Max Positive Gap
-            max_gap_enabled=r["max_gap"].is_enabled(),
-            max_gap_display_only=r["max_gap"].is_display_only(),
-            max_gap_min_pct=r["max_gap"].value("min_pct"),
-            # Max Negative Gap
-            max_neg_gap_enabled=r["max_neg_gap"].is_enabled(),
-            max_neg_gap_display_only=r["max_neg_gap"].is_display_only(),
-            max_neg_gap_min_pct=r["max_neg_gap"].value("min_pct"),
-            # Surge Detection — see ScanParams.surge_mode for semantics.
-            # `surge_use_high_low` is preserved for back-compat (kept in
-            # sync with mode="high_low" so legacy callers reading the
-            # bool still see consistent state).
-            surge_enabled=r["surge"].is_enabled(),
-            surge_display_only=r["surge"].is_display_only(),
-            surge_min_pct=r["surge"].value("min_pct"),
-            surge_days=int(r["surge"].value("days")),
-            surge_mode=r["surge"].value("mode") or "trend",
-            surge_use_high_low=(r["surge"].value("mode") == "high_low"),
-            surge_max_drawdown_pct=r["surge"].value("max_dd"),
-            surge_ignition_vol_mult=float(
-                r["surge"].value("vol_mult") or 2.0
-            ),
-            surge_ignition_min_pct=float(
-                r["surge"].value("ig_min_pct") or 5.0
-            ),
-            # ADR (momentum — minimum)
-            adr_enabled=r["adr"].is_enabled(),
-            adr_display_only=r["adr"].is_display_only(),
-            adr_lookback=r["adr"].value("lookback"),
-            adr_min_pct=r["adr"].value("min_pct"),
-            # $ADR (dollar daily range) — shares the ADR% row's
-            # lookback; "Stop col ×" drives the ADR Stop column only.
-            adr_dollar_enabled=r["adr_dollar"].is_enabled(),
-            adr_dollar_display_only=r["adr_dollar"].is_display_only(),
-            adr_dollar_min=r["adr_dollar"].value("min_val"),
-            adr_stop_multiplier=float(r["adr_dollar"].value("stop_mult")),
-            # ATR (absolute) — "Stop col ×" drives the ATR Stop column only.
-            atr_enabled=r["atr"].is_enabled(),
-            atr_display_only=r["atr"].is_display_only(),
-            atr_period=r["atr"].value("period"),
-            atr_min=r["atr"].value("min_val"),
-            atr_max=r["atr"].value("max_val"),
-            atr_stop_multiplier=float(r["atr"].value("stop_mult")),
-            # BBW
-            # --- Realized volatility + price z-score (v7.0.0) ---
-            hv_enabled=r["hv"].is_enabled(),
-            hv_display_only=r["hv"].is_display_only(),
-            hv_lookback=int(r["hv"].value("lookback")),
-            hv_min=r["hv"].value("min_hv"),
-            hv_max=r["hv"].value("max_hv"),
-
-            yz_enabled=r["yz"].is_enabled(),
-            yz_display_only=r["yz"].is_display_only(),
-            yz_lookback=int(r["yz"].value("lookback")),
-            yz_min=r["yz"].value("min_yz"),
-            yz_max=r["yz"].value("max_yz"),
-
-            atr_pct_enabled=r["atr_pct"].is_enabled(),
-            atr_pct_display_only=r["atr_pct"].is_display_only(),
-            atr_pct_period=int(r["atr_pct"].value("period")),
-            atr_pct_min=r["atr_pct"].value("min_atr_pct"),
-            atr_pct_max=r["atr_pct"].value("max_atr_pct"),
-
-            hv_rank_enabled=r["hv_rank"].is_enabled(),
-            hv_rank_display_only=r["hv_rank"].is_display_only(),
-            hv_rank_lookback=int(r["hv_rank"].value("lookback")),
-            hv_rank_window=int(r["hv_rank"].value("window")),
-            hv_rank_min=r["hv_rank"].value("min_rank"),
-            hv_rank_max=r["hv_rank"].value("max_rank"),
-
-            hv_pct_enabled=r["hv_pct"].is_enabled(),
-            hv_pct_display_only=r["hv_pct"].is_display_only(),
-            hv_pct_lookback=int(r["hv_pct"].value("lookback")),
-            hv_pct_window=int(r["hv_pct"].value("window")),
-            hv_pct_min=r["hv_pct"].value("min_pct"),
-            hv_pct_max=r["hv_pct"].value("max_pct"),
-
-            price_zscore_enabled=r["price_zscore"].is_enabled(),
-            price_zscore_display_only=r["price_zscore"].is_display_only(),
-            price_zscore_period=r["price_zscore"].value("period"),
-            price_zscore_min=r["price_zscore"].value("min_z"),
-            price_zscore_max=r["price_zscore"].value("max_z"),
-
-            bbw_enabled=r["bbw"].is_enabled(),
-            bbw_display_only=r["bbw"].is_display_only(),
-            bbw_period=r["bbw"].value("period"),
-            bbw_num_std=r["bbw"].value("num_std"),
-            bbw_max=r["bbw"].value("max_bbw"),
-            # ATR ratio
-            atr_ratio_enabled=r["atr_ratio"].is_enabled(),
-            atr_ratio_display_only=r["atr_ratio"].is_display_only(),
-            atr_short=r["atr_ratio"].value("short"),
-            atr_long=r["atr_ratio"].value("long"),
-            atr_max_ratio=r["atr_ratio"].value("max_ratio"),
-            # Volume dry-up
-            vol_dryup_enabled=r["vol_dryup"].is_enabled(),
-            vol_dryup_display_only=r["vol_dryup"].is_display_only(),
-            vol_dryup_recent=r["vol_dryup"].value("recent"),
-            vol_dryup_prior=r["vol_dryup"].value("prior"),
-            vol_dryup_max_ratio=r["vol_dryup"].value("max_ratio"),
-            # Min price (no display-only — `price` always shown)
-            min_price_enabled=r["min_price"].is_enabled(),
-            min_price_floor=r["min_price"].value("floor"),
-            # Avg volume
-            avg_vol_enabled=r["avg_vol"].is_enabled(),
-            avg_vol_display_only=r["avg_vol"].is_display_only(),
-            avg_vol_lookback=r["avg_vol"].value("lookback"),
-            avg_vol_min=r["avg_vol"].value("min_vol"),
-            # Dollar volume
-            dollar_vol_enabled=r["dollar_vol"].is_enabled(),
-            dollar_vol_display_only=r["dollar_vol"].is_display_only(),
-            dollar_vol_lookback=r["dollar_vol"].value("lookback"),
-            dollar_vol_min=r["dollar_vol"].value("min_dv"),
-            # RVOL (Relative Volume)
-            rvol_enabled=r["rvol"].is_enabled(),
-            rvol_display_only=r["rvol"].is_display_only(),
-            rvol_lookback=int(r["rvol"].value("lookback")),
-            rvol_min=r["rvol"].value("min_ratio"),
-            # RS vs S&P 500
-            rs_market_enabled=r["rs_market"].is_enabled(),
-            rs_market_display_only=r["rs_market"].is_display_only(),
-            rs_market_lookback=r["rs_market"].value("lookback"),
-            rs_market_scan_window=bool(r["rs_market"].value("scan_window")),
-            rs_market_min=r["rs_market"].value("min_ratio"),
-            # RS vs NASDAQ
-            rs_nasdaq_enabled=r["rs_nasdaq"].is_enabled(),
-            rs_nasdaq_display_only=r["rs_nasdaq"].is_display_only(),
-            rs_nasdaq_lookback=r["rs_nasdaq"].value("lookback"),
-            rs_nasdaq_scan_window=bool(r["rs_nasdaq"].value("scan_window")),
-            rs_nasdaq_min=r["rs_nasdaq"].value("min_ratio"),
-            # RS vs Sector
-            rs_sector_enabled=r["rs_sector"].is_enabled(),
-            rs_sector_display_only=r["rs_sector"].is_display_only(),
-            rs_sector_lookback=r["rs_sector"].value("lookback"),
-            rs_sector_scan_window=bool(r["rs_sector"].value("scan_window")),
-            rs_sector_min=r["rs_sector"].value("min_ratio"),
-            # Days since earnings
-            days_since_earnings_enabled=r["days_since_er"].is_enabled(),
-            days_since_earnings_display_only=r["days_since_er"].is_display_only(),
-            days_since_min=r["days_since_er"].value("min_days"),
-            days_since_max=r["days_since_er"].value("max_days"),
-            # Days until earnings (min)
-            days_until_earnings_enabled=r["days_until_er"].is_enabled(),
-            days_until_earnings_display_only=r["days_until_er"].is_display_only(),
-            days_until_min=r["days_until_er"].value("min_days"),
-            # Days until earnings (max)
-            days_until_max_enabled=r["days_until_er_max"].is_enabled(),
-            days_until_max_display_only=r["days_until_er_max"].is_display_only(),
-            days_until_max=r["days_until_er_max"].value("max_days"),
-            # Per-quarter Zacks earnings (Phase 7 §7.1).
-            # NOTE: per-row include_no_data was removed — NaN behavior
-            # is now driven by the global earnings_data_only flag set
-            # at the MainWindow toolbar level.
-            reported_eps_enabled=r["reported_eps"].is_enabled(),
-            reported_eps_display_only=r["reported_eps"].is_display_only(),
-            reported_eps_min=r["reported_eps"].value("min_val"),
-            surprise_eps_dollar_enabled=r["surprise_eps_dollar"].is_enabled(),
-            surprise_eps_dollar_display_only=r["surprise_eps_dollar"].is_display_only(),
-            surprise_eps_dollar_min=r["surprise_eps_dollar"].value("min_val"),
-            surprise_eps_pct_enabled=r["surprise_eps_pct"].is_enabled(),
-            surprise_eps_pct_display_only=r["surprise_eps_pct"].is_display_only(),
-            surprise_eps_pct_min=r["surprise_eps_pct"].value("min_val"),
-            reported_rev_enabled=r["reported_rev"].is_enabled(),
-            reported_rev_display_only=r["reported_rev"].is_display_only(),
-            reported_rev_min=r["reported_rev"].value("min_val"),
-            surprise_rev_dollar_enabled=r["surprise_rev_dollar"].is_enabled(),
-            surprise_rev_dollar_display_only=r["surprise_rev_dollar"].is_display_only(),
-            surprise_rev_dollar_min=r["surprise_rev_dollar"].value("min_val"),
-            surprise_rev_pct_enabled=r["surprise_rev_pct"].is_enabled(),
-            surprise_rev_pct_display_only=r["surprise_rev_pct"].is_display_only(),
-            surprise_rev_pct_min=r["surprise_rev_pct"].value("min_val"),
-            yoy_eps_pct_enabled=r["yoy_eps_pct"].is_enabled(),
-            yoy_eps_pct_display_only=r["yoy_eps_pct"].is_display_only(),
-            yoy_eps_pct_min=r["yoy_eps_pct"].value("min_val"),
-            yoy_rev_pct_enabled=r["yoy_rev_pct"].is_enabled(),
-            yoy_rev_pct_display_only=r["yoy_rev_pct"].is_display_only(),
-            yoy_rev_pct_min=r["yoy_rev_pct"].value("min_val"),
-            # Consecutive Beats (Phase 7 §7.3)
-            consec_eps_beats_enabled=r["consec_eps_beats"].is_enabled(),
-            consec_eps_beats_display_only=r["consec_eps_beats"].is_display_only(),
-            consec_eps_beats_min=int(r["consec_eps_beats"].value("min_count")),
-            consec_eps_beats_threshold_pct=r["consec_eps_beats"].value("threshold_pct"),
-            consec_eps_beats_quarter_cap=int(r["consec_eps_beats"].value("quarter_cap")),
-            consec_eps_beats_selection=r["consec_eps_beats"].value("selection"),
-            consec_eps_beats_backward_only=bool(r["consec_eps_beats"].value("backward_only")),
-            consec_rev_beats_enabled=r["consec_rev_beats"].is_enabled(),
-            consec_rev_beats_display_only=r["consec_rev_beats"].is_display_only(),
-            consec_rev_beats_min=int(r["consec_rev_beats"].value("min_count")),
-            consec_rev_beats_threshold_pct=r["consec_rev_beats"].value("threshold_pct"),
-            consec_rev_beats_quarter_cap=int(r["consec_rev_beats"].value("quarter_cap")),
-            consec_rev_beats_selection=r["consec_rev_beats"].value("selection"),
-            consec_rev_beats_backward_only=bool(r["consec_rev_beats"].value("backward_only")),
-
-            # --- Consecutive YoY Growth (spec Part 1) ---
-            consec_eps_growth_enabled=r["consec_eps_growth"].is_enabled(),
-            consec_eps_growth_display_only=r["consec_eps_growth"].is_display_only(),
-            consec_eps_growth_min=int(r["consec_eps_growth"].value("min_count")),
-            consec_eps_growth_threshold_pct=r["consec_eps_growth"].value("threshold_pct"),
-            consec_eps_growth_quarter_cap=int(r["consec_eps_growth"].value("quarter_cap")),
-            consec_eps_growth_selection=r["consec_eps_growth"].value("selection"),
-            consec_eps_growth_backward_only=bool(r["consec_eps_growth"].value("backward_only")),
-            consec_rev_growth_enabled=r["consec_rev_growth"].is_enabled(),
-            consec_rev_growth_display_only=r["consec_rev_growth"].is_display_only(),
-            consec_rev_growth_min=int(r["consec_rev_growth"].value("min_count")),
-            consec_rev_growth_threshold_pct=r["consec_rev_growth"].value("threshold_pct"),
-            consec_rev_growth_quarter_cap=int(r["consec_rev_growth"].value("quarter_cap")),
-            consec_rev_growth_selection=r["consec_rev_growth"].value("selection"),
-            consec_rev_growth_backward_only=bool(r["consec_rev_growth"].value("backward_only")),
-
-            # --- Accelerating Quarters (spec Part 2) ---
-            **_accel_scan_params(r),
-
-            # --- Period Avg / Max thresholds, all eight series rows ---
-            **_period_stat_scan_params(r),
-
-            # --- Options: per-period computed beta (v7.0.0) ---
-            beta_calc_enabled=r["beta_calc"].is_enabled(),
-            beta_calc_display_only=r["beta_calc"].is_display_only(),
-            beta_calc_lookback=int(r["beta_calc"].value("lookback")),
-            beta_calc_frequency=r["beta_calc"].value("frequency") or "daily",
-            beta_calc_min=r["beta_calc"].value("min_beta"),
-            beta_calc_max=r["beta_calc"].value("max_beta"),
-
-            # --- Finviz snapshot attribute filters (v7.0.0) ---
-            finviz_filters=_finviz_scan_params(r),
+            # Every family's toggles and parameters, read off its row the
+            # way its registry entry declares (`Param.read`), plus the
+            # finviz_filters dict.
+            **_reg.build_kwargs(self.rows),
         )
 
     def to_dict(self) -> dict:
@@ -2042,246 +1157,13 @@ class IndicatorPanel(QScrollArea):
 # Results table
 # ============================================================================
 
-def _fmt_date(x) -> str:
-    """Format a date value for the results table — short MM/DD/YY.
-    Returns '' for None / NaT / unparseable input so empty cells stay clean."""
-    if x is None:
-        return ""
-    try:
-        ts = pd.Timestamp(x)
-        if pd.isna(ts):
-            return ""
-        return ts.strftime("%m/%d/%y")
-    except Exception:
-        return str(x)
-
-
-def _fmt_period_pct(x) -> str:
-    """Format a Period Avg / Period Max cell — signed, two decimals, percent.
-
-    Signed like the other percentage columns so a contraction series reads
-    correctly: a Period Max of -2.10% is a very different statement from
-    +2.10%, and an unsigned render would hide it.
-
-    Named rather than a lambda so every Period column shares one object. The
-    populate loop keys some behaviour off formatter identity (`fmt is
-    _fmt_date`), and a shared name keeps that door open here too.
-
-    NaN never reaches this function from the results table — the populate
-    loop intercepts missing values and writes "N/A" itself — but the guard
-    stays because the export path formats through `_format_optional`, which
-    does call the formatter for some value shapes.
-    """
-    try:
-        if x is None or pd.isna(x):
-            return "N/A"
-    except (TypeError, ValueError):
-        pass
-    try:
-        return f"{float(x):+.2f}%"
-    except (TypeError, ValueError):
-        return str(x)
-
-
-# Column definitions: (header, dict_key, format_func)
-# Date sub-columns (Gain Start / Up Gap Start / Down Gap Start / Max Gap Date /
-# Min Gap Date / Surge Start) sit immediately to the right of the indicator
-# they index, so the value and the date that produced it travel together.
-RESULT_COLUMNS = [
-    ("Ticker",            "symbol",              str),
-    # F2 watchlist diffing: "NEW" when the ticker was absent from the
-    # previous run of the same (preset, period) key, "" otherwise. The
-    # column only renders when the scan-done diff populated the `chg`
-    # key in the result df (always, post-F2) — older frames without it
-    # simply omit the column via the present-in-df gate below.
-    ("Chg",               "chg",                 lambda x: str(x) if x else ""),
-    ("Close",             "close",               lambda x: f"${x:.2f}"),
-    ("% Gain",            "pct_gain",            lambda x: f"{x:.1f}%"),
-    ("Gain Start",        "gain_start_date",     _fmt_date),
-    # Post-split-anchored momentum. A DIFFERENT MEASUREMENT, not a correction:
-    # `% Gain` is the true buy-and-hold return over the window, while these
-    # measure from the most recent split ex-date — the base the stock actually
-    # trades on now. N/A for any ticker without a split inside the window
-    # (the scan window here; the RS window for RS S&P P/S).
-    ("% Gain P/S",        "pct_gain_post_split", lambda x: f"{x:.1f}%"),
-    ("P/S Start",         "post_split_start_date", _fmt_date),
-    ("STI",               "sti",                 lambda x: f"{x:.3f}"),
-    ("Dist High %",       "dist_high_pct",       lambda x: f"{x:.1f}%"),
-    ("ADR%",              "adr_pct",             lambda x: f"{x:.2f}%"),
-    ("$ADR",              "adr_dollar",          lambda x: f"${x:.2f}"),
-    ("ADR Stop",          "adr_stop",            lambda x: f"${x:.2f}"),
-    ("ATR",               "atr",                 lambda x: f"${x:.2f}"),
-    ("ATR Stop",          "atr_stop",            lambda x: f"${x:.2f}"),
-    ("BBW",               "bbw",                 lambda x: f"{x:.4f}"),
-    ("ATR Ratio",         "atr_ratio",           lambda x: f"{x:.3f}"),
-    # Realized volatility (v7.0.0) — annualized percentages, so they read
-    # directly against an implied-vol quote. Rank / Percentile are 0-100.
-    ("HV",                "hv",                  lambda x: f"{x:.1f}%"),
-    ("Yang-Zhang",        "yz_vol",              lambda x: f"{x:.1f}%"),
-    ("ATR%",              "atr_pct",             lambda x: f"{x:.2f}%"),
-    ("HV Rank",           "hv_rank",             lambda x: f"{x:.0f}"),
-    ("HV Pctile",         "hv_pct",              lambda x: f"{x:.0f}"),
-    # Signed: the sign is the entire point of a z-score.
-    ("Price Z",           "price_zscore",        lambda x: f"{x:+.2f}"),
-    ("Beta (calc)",       "beta_calc",           lambda x: f"{x:.2f}"),
-    ("ConsecGaps",        "consec_gaps",         lambda x: str(int(x))),
-    ("Up Gap Start",      "up_gap_start_date",   _fmt_date),
-    ("ConsecGapDn",       "consec_gaps_down",    lambda x: str(int(x))),
-    ("Down Gap Start",    "down_gap_start_date", _fmt_date),
-    ("Gap%",              "current_gap_pct",     lambda x: f"{x:.2f}%"),
-    ("Max Gap%",          "max_gap_pct",         lambda x: f"{x:.2f}%"),
-    ("Max Gap Date",      "max_gap_date",        _fmt_date),
-    ("Max NegGap%",       "max_neg_gap_pct",     lambda x: f"{x:.2f}%"),
-    ("Min Gap Date",      "min_gap_date",        _fmt_date),
-    ("Surge%",            "surge_pct",           lambda x: f"{x:.1f}%"),
-    ("Surge Start",       "surge_start_date",    _fmt_date),
-    ("Surge Window",      "surge_window",        lambda x: str(x) if x else ""),
-    ("VolDryUp",          "vol_dryup",           lambda x: f"{x:.3f}"),
-    ("RVOL",              "rvol",                lambda x: f"{x:.2f}"),
-    ("Avg Vol",           "avg_vol",             lambda x: f"{x:,.0f}"),
-    ("$ Vol",             "dollar_vol",          lambda x: f"${x:,.0f}"),
-    ("RS S&P",            "rs_market",           lambda x: f"{x:.2f}"),
-    ("RS S&P P/S",        "rs_market_post_split", lambda x: f"{x:.2f}"),
-    ("RS Nas",            "rs_nasdaq",           lambda x: f"{x:.2f}"),
-    ("RS Sec",            "rs_sector",           lambda x: f"{x:.2f}"),
-    ("Days Since ER",     "days_since_er",       lambda x: str(int(x))),
-    ("Days Until ER",     "days_until_er",       lambda x: str(int(x))),
-    # Phase 8 §8.2: per-quarter Zacks earnings cluster — rightmost group.
-    # All seven values come from the same quarterly event for the period,
-    # so a single shared `Last Report Date` covers the whole cluster.
-    ("Curr Reported EPS", "reported_eps",        lambda x: f"{x:.2f}"),
-    ("Curr Surp EPS $",   "surprise_eps_dollar", lambda x: f"{x:+.2f}"),
-    ("Curr Surp EPS %",   "surprise_eps_pct",    lambda x: f"{x:+.2f}%"),
-    ("Curr YoY EPS %",    "yoy_eps_pct",         lambda x: f"{x:+.2f}%"),
-    ("Curr Reported Rev", "reported_rev",        lambda x: f"{x:,.1f}"),
-    ("Curr Surp Rev $",   "surprise_rev_dollar", lambda x: f"{x:+,.1f}"),
-    ("Curr Surp Rev %",   "surprise_rev_pct",    lambda x: f"{x:+.2f}%"),
-    ("Curr YoY Rev %",    "yoy_rev_pct",         lambda x: f"{x:+.2f}%"),
-    ("Last Report Date",  "last_report_date",    _fmt_date),
-    # Quarter-series filters (earnings-filters-spec). Each accelerating
-    # filter condenses spec 3.5's five auditable facts into three cells:
-    # the quarter count, the report-date span, and V(start) -> V(end).
-    # Like every other column here they render only when populated, so
-    # a scan with none of these filters on is unchanged.
-    # Period Avg / Period Max sit immediately right of the count they
-    # summarise. Both are the metric averaged (or maximised) over exactly the
-    # quarters that produced that count — see `earnings_series.window_values`.
-    # NaN means "no qualifying window", which the table renders as N/A.
-    # v8.0.0: the growth filters gained the accelerating filters' Span / V
-    # pair, so the run a count describes can be read off the row.
-    # v8.0.2: Start / End are the REPORT dates of the run's first and last
-    # quarters (Span shows their fiscal quarters). Hidden by default through
-    # Hide Q Columns — the user's rule: every earnings filter produces a date
-    # column, and only the beats rows show theirs (the Q-X Dates) by default.
-    ("Consec YoY EPS Grw", "consec_eps_growth",  lambda x: str(int(x))),
-    ("Consec YoY EPS Grw Span", "consec_eps_growth_span", str),
-    ("Consec YoY EPS Grw V", "consec_eps_growth_vals", str),
-    ("Consec YoY EPS Grw Start", "consec_eps_growth_start_date", _fmt_date),
-    ("Consec YoY EPS Grw End", "consec_eps_growth_end_date", _fmt_date),
-    ("Consec YoY EPS Grw Avg", "consec_eps_growth_period_avg", _fmt_period_pct),
-    ("Consec YoY EPS Grw Max", "consec_eps_growth_period_max", _fmt_period_pct),
-    ("Consec YoY Rev Grw", "consec_rev_growth",  lambda x: str(int(x))),
-    ("Consec YoY Rev Grw Span", "consec_rev_growth_span", str),
-    ("Consec YoY Rev Grw V", "consec_rev_growth_vals", str),
-    ("Consec YoY Rev Grw Start", "consec_rev_growth_start_date", _fmt_date),
-    ("Consec YoY Rev Grw End", "consec_rev_growth_end_date", _fmt_date),
-    ("Consec YoY Rev Grw Avg", "consec_rev_growth_period_avg", _fmt_period_pct),
-    ("Consec YoY Rev Grw Max", "consec_rev_growth_period_max", _fmt_period_pct),
-    ("Accel EPS Surp Q",  "accel_eps_surp_len",  lambda x: str(int(x))),
-    ("Accel EPS Surp Span", "accel_eps_surp_span", str),
-    ("Accel EPS Surp V",  "accel_eps_surp_vals", str),
-    ("Accel EPS Surp Start", "accel_eps_surp_start_date", _fmt_date),
-    ("Accel EPS Surp End", "accel_eps_surp_end_date", _fmt_date),
-    ("Accel EPS Surp Avg", "accel_eps_surp_period_avg", _fmt_period_pct),
-    ("Accel EPS Surp Max", "accel_eps_surp_period_max", _fmt_period_pct),
-    ("Accel Rev Surp Q",  "accel_rev_surp_len",  lambda x: str(int(x))),
-    ("Accel Rev Surp Span", "accel_rev_surp_span", str),
-    ("Accel Rev Surp V",  "accel_rev_surp_vals", str),
-    ("Accel Rev Surp Start", "accel_rev_surp_start_date", _fmt_date),
-    ("Accel Rev Surp End", "accel_rev_surp_end_date", _fmt_date),
-    ("Accel Rev Surp Avg", "accel_rev_surp_period_avg", _fmt_period_pct),
-    ("Accel Rev Surp Max", "accel_rev_surp_period_max", _fmt_period_pct),
-    ("Accel YoY EPS Q",   "accel_eps_yoy_len",   lambda x: str(int(x))),
-    ("Accel YoY EPS Span", "accel_eps_yoy_span", str),
-    ("Accel YoY EPS V",   "accel_eps_yoy_vals",  str),
-    ("Accel YoY EPS Start", "accel_eps_yoy_start_date", _fmt_date),
-    ("Accel YoY EPS End", "accel_eps_yoy_end_date", _fmt_date),
-    ("Accel YoY EPS Avg", "accel_eps_yoy_period_avg", _fmt_period_pct),
-    ("Accel YoY EPS Max", "accel_eps_yoy_period_max", _fmt_period_pct),
-    ("Accel YoY Rev Q",   "accel_rev_yoy_len",   lambda x: str(int(x))),
-    ("Accel YoY Rev Span", "accel_rev_yoy_span", str),
-    ("Accel YoY Rev V",   "accel_rev_yoy_vals",  str),
-    ("Accel YoY Rev Start", "accel_rev_yoy_start_date", _fmt_date),
-    ("Accel YoY Rev End", "accel_rev_yoy_end_date", _fmt_date),
-    ("Accel YoY Rev Avg", "accel_rev_yoy_period_avg", _fmt_period_pct),
-    ("Accel YoY Rev Max", "accel_rev_yoy_period_max", _fmt_period_pct),
-]
-
-
-def _fmt_fv_num(x) -> str:
-    """Render a finviz numeric. Large magnitudes get a K/M/B/T suffix.
-
-    Market Cap and Short Interest arrive as raw dollars / shares, so an
-    unformatted cell reads `4905540000000.0` and is unusable at a glance;
-    ratios and percentages need their decimals kept.
-    """
-    try:
-        v = float(x)
-    except (TypeError, ValueError):
-        return str(x)
-    a = abs(v)
-    for cut, suf in ((1e12, "T"), (1e9, "B"), (1e6, "M")):
-        if a >= cut:
-            return f"{v / cut:,.2f}{suf}"
-    if a >= 10000:
-        return f"{v:,.0f}"
-    return f"{v:,.2f}"
-
-
-def _fmt_fv_bool(x) -> str:
-    if x is None:
-        return "N/A"
-    try:
-        if pd.isna(x):
-            return "N/A"
-    except (TypeError, ValueError):
-        pass
-    return "Yes" if bool(x) else "No"
-
-
-# Finviz snapshot columns (v7.0.0). Generated from the SAME group structure
-# the indicator panel builds its rows from, so a field can never appear as a
-# filter without a column or vice versa. Prefixed "FV " in the header so a
-# scraped static value is never mistaken for a per-period computed one.
-def _finviz_result_columns() -> list:
-    from .. import finviz_snapshot as _fvs
-    cols: list = []
-    seen: set = set()
-    for key, label in list(_fvs.OPTIONS_FIELDS) + [
-        (k, l) for _g, items in _fvs.FINVIZ_GROUPS for k, l in items
-    ]:
-        if key in seen:
-            continue
-        seen.add(key)
-        fmt = _fmt_fv_bool if key in _fvs.BOOL_FIELDS else _fmt_fv_num
-        cols.append((f"FV {label}", key, fmt))
-    # Parsed but deliberately not filterable: the stale latest-day values, the
-    # per-period duplicates, and the four free-text fields. Still worth
-    # rendering and exporting. Labelled from INFO_FIELDS (v8.0.0) — the same
-    # text the panel's Info rows carry — with the generated title-case form
-    # kept only as a fallback for a field added to the page map later.
-    for key in _fvs.COLUMN_ONLY_FIELDS:
-        if key in seen:
-            continue
-        seen.add(key)
-        fmt = str if key in _fvs.TEXT_FIELDS else _fmt_fv_num
-        label = _fvs.FIELD_LABELS.get(
-            key, key.replace("finviz_", "").replace("_", " ").title())
-        cols.append((f"FV {label}", key, fmt))
-    return cols
-
-
-RESULT_COLUMNS.extend(_finviz_result_columns())
+# Column definitions: (header, dict_key, format_func), generated from the
+# registry (v9.0.0) in the v8.2.0 order. Date sub-columns sit immediately
+# right of the indicator they index; the finviz snapshot columns come
+# last, from the same taxonomy as the panel's finviz rows, prefixed "FV "
+# so a scraped static value is never mistaken for a per-period one.
+RESULT_COLUMNS = _reg.result_columns()
+_finviz_result_columns = _reg.finviz.result_columns
 
 # The four accelerating filters' column prefixes, in RESULT_COLUMNS
 # order. Used by the match-colour anchoring below.
@@ -2382,15 +1264,7 @@ def _series_filter_keys(prefix: str) -> frozenset:
 
 
 _SERIES_TYPE_LABELS: tuple[tuple[str, str], ...] = (
-    ("series_consec_eps_beats",  "Consec EPS Beats (all cols)"),
-    ("series_consec_rev_beats",  "Consec Rev Beats (all cols)"),
-    ("series_consec_eps_growth", "Consec YoY EPS Growth (all cols)"),
-    ("series_consec_rev_growth", "Consec YoY Rev Growth (all cols)"),
-    ("series_accel_eps_surp",    "Accel EPS Surp (all cols)"),
-    ("series_accel_rev_surp",    "Accel Rev Surp (all cols)"),
-    ("series_accel_eps_yoy",     "Accel YoY EPS (all cols)"),
-    ("series_accel_rev_yoy",     "Accel YoY Rev (all cols)"),
-)
+    _reg.quarter_series.series_type_labels())
 
 _SERIES_TYPE_KEYS: dict[str, frozenset] = {
     f"series_{prefix}": _series_filter_keys(prefix)
@@ -2404,17 +1278,10 @@ _SERIES_TYPE_KEYS: dict[str, frozenset] = {
 # belongs to that filter's "(all cols)" type, so it has two ticks; it is
 # hidden when either is.
 _DATE_TYPE_PREFIXES: tuple[str, ...] = (
-    "consec_eps_growth", "consec_rev_growth", *_ACCEL_PREFIXES,
-)
+    _reg.quarter_series.date_type_prefixes())
 _DATE_TYPE_LABELS: tuple[tuple[str, str], ...] = (
-    ("dates_last_report",        "Last Report Date"),
-    ("dates_consec_eps_growth",  "Consec YoY EPS Growth Dates"),
-    ("dates_consec_rev_growth",  "Consec YoY Rev Growth Dates"),
-    ("dates_accel_eps_surp",     "Accel EPS Surp Dates"),
-    ("dates_accel_rev_surp",     "Accel Rev Surp Dates"),
-    ("dates_accel_eps_yoy",      "Accel YoY EPS Dates"),
-    ("dates_accel_rev_yoy",      "Accel YoY Rev Dates"),
-)
+    (("dates_last_report", "Last Report Date"),)
+    + _reg.quarter_series.date_type_labels())
 _DATE_TYPE_KEYS: dict[str, frozenset] = {
     "dates_last_report": frozenset({"last_report_date"}),
     **{f"dates_{p}": frozenset({f"{p}_start_date", f"{p}_end_date"})
@@ -2794,40 +1661,12 @@ _TIP_SERIES_PREFIX: dict[str, str] = {
 # What each series filter's V column measures (2026-10-18: the V cells and
 # headers explain themselves — "+3.00% -> +15.50%" meant nothing to a user
 # who had not read the spec).
-_V_METRIC: dict[str, str] = {
-    "consec_eps_growth": "YoY EPS growth %",
-    "consec_rev_growth": "YoY revenue growth %",
-    "accel_eps_surp": "EPS surprise %",
-    "accel_rev_surp": "Revenue surprise %",
-    "accel_eps_yoy": "YoY EPS growth %",
-    "accel_rev_yoy": "YoY revenue growth %",
-}
-
-
-def _v_header_tooltip(prefix: str) -> str:
-    metric = _V_METRIC[prefix]
-    if prefix.startswith("accel_"):
-        rule = ("Each quarter in the run is at least the row's Step pp\n"
-                "(percentage points) above the one before, and the first\n"
-                "quarter is at or above Start %.")
-    else:
-        rule = ("Every quarter in the run is at or above the row's Growth %.\n"
-                "It does not have to accelerate, so the end can be lower\n"
-                "than the start.")
-    return (f"V = {metric} in the first (oldest) and last (newest)\n"
-            f"quarter of the run this filter found, shown as start -> end.\n"
-            f"{rule}\n"
-            f"The run is the one the row's Series setting picked (Longest\n"
-            f"by default), so it may not end on the latest quarter;\n"
-            f"Span / Start / End show when it ran. The count beside it is\n"
-            f"the number of quarters in the run; Avg / Max cover them all.")
+_V_METRIC: dict[str, str] = dict(_reg.quarter_series.V_METRIC)
+_v_header_tooltip = _reg.quarter_series.v_header_tooltip
 
 
 #: Header hover text, by column key. Only the V columns so far.
-HEADER_TOOLTIPS: dict[str, str] = {
-    f"{p}_vals": _v_header_tooltip(p) for p in _V_METRIC
-}
-
+HEADER_TOOLTIPS: dict[str, str] = _reg.header_tooltips()
 
 def header_tooltip(key: str):
     """The hover text for a results-table column header, or None."""
