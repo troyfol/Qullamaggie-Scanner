@@ -18,7 +18,9 @@ from __future__ import annotations
 import pandas as pd
 
 from .formatting import _fmt_date
-from .spec import HIGHER, NEEDS_HISTORY, Column, FilterSpec, Param, flag_min
+from .spec import (
+    HIGHER, NEEDS_DATES, NEEDS_HISTORY, Column, FilterSpec, Param, flag_min,
+)
 
 GROUP = "earnings_current"
 SECTION = "Per-Quarter Earnings (Zacks)"
@@ -83,7 +85,9 @@ def _spec(key, label, param_label, fmt, *, lo, hi, step) -> FilterSpec:
                       min=lo, max=hi, step=step),),
         columns=(Column(key, _HEADERS[key], fmt),),
         compute_group="earnings_history", stage_hook=_stage(key),
-        flag_hook=_flag(key), needs=frozenset({NEEDS_HISTORY}), score=HIGHER,
+        # v9.0.0: the dates too — the calendar fallback (README open issue 13).
+        flag_hook=_flag(key), needs=frozenset({NEEDS_HISTORY, NEEDS_DATES}),
+        score=HIGHER,
         notes=f"Most recent quarter's `{SOURCE_COLUMN[key][0]}`.",
     )
 

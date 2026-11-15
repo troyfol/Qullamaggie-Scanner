@@ -18,8 +18,10 @@ there at call time, so a monkeypatch of any of them still applies.
 """
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 
+from .. import config
 from . import earnings_current, quarter_series
 
 # Indicator date columns considered for earnings-alignment. Excludes
@@ -32,6 +34,20 @@ ALIGN_DATE_COLUMNS = (
     "down_gap_start_date", "max_gap_date",
     "min_gap_date", "surge_start_date", "surge_end_date",
 )
+
+
+def _calendar_last_report(ctx, ticker_hist):
+    """The calendar's last report date AS OF the scan end, or None (no
+    calendar loaded, or nothing on or before `end_ts`). The same resolution
+    Days Since ER uses, so the two columns can never disagree about it."""
+    if not ctx.earnings_lookup:
+        return None
+    last_e, next_e = ctx.earnings_lookup.get(ctx.symbol, (None, None))
+    if last_e is None and next_e is None:
+        return None
+    from ..scanner import _resolve_report_dates_as_of
+    last_r, _next = _resolve_report_dates_as_of(last_e, next_e, ctx.end_ts, ticker_hist)
+    return None if last_r is None else pd.Timestamp(last_r).normalize()
 
 
 def compute_group(ctx) -> None:
@@ -97,19 +113,41 @@ def compute_group(ctx) -> None:
             past_pref = past_desc
         mr = past_pref.iloc[0]
 
+        # v9.0.0 (README open issue 13): the calendar knows of a report NEWER
+        # than every captured quarter — the quarter happened but no source has
+        # its numbers yet (the MOB class; 171 tickers on the 2026-11-06 store,
+        # median gap one quarter). Showing the older quarter as "current" was
+        # wrong: the current quarter's values are unknown. So the Last Report
+        # Date shows the calendar's date and the current-quarter values are
+        # blank — in the row itself, so the funnel and the Display Only flags
+        # see exactly what the table shows (invariants 6-7). Clamped to
+        # `end_ts` by `_resolve_report_dates_as_of`. A gap of a few days is
+        # the same report dated differently, not a missing quarter.
+        calendar_last = _calendar_last_report(ctx, ticker_hist)
+        uncaptured = False
+        if calendar_last is not None and not pd.isna(mr.get("report_date")):
+            lag = (calendar_last - pd.Timestamp(mr.get("report_date")).normalize()).days
+            uncaptured = lag > config.CALENDAR_FALLBACK_MIN_DAYS
+
         # Current-quarter columns: each only when its own family is live
         # (Off / Filter / Display Only, Option B).
         individual_active = False
         for spec in earnings_current.SPECS:
             if spec.is_live(params):
-                row[spec.key] = mr.get(earnings_current.SOURCE_COLUMN[spec.key][0])
+                row[spec.key] = (np.nan if uncaptured else
+                                 mr.get(earnings_current.SOURCE_COLUMN[spec.key][0]))
                 individual_active = True
         # last_report_date whenever any current-quarter family is live
         # (v8.0.2), hidden by default through Hide Q Columns.
         if individual_active:
-            row["last_report_date"] = mr.get("report_date")
-            # Table-internal: the fiscal quarter for the Curr cells' tooltip.
-            row["_last_period_ending"] = mr.get("period_ending")
+            if uncaptured:
+                row["last_report_date"] = calendar_last
+                row["_last_period_ending"] = None
+                row["_last_report_uncaptured"] = True
+            else:
+                row["last_report_date"] = mr.get("report_date")
+                # Table-internal: the fiscal quarter for the Curr cells' tooltip.
+                row["_last_period_ending"] = mr.get("period_ending")
 
         # Beats streaks over the past slice only (point-in-time). The Q Cap
         # is pool-defining for the STREAK; how many Q-X blocks the table

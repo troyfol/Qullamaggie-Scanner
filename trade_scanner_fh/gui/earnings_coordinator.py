@@ -39,6 +39,7 @@ from PyQt6.QtWidgets import (
 )
 
 from .. import config
+from .. import earnings_sources as _earnings_sources
 
 # Same logger channel as main_window so the extracted log lines keep
 # their historical "scanner.gui" tag in the panel / subsystem files.
@@ -58,12 +59,9 @@ class EarningsRefreshCoordinator(QObject):
     # progress surface. This panel gives each source its own bar (hover for
     # per-source detail) plus a single Stop button that halts all three.
 
-    _EARN_SOURCES = ("finviz", "zacks", "finnhub")
-    _EARN_SRC_COLORS = {
-        "finviz":  "#4a90d9",   # blue
-        "zacks":   "#9b6cd6",   # purple
-        "finnhub": "#3aa676",   # green
-    }
+    # From the source descriptors (v9.0.0), in dedup-priority order.
+    _EARN_SOURCES = tuple(_src.key for _src in _earnings_sources.SOURCES)
+    _EARN_SRC_COLORS = {_src.key: _src.color for _src in _earnings_sources.SOURCES}
 
     _NASDAQ_LAST_RUN_KEY = "menu/last_nasdaq_run_iso"
 
@@ -418,10 +416,13 @@ class EarningsRefreshCoordinator(QObject):
         effective source, manual-only). Each source applies its own skip
         set; whichever lands a quarter wins the priority dedup.
 
-        Only invoked from `_on_update_done`, so it inherits the OHLCV
-        freshness gate (a skipped update never reaches here). A
-        bulk-sized candidate set (> ZACKS_SMART_REFRESH_BULK_THRESHOLD)
-        prompts Run / Skip / Disable before kicking anything off.
+        Reached from BOTH launch paths through `_arm_or_run_smart_refresh`:
+        after a real OHLCV update (`_on_update_done`) and when the cache is
+        already current (`_load_universe_and_update`'s skip branch), so a
+        fresh-cache or weekend launch still does its earnings work (re-
+        verified v9.0.0, README open issue 2). A bulk-sized candidate set
+        (> ZACKS_SMART_REFRESH_BULK_THRESHOLD) prompts Run / Skip / Disable
+        before kicking anything off.
         """
         win = self.win
         if win._universe_df is None and not win._symbols:
@@ -687,118 +688,187 @@ class EarningsRefreshCoordinator(QObject):
                 f"Nasdaq calendar (auto-daily): {d}/{t}"
             )
         )
+        self._nasdaq_outcome = None
+        win._earnings_worker.outcome.connect(self._record_nasdaq_outcome)
         win._earnings_worker.finished.connect(
             win._on_nasdaq_auto_refresh_done
         )
         win._earnings_worker.start()
         return True
 
+    def _record_nasdaq_outcome(self, outcome: dict) -> None:
+        self._nasdaq_outcome = dict(outcome or {})
+
+    @staticmethod
+    def _nasdaq_sweep_ok(outcome, errors: int) -> tuple[bool, str]:
+        """Did a Nasdaq calendar sweep do its job? ``(ok, why_not)``.
+
+        v9.0.0 (README open issue 1): the daily stamp used to be written
+        before anything looked at the result, so a sweep that failed on all
+        130 days (2026-10-18) marked the day done and wasn't retried until
+        tomorrow. Now a sweep counts only if the worker didn't crash and it
+        failed on no more than `config.NASDAQ_SWEEP_MAX_FAIL_FRACTION` of the
+        days it tried. With no outcome report (a caller that doesn't have
+        one), only an error-free result counts.
+        """
+        if not outcome:
+            if errors:
+                return False, f"{errors} day fetch(es) failed"
+            return True, ""
+        if outcome.get("crashed"):
+            return False, "the sweep crashed"
+        total = int(outcome.get("total") or 0)
+        errs = int(outcome.get("errors") or 0)
+        if total <= 0:
+            return False, "no calendar day was fetched"
+        if errs > config.NASDAQ_SWEEP_MAX_FAIL_FRACTION * total:
+            return False, f"{errs:,} of {total:,} calendar days failed"
+        return True, ""
+
     def _on_nasdaq_auto_refresh_done(self, filled: int, errors: int):
         win = self.win
-        win._stamp_nasdaq_run_now()
+        ok, why = self._nasdaq_sweep_ok(
+            getattr(self, "_nasdaq_outcome", None), errors)
+        self._nasdaq_outcome = None
+        if ok:
+            win._stamp_nasdaq_run_now()
+        else:
+            win.log_panel.write_line(
+                f"Nasdaq daily auto-refresh FAILED ({why}) — today is not "
+                f"marked done, so it runs again on the next launch."
+            )
         win.status.showMessage(
             f"Nasdaq daily auto-refresh done: {filled} filled, "
             f"{errors} errors"
         )
-        # Same-launch capture: the calendar's `last_earnings` is now
-        # current, so run the deferred earnings smart refresh against the
-        # fresh candidate list. Only fires when _on_update_done armed it
-        # (the real OHLCV-update path); the OHLCV-skip path leaves the
-        # flag False so a fresh cache still skips earnings.
+        # v9.0.0 (README open issue 6): the daily Yahoo slice rides on the
+        # sweep. When it starts, the smart refresh waits for it too, so the
+        # candidate selector reads the refreshed dates of the names the
+        # Nasdaq calendar doesn't cover.
+        if self._start_yahoo_dates_chain():
+            return
+        self._finish_launch_dates_chain()
+
+    def _finish_launch_dates_chain(self) -> None:
+        """End of the launch's dates chain (Nasdaq sweep, then the optional
+        Yahoo slice). Same-launch capture: the calendars are now current, so
+        run the deferred earnings smart refresh against the fresh candidate
+        list — only when the launch path armed it."""
+        win = self.win
         if self._pending_smart_refresh:
             self._pending_smart_refresh = False
             if win._earnings_auto_refresh_ref[0]:
                 win._kick_off_smart_refresh()
 
+    def _start_yahoo_dates_chain(self) -> bool:
+        """Start the bounded Yahoo dates refresh after the daily Nasdaq sweep.
+        True iff a worker started. Never raises: anything unexpected skips the
+        slice for this launch rather than break the chain."""
+        win = self.win
+        try:
+            cap = int(config.YAHOO_DATES_REFRESH_CAP)
+            if cap <= 0:
+                return False
+            if win._earnings_worker and win._earnings_worker.isRunning():
+                return False
+            syms = win._get_universe_symbols()
+            from .. import yahoo_fill
+            candidates = yahoo_fill.find_stale_yahoo_dated_tickers(
+                syms, set(win._blacklist), cap=cap)
+        except Exception as exc:
+            log.warning("Yahoo dates refresh skipped: %s", exc)
+            return False
+        if not candidates:
+            return False
+        win.log_panel.write_line(
+            f"Yahoo dates refresh (after the Nasdaq sweep): {len(candidates)} "
+            f"Yahoo-dated ticker(s) due, up to {cap} a day."
+        )
+        # Resolved through main_window, like the sweep's worker — tests patch
+        # `trade_scanner_fh.gui.main_window.EarningsFillWorker`.
+        from . import main_window as _mw
+        win._earnings_worker = _mw.EarningsFillWorker(
+            candidates, win._blacklist, mode="yahoo_refresh",
+        )
+        win._earnings_worker.log_msg.connect(win.log_panel.write_line)
+        win._earnings_worker.progress.connect(
+            lambda d, t: win.status.showMessage(f"Yahoo dates (daily): {d}/{t}")
+        )
+        win._earnings_worker.finished.connect(win._on_yahoo_dates_chain_done)
+        win._earnings_worker.start()
+        return True
+
+    def _on_yahoo_dates_chain_done(self, filled: int, errors: int) -> None:
+        self.win.status.showMessage(
+            f"Yahoo dates refresh done: {filled} updated, {errors} without data"
+        )
+        self._finish_launch_dates_chain()
+
     # ── Per-source fill-worker bringup + completion handlers ───────────
+
+    def _start_source_worker(self, key: str, symbols: list[str],
+                             skip: set[str], *, mode: str, label: str):
+        """Bring up one framework source's fill worker (v9.0.0: the shared
+        body of the per-source bring-ups). The worker class is looked up on
+        `gui.workers` at call time — tests patch
+        `trade_scanner_fh.gui.workers.FinvizFillWorker`."""
+        from .. import earnings_sources
+        from . import workers
+        src = earnings_sources.get(key)
+        win = self.win
+        worker = getattr(workers, src.worker_class)(symbols, skip, mode=mode)
+        setattr(win, src.worker_attr, worker)
+        worker.log_msg.connect(win.log_panel.write_line)
+        worker.progress.connect(
+            lambda d, t, _l=label: win.status.showMessage(f"{_l}: {d}/{t}")
+        )
+        worker.progress.connect(
+            lambda d, t, _k=key: win._earn_prog_tick(_k, d, t)
+        )
+        getattr(worker, src.empty_signal).connect(getattr(win, src.empty_slot))
+        worker.failure_breakdown.connect(
+            lambda b, _k=key: win._stash_source_failures(_k, b)
+        )
+        worker.finished.connect(getattr(win, src.done_slot))
+        win._earn_prog_begin(key, label)
+        worker.start()
+
+    def _on_source_done(self, key: str, filled: int, errors: int):
+        """Completion slot for a framework source: persist the skip-list
+        entries its worker auto-added, then report."""
+        from .. import earnings_sources
+        src = earnings_sources.get(key)
+        win = self.win
+        added = getattr(win, src.auto_added_attr)
+        if added > 0:
+            try:
+                getattr(win, src.skip_saver)()
+            except Exception as exc:
+                log.warning("Could not save %s skip list: %s", src.prose, exc)
+            win.log_panel.write_line(src.auto_added_message.format(
+                n=added, total=len(getattr(win, src.skip_attr))))
+            setattr(win, src.auto_added_attr, 0)
+        win.log_panel.write_line(
+            f"{src.name} fill done: {filled} filled, {errors} errors."
+        )
+        win.status.showMessage(
+            f"{src.name} fill done: {filled} filled, {errors} errors"
+        )
+        win._earn_prog_finish(key, filled, errors)
 
     def _start_finnhub_worker(self, symbols: list[str], skip: set[str],
                               *, mode: str, label: str):
-        from .workers import FinnhubFillWorker
-        win = self.win
-        win._finnhub_worker = FinnhubFillWorker(symbols, skip, mode=mode)
-        win._finnhub_worker.log_msg.connect(win.log_panel.write_line)
-        win._finnhub_worker.progress.connect(
-            lambda d, t, _l=label: win.status.showMessage(f"{_l}: {d}/{t}")
-        )
-        win._finnhub_worker.progress.connect(
-            lambda d, t: win._earn_prog_tick("finnhub", d, t)
-        )
-        win._finnhub_worker.etf_identified.connect(
-            win._on_finnhub_etf_identified
-        )
-        win._finnhub_worker.failure_breakdown.connect(
-            lambda b: win._stash_source_failures("finnhub", b)
-        )
-        win._finnhub_worker.finished.connect(win._on_finnhub_done)
-        win._earn_prog_begin("finnhub", label)
-        win._finnhub_worker.start()
+        self._start_source_worker("finnhub", symbols, skip, mode=mode, label=label)
 
     def _on_finnhub_done(self, filled: int, errors: int):
-        win = self.win
-        # Persist any auto-added Finnhub skip-list entries collected via
-        # the etf_identified signal.
-        if win._auto_added_finnhub_skips > 0:
-            try:
-                win._save_finnhub_blacklist()
-            except Exception as exc:
-                log.warning("Could not save Finnhub skip list: %s", exc)
-            win.log_panel.write_line(
-                f"Finnhub fill: added {win._auto_added_finnhub_skips} "
-                f"ETF / uncovered ticker(s) to Finnhub skip list "
-                f"(now {len(win._finnhub_blacklist)} total)."
-            )
-            win._auto_added_finnhub_skips = 0
-        win.log_panel.write_line(
-            f"Finnhub fill done: {filled} filled, {errors} errors."
-        )
-        win.status.showMessage(
-            f"Finnhub fill done: {filled} filled, {errors} errors"
-        )
-        win._earn_prog_finish("finnhub", filled, errors)
+        self._on_source_done("finnhub", filled, errors)
 
     def _start_finviz_worker(self, symbols: list[str], skip: set[str],
                              *, mode: str, label: str):
-        from .workers import FinvizFillWorker
-        win = self.win
-        win._finviz_worker = FinvizFillWorker(symbols, skip, mode=mode)
-        win._finviz_worker.log_msg.connect(win.log_panel.write_line)
-        win._finviz_worker.progress.connect(
-            lambda d, t, _l=label: win.status.showMessage(f"{_l}: {d}/{t}")
-        )
-        win._finviz_worker.progress.connect(
-            lambda d, t: win._earn_prog_tick("finviz", d, t)
-        )
-        win._finviz_worker.empty_identified.connect(
-            win._on_finviz_empty_identified
-        )
-        win._finviz_worker.failure_breakdown.connect(
-            lambda b: win._stash_source_failures("finviz", b)
-        )
-        win._finviz_worker.finished.connect(win._on_finviz_done)
-        win._earn_prog_begin("finviz", label)
-        win._finviz_worker.start()
+        self._start_source_worker("finviz", symbols, skip, mode=mode, label=label)
 
     def _on_finviz_done(self, filled: int, errors: int):
-        win = self.win
-        if win._auto_added_finviz_skips > 0:
-            try:
-                win._save_finviz_blacklist()
-            except Exception as exc:
-                log.warning("Could not save finviz skip list: %s", exc)
-            win.log_panel.write_line(
-                f"Finviz fill: added {win._auto_added_finviz_skips} "
-                f"uncovered ticker(s) to finviz skip list "
-                f"(now {len(win._finviz_blacklist)} total)."
-            )
-            win._auto_added_finviz_skips = 0
-        win.log_panel.write_line(
-            f"Finviz fill done: {filled} filled, {errors} errors."
-        )
-        win.status.showMessage(
-            f"Finviz fill done: {filled} filled, {errors} errors"
-        )
-        win._earn_prog_finish("finviz", filled, errors)
+        self._on_source_done("finviz", filled, errors)
 
     def _start_zacks_worker(self, symbols: list[str], *, mode: str, label: str):
         """Shared worker bringup for the bulk/targeted Zacks menu actions.

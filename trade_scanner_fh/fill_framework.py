@@ -324,6 +324,32 @@ class FillSpec:
     # the consecutive-block streak, so a handful of out-of-plan symbols can't
     # trigger a backoff pause or a rewind-and-retry of the failure window.
     skip_failure_kinds: tuple[str, ...] = ()
+    # v9.0.0 — the knobs that let the Zacks fill run on this loop too.
+    #
+    # Which real failures count toward the consecutive-block streak. None (the
+    # default) counts every one. Zacks counts only confirmed Imperva blocks
+    # (audit M1): a not-on-Zacks ticker, a parse error or a network glitch
+    # resets the streak, so a long tail of uncovered small caps can't pop the
+    # cookie-refresh dialog.
+    streak_failure_kinds: Optional[tuple[str, ...]] = None
+    # A 200-OK response whose rows were all filtered out (pre-cutoff, no
+    # actuals) still counts as a fill: its raw capture is kept and the ticker
+    # is reconciled. Zacks has always worked this way.
+    empty_success_is_fill: bool = False
+    # Call `failed_cb(symbol, kind, detail)` with the result's
+    # `failure_detail` ("HTTP 404", "ReadTimeout"); a two-argument callback is
+    # adapted once (`earnings_history._as_three_arg_failed_cb`).
+    failed_cb_detail: bool = False
+    # "backoff": pause INITIAL * 2**(blocks-1), rewind, and consult
+    # `on_block_callback` only at MAX_BLOCKS_PER_RUN (finviz / finnhub).
+    # "callback": no pause — once the streak reaches `consec_error_limit`,
+    # call `on_block_callback` straight away ("stop" ends the run, anything
+    # else rewinds and retries the window); with no callback the run simply
+    # continues (the Zacks Imperva pause: the callback blocks the worker
+    # until the user refreshes the cookies).
+    block_mode: str = "backoff"
+    # Wording of the parse-failure spike message: "<label> page format".
+    page_format_label: str = "the source's"
 
 
 def run_fill_loop(
@@ -345,6 +371,7 @@ def run_fill_loop(
     persist_extra=None,
     after_finalize=None,
     on_block_pause=None,
+    consec_error_limit: Optional[int] = None,
 ) -> tuple[int, int]:
     """Common loop body for the per-source bulk / gap fills.
 
@@ -368,6 +395,9 @@ def run_fill_loop(
             module's ``_finalize_fill`` (finviz next-only reconcile).
         on_block_pause: ``() -> bool`` — invoked after each block pause;
             returning False halts the run (finnhub key probe).
+        consec_error_limit: the streak that triggers a block in
+            ``block_mode="callback"`` (clamped to at least 1). Backoff mode
+            reads ``<prefix>_CONSEC_BLOCK_LIMIT`` from config instead.
 
     Returns ``(filled_count, error_count)``. ``filled_count`` counts
     every ticker that produced at least one history row written to
@@ -381,6 +411,30 @@ def run_fill_loop(
         # Read block constants through config at call time so tests can
         # override them mid-run, same as the pre-extraction loops.
         return getattr(config, f"{spec.config_prefix}_{suffix}")
+
+    callback_mode = spec.block_mode == "callback"
+    if callback_mode:
+        # Audit M5: a non-positive limit would fire the block callback every
+        # iteration; clamp so a bad caller can't turn the loop into a modal
+        # storm.
+        consec_error_limit = max(1, int(consec_error_limit or 1))
+
+    # Normalise a detail-carrying failed_cb once (see FillSpec.failed_cb_detail).
+    failed3 = None
+    if spec.failed_cb_detail and failed_cb is not None:
+        from . import earnings_history as _eh
+        failed3 = _eh._as_three_arg_failed_cb(failed_cb)
+
+    def _report_failure(sym: str, kind: str, result=None) -> None:
+        if failed_cb is None:
+            return
+        try:
+            if failed3 is not None:
+                failed3(sym, kind, getattr(result, "failure_detail", None))
+            else:
+                failed_cb(sym, kind)
+        except Exception:
+            pass  # never let failed_cb crash the fill
 
     work = [t for t in tickers if t and t not in blacklist]
     if not work:
@@ -450,18 +504,22 @@ def run_fill_loop(
         # when the store is unreadable. Advancing the checkpoint anyway would
         # break the very ordering contract described above — the tickers would
         # be recorded as `completed` while their rows existed only in memory, so
-        # a resume after a crash would skip them permanently. `pending` is never
-        # cleared during a run and each flush rewrites all of it, so holding the
-        # checkpoint back costs nothing: the next flush persists everything.
+        # a resume after a crash would skip them permanently.
+        #
+        # v9.0.0: a deferred flush now KEEPS `pending` (the caller only clears
+        # it on True), so the next flush retries every row — before, the loop
+        # emptied it regardless and a mid-run deferral lost that batch. The raw
+        # layer is written either way: it records what the source returned,
+        # independent of whether the consumer store could take it.
         wrote = mod._flush_pending_to_disk(pending)
+        _flush_raw()
         if wrote is False:
             log.warning(
-                "%s: holding the checkpoint at %d ticker(s) — the history "
-                "write deferred, so the completed set is not yet durable",
-                label, len(completed),
+                "%s: history write deferred — keeping %d pending ticker(s) in "
+                "memory for the next flush and holding the checkpoint at %d",
+                label, len(pending), len(completed),
             )
-            return
-        _flush_raw()
+            return False
         if persist_extra is not None:
             persist_extra()
         mod._save_checkpoint(Checkpoint(
@@ -469,6 +527,7 @@ def run_fill_loop(
             started_at=datetime.now().isoformat(timespec="seconds"),
             completed=sorted(completed),
         ))
+        return True
 
     i = 0
     while i < total:
@@ -491,7 +550,7 @@ def run_fill_loop(
         if after_fetch is not None:
             after_fetch(sym, result)
 
-        if result.failure is None and result.rows:
+        if result.failure is None and (result.rows or spec.empty_success_is_fill):
             pending[sym] = result.rows
             for raw in result.raw_records:
                 raw_pending.append(raw)
@@ -517,20 +576,12 @@ def run_fill_loop(
                     on_empty_identified(sym)
                 except Exception:
                     pass
-            if failed_cb is not None:
-                try:
-                    failed_cb(sym, spec.fail_empty)
-                except Exception:
-                    pass
+            _report_failure(sym, spec.fail_empty, result)
         elif (spec.halt_failure_kind is not None
               and result.failure == spec.halt_failure_kind):
             # Bad / revoked key. Halt immediately — no point churning.
             log.error(spec.halt_log_message, label)
-            if failed_cb is not None:
-                try:
-                    failed_cb(sym, result.failure)
-                except Exception:
-                    pass
+            _report_failure(sym, result.failure, result)
             errors += 1
             break
         elif result.failure in spec.skip_failure_kinds:
@@ -551,26 +602,24 @@ def run_fill_loop(
                     on_empty_identified(sym)
                 except Exception:
                     pass
-            if failed_cb is not None:
-                try:
-                    failed_cb(sym, result.failure)
-                except Exception:
-                    pass
+            _report_failure(sym, result.failure, result)
         else:
             # Real failure (rate_limited / blocked / server / network /
-            # parse / forbidden) — counts toward the block streak.
+            # parse / forbidden) — counts toward the block streak, unless the
+            # spec names the only kinds that do (Zacks: Imperva blocks).
             errors += 1
-            consec_errors += 1
-            if first_fail_idx is None:
-                first_fail_idx = i
+            if (spec.streak_failure_kinds is None
+                    or result.failure in spec.streak_failure_kinds):
+                consec_errors += 1
+                if first_fail_idx is None:
+                    first_fail_idx = i
+            else:
+                consec_errors = 0
+                first_fail_idx = None
             if spec.warn_on_fetch_failure:
                 log.warning("%s: %s → fetch failure (kind=%s, consec=%d)",
                             label, sym, result.failure or "unknown", consec_errors)
-            if failed_cb is not None:
-                try:
-                    failed_cb(sym, result.failure or "unknown")
-                except Exception:
-                    pass
+            _report_failure(sym, result.failure or "unknown", result)
 
         if progress_cb:
             progress_cb(i + 1, total)
@@ -588,17 +637,18 @@ def run_fill_loop(
                 >= config.PARSE_SPIKE_FAIL_PCT * spike_attempts):
             log.error(
                 "%s: PARSE-FAILURE SPIKE — %d of %d fetches (%.0f%%) were "
-                "parse errors; HALTING the run (the source's page format "
-                "has likely changed; affected tickers were NOT blacklisted)",
+                "parse errors; HALTING the run (%s page format has likely "
+                "changed; affected tickers were NOT blacklisted)",
                 label, spike_parse_fails, spike_attempts,
                 spike_parse_fails * 100.0 / spike_attempts,
+                spec.page_format_label,
             )
             spike_halted = True
             break
 
-        # Per-N flush
-        if len(pending) >= flush_every:
-            _persist_progress()
+        # Per-N flush. `pending` is cleared only once the flush reached disk:
+        # a deferred one keeps it for the next attempt (v9.0.0).
+        if len(pending) >= flush_every and _persist_progress():
             log.info(
                 "%s: flushed %d ticker(s) (%d/%d processed, "
                 "%d filled, %d errors so far)",
@@ -610,8 +660,40 @@ def run_fill_loop(
             log.info("%s: %d/%d processed (%d filled, %d errors, %d blocks)",
                      label, i + 1, total, filled, errors, blocks_so_far)
 
-        # Block trigger
-        if consec_errors >= _cfg("CONSEC_BLOCK_LIMIT"):
+        # Block trigger, callback mode (Zacks): no pause. The callback blocks
+        # until the user refreshes the cookies or gives up.
+        if callback_mode:
+            if on_block_callback is not None and consec_errors >= consec_error_limit:
+                blocks_so_far += 1
+                log.warning("%s: %d consecutive failures — invoking block callback",
+                            label, consec_errors)
+                decision = on_block_callback(consec_errors, blocks_so_far)
+                if decision == "stop":
+                    log.info("%s: block callback returned 'stop' at %d/%d",
+                             label, i + 1, total)
+                    break
+                # Retry the whole failure window under the fresh cookies:
+                # every ticker in it almost certainly failed for the block,
+                # not for its own sake. `first_fail_idx` is exact even when a
+                # resumed run skips already-completed tickers inside the
+                # window (v9.0.0; the old Zacks loop counted back
+                # `consec_errors` positions and could land short of it).
+                rewind = consec_errors
+                errors = max(0, errors - rewind)
+                consec_errors = 0
+                i = first_fail_idx if first_fail_idx is not None else i
+                first_fail_idx = None
+                log.info("%s: rewinding %d ticker(s) to retry block window (i=%d)",
+                         label, rewind, i)
+                if progress_cb:
+                    progress_cb(i, total)
+                # Audit M3: keep the pacing delay BEFORE the retry, so fresh
+                # cookies aren't hammered back-to-back into the same block.
+                if delay_sec > 0:
+                    time.sleep(delay_sec)
+                continue
+        # Block trigger, backoff mode (finviz / finnhub)
+        elif consec_errors >= _cfg("CONSEC_BLOCK_LIMIT"):
             blocks_so_far += 1
             pause_sec = min(
                 _cfg("INITIAL_BLOCK_PAUSE_SEC") * (2 ** (blocks_so_far - 1)),
@@ -663,7 +745,12 @@ def run_fill_loop(
         i += 1
 
     # Final flush (history + extras + checkpoint) + reconcile
-    _persist_progress()
+    if not _persist_progress():
+        log.error(
+            "%s: the final history write deferred — %d ticker(s) fetched this "
+            "run are in the raw layer but not in earnings_history.parquet",
+            label, len(pending),
+        )
     mod._finalize_fill(affected_total)
     if after_finalize is not None:
         after_finalize(affected_total)

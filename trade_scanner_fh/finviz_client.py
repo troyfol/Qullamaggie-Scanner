@@ -153,6 +153,43 @@ _HEADERS = {
 _KEY = '"earningsData":'
 
 
+_TOP_DATE_KEY = '"earningsDate":'
+_ROUTE_DATA_MARKER = 'route-init-data'
+
+# v9.0.0 (README open issue 4): the page's TOP-LEVEL `earningsDate` — the
+# first key of the route-init-data object, before `earningsData` — is finviz's
+# nearest event: the next scheduled report when one is scheduled, else the most
+# recent. Captured per fetch, like the snapshot, for the fill's next-date
+# fallback.
+_last_earnings_date: Optional[str] = None
+
+
+def last_earnings_date() -> Optional[str]:
+    """The top-level `earningsDate` of the most recent successful earnings
+    page (raw ISO string), or None."""
+    return _last_earnings_date
+
+
+def _extract_top_level_earnings_date(html: str) -> Optional[str]:
+    """The `earningsDate` that precedes the `earningsData` array — the
+    route-init-data object's own key, not an entry's. None when absent or
+    unreadable; a layout that moves the key after the array also yields None
+    (the fallback just doesn't fire), never a wrong date."""
+    end = html.find(_KEY)
+    if end == -1:
+        return None
+    block = html.rfind(_ROUTE_DATA_MARKER, 0, end)
+    i = html.rfind(_TOP_DATE_KEY, 0, end)
+    if block == -1 or i == -1 or i < block:
+        return None
+    pos = json.decoder.WHITESPACE.match(html, i + len(_TOP_DATE_KEY)).end()
+    try:
+        value, _ = json.JSONDecoder().raw_decode(html, pos)
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, str) and value.strip() else None
+
+
 def _extract_earnings_data(html: str) -> Optional[list]:
     """Pull the ``earningsData`` JSON array out of the page HTML.
     Returns the parsed list (possibly empty) on success, or None when
@@ -199,7 +236,9 @@ def fetch_earnings(symbol: str, *, timeout: float = 25.0) -> Optional[list[dict]
     # fill takes a hand-typed symbol that never passed through the universe
     # filter at all. quote() then encodes whatever the allowlist permits
     # (`$` and `^` are legal in a query value but must not be raw).
+    global _last_earnings_date
     _set_snapshot(None)
+    _last_earnings_date = None
     sym = config.url_safe_ticker(symbol)
     if not sym:
         log.warning("finviz: refusing implausible symbol %r", symbol)
@@ -265,6 +304,8 @@ def fetch_earnings(symbol: str, *, timeout: float = 25.0) -> Optional[list[dict]
         log.debug("finviz parse error for %s: %s", sym, exc)
         _set_failure(FAIL_PARSE)
         return None
+    if data is not None:
+        _last_earnings_date = _extract_top_level_earnings_date(body)
 
     if data is None:
         # No earningsData key. Three-way classification (B2 resilience):

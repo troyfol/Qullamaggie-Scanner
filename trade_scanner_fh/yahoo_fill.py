@@ -20,6 +20,7 @@ from typing import Optional
 
 import pandas as pd
 
+from . import config
 from . import earnings_cache as ec
 from . import earnings_raw
 
@@ -176,6 +177,73 @@ def targeted_fill_yahoo(
     log.info("Yahoo targeted fill: %d filled, %d errors/no-data",
              filled, errors)
     return filled, errors
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Stale Yahoo-dated tickers (v9.0.0 — the chained daily refresh)
+# ──────────────────────────────────────────────────────────────────────
+
+def find_stale_yahoo_dated_tickers(
+    universe_symbols, blacklist, *,
+    today=None, stale_days: Optional[int] = None, cap: Optional[int] = None,
+) -> list[str]:
+    """Universe tickers whose reconciled report dates come from Yahoo and
+    are due a refresh — at most ``cap`` of them, most urgent first.
+
+    README open issue 6: Yahoo is the date source for the names the Nasdaq
+    calendar doesn't cover (~940 on 2026-10-18), and it only ran when someone
+    chose it from the menu, so those dates aged (last run 2026-08-17). The
+    launch chain now refreshes a bounded slice of them after each daily Nasdaq
+    sweep.
+
+    A ticker qualifies when Yahoo supplied its reconciled ``last`` or
+    ``next`` date, it is in the universe and not blacklisted, and EITHER the
+    next date Yahoo gave has arrived (a scheduled report has happened, so the
+    dates have moved) OR Yahoo's row is at least ``stale_days`` old. Order:
+    arrived next dates first (longest-arrived first), then the oldest Yahoo
+    rows; ties by ticker. ``cap`` <= 0 disables the refresh.
+    """
+    cap = config.YAHOO_DATES_REFRESH_CAP if cap is None else int(cap)
+    if cap <= 0:
+        return []
+    stale_days = (config.YAHOO_DATES_STALE_DAYS if stale_days is None
+                  else int(stale_days))
+    today = pd.Timestamp(today if today is not None else datetime.now().date()).normalize()
+
+    dates = ec.load_earnings_cache()
+    if dates is None or dates.empty:
+        return []
+    if {"last_source", "next_source"} <= set(dates.columns):
+        mask = (dates["last_source"] == "yahoo") | (dates["next_source"] == "yahoo")
+    else:
+        mask = dates["source"].astype(str).str.contains("yahoo", na=False)
+    allowed = set(universe_symbols) - set(blacklist)
+    candidates = [t for t in dates.loc[mask, "ticker"].astype(str) if t in allowed]
+    if not candidates:
+        return []
+
+    by_src = ec.load_source_dates()
+    yahoo = {}
+    if by_src is not None and not by_src.empty:
+        y = by_src.loc[by_src["source"] == "yahoo"]
+        for row in y.itertuples(index=False):
+            yahoo[str(row.ticker)] = (getattr(row, "updated_at", pd.NaT),
+                                      getattr(row, "next_earnings", pd.NaT))
+
+    ranked = []
+    for t in sorted(set(candidates)):
+        updated, nxt = yahoo.get(t, (pd.NaT, pd.NaT))
+        arrived = pd.notna(nxt) and pd.Timestamp(nxt).normalize() <= today
+        old = pd.isna(updated) or (today - pd.Timestamp(updated).normalize()).days >= stale_days
+        if not (arrived or old):
+            continue
+        if arrived:
+            key = (0, pd.Timestamp(nxt).value, t)
+        else:
+            key = (1, pd.Timestamp(updated).value if pd.notna(updated) else -1, t)
+        ranked.append((key, t))
+    ranked.sort()
+    return [t for _key, t in ranked[:cap]]
 
 
 # ──────────────────────────────────────────────────────────────────────

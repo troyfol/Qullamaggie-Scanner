@@ -93,6 +93,29 @@ a = Analysis(
         # Zacks earnings integration modules (added in this fork)
         'trade_scanner_fh.zacks_scraper',
         'trade_scanner_fh.earnings_history',
+        # v9.0.0: earnings_history is a package (one module per concern) and
+        # the filter families are declared in the `filters` package. Both are
+        # imported statically today; listed so a later lazy import can't
+        # silently drop one from the frozen build.
+        'trade_scanner_fh.earnings_history.schema',
+        'trade_scanner_fh.earnings_history.eps_flags',
+        'trade_scanner_fh.earnings_history.merge',
+        'trade_scanner_fh.earnings_history.disagreements',
+        'trade_scanner_fh.earnings_history.store',
+        'trade_scanner_fh.earnings_history.analytics',
+        'trade_scanner_fh.earnings_history.integrity',
+        'trade_scanner_fh.earnings_history.fills',
+        'trade_scanner_fh.earnings_history.migrations',
+        'trade_scanner_fh.earnings_sources',
+        'trade_scanner_fh.filters', 'trade_scanner_fh.filters.spec',
+        'trade_scanner_fh.filters.registry', 'trade_scanner_fh.filters.formatting',
+        'trade_scanner_fh.filters.trend', 'trade_scanner_fh.filters.gaps',
+        'trade_scanner_fh.filters.volatility', 'trade_scanner_fh.filters.volume',
+        'trade_scanner_fh.filters.relative_strength',
+        'trade_scanner_fh.filters.earnings_dates',
+        'trade_scanner_fh.filters.earnings_current',
+        'trade_scanner_fh.filters.quarter_series',
+        'trade_scanner_fh.filters.finviz', 'trade_scanner_fh.filters.earnings_block',
         'trade_scanner_fh.earnings_reconcile',
         # (EDGAR earnings modules removed 2026-05-31.)
         # Finviz earnings source (top-priority adjusted) — scraped via
@@ -144,6 +167,9 @@ a = Analysis(
         # v8.0.1. Reached only through the lazily imported Color Rules
         # dialog, so listed with it rather than left to the import graph.
         'trade_scanner_fh.gui.color_favorites',
+        # v9.0.0 helpers moved out of MainWindow.
+        'trade_scanner_fh.gui.source_fills',
+        'trade_scanner_fh.gui.earnings_diagnostics',
         # NOTE: Playwright was originally planned per TINYEARNINGS_FORK.md
         # §2 but live testing showed Zacks's Imperva front blocks every
         # browser fingerprint (headless and headful Chromium / Firefox /

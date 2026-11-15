@@ -257,6 +257,35 @@ def test_add_rolls_back_when_the_write_fails(mw, monkeypatch):
     assert mw._finnhub_blacklist == set(), "memory and disk must not diverge"
 
 
+# v9.0.0: three invariants the removed `_send_zacks_misses_to_skip_list` tests
+# guarded, re-asserted on the live skip-listing path that replaced it.
+
+def test_add_normalises_unicode_dashes(mw, monkeypatch):
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
+    mw._add_to_source_skip_list("zacks", ["BRK—A", "BF–B", "RDS−A"])  # em / en / minus
+    assert mw._zacks_blacklist == {"BRK-A", "BF-B", "RDS-A"}
+
+
+def test_add_drops_blank_tickers(mw, monkeypatch):
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
+    mw._add_to_source_skip_list("zacks", ["AAPL", "", "  ", "MSFT"])
+    assert mw._zacks_blacklist == {"AAPL", "MSFT"}
+
+
+def test_add_of_only_known_tickers_writes_nothing(mw, monkeypatch):
+    shown = []
+    monkeypatch.setattr(QMessageBox, "information",
+                        lambda _p, title, text, *a, **k: shown.append(text))
+    saves = []
+    monkeypatch.setattr(type(mw), "_save_zacks_blacklist",
+                        lambda self: saves.append(1))
+    mw._zacks_blacklist = {"AAPL", "MSFT"}
+    mw._add_to_source_skip_list("zacks", ["aapl", "MSFT"])
+    assert mw._zacks_blacklist == {"AAPL", "MSFT"}
+    assert saves == [], "a re-click must not rewrite the file"
+    assert shown and "already on the list" in shown[0]
+
+
 def test_dialog_falls_back_to_the_saved_report(mw, monkeypatch):
     """The reason the CSV exists: an overnight fill, reviewed next morning in
     a fresh process that never ran the source."""

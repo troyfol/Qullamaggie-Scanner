@@ -16,7 +16,8 @@ from PyQt6.QtCore import QThread, pyqtSignal
 from .. import config
 from ..data_engine import (
     _last_cached_date, cached_spans, clear_ohlcv_cache, download_many,
-    download_one, find_interior_gaps, load_suspect_sessions, prefetch_ohlcv,
+    download_one, find_interior_gaps, load_suspect_sessions, median_dollar_volume,
+    prefetch_ohlcv,
     rebuild_ticker, record_gap_attempts, reference_sessions,
     save_suspect_sessions, select_gap_rebuilds, summarize_last_bar_health,
     trading_days_back, update_suspect_sessions, watched_session_days,
@@ -796,7 +797,8 @@ class UpdateWorker(QThread):
             log.info("OHLCV gap sweep: no interior holes found")
             return 0
 
-        todo = select_gap_rebuilds(gaps)
+        # v9.0.0: liquid names first (README open issue 7).
+        todo = select_gap_rebuilds(gaps, liquidity=median_dollar_volume)
         held = len(gaps) - len(todo)
         self.log_msg.emit(
             f"OHLCV gaps: {len(gaps)} ticker(s) have interior holes; "
@@ -958,6 +960,13 @@ class EarningsFillWorker(QThread):
     progress = pyqtSignal(int, int)
     finished = pyqtSignal(int, int)  # filled, errors
     log_msg = pyqtSignal(str)
+    # v9.0.0: emitted just BEFORE `finished` (same thread, so a queued slot
+    # sees it first): {"mode", "filled", "errors", "total", "crashed"}.
+    # `total` is how many units the fill attempted (calendar days for the
+    # Nasdaq sweep), from its last progress report. `finished` alone can't
+    # tell a failed sweep from an empty one — a crash emits (0, 0) — so the
+    # daily Nasdaq stamp decides on this (README open issue 1).
+    outcome = pyqtSignal(dict)
 
     def __init__(self, symbols: list[str], blacklist: set[str], mode: str = "bulk"):
         super().__init__()
@@ -965,6 +974,11 @@ class EarningsFillWorker(QThread):
         self.blacklist = blacklist
         self.mode = mode
         self._stop = [False]
+        self._total = 0
+
+    def _on_progress(self, done: int, total: int) -> None:
+        self._total = int(total)
+        self.progress.emit(done, total)
 
     def request_stop(self):
         self._stop[0] = True
@@ -984,7 +998,18 @@ class EarningsFillWorker(QThread):
                 )
                 filled, errors = bulk_fill_nasdaq(
                     self.symbols, self.blacklist,
-                    progress_cb=lambda d, t: self.progress.emit(d, t),
+                    progress_cb=self._on_progress,
+                    stop_flag=self._stop,
+                )
+            elif self.mode == "yahoo_refresh":
+                # v9.0.0: refresh EXACTLY these tickers (the chained daily
+                # Yahoo slice) — unlike "targeted", which picks its own gaps.
+                self.log_msg.emit(
+                    f"Yahoo dates refresh: {len(self.symbols)} ticker(s)"
+                )
+                filled, errors = targeted_fill_yahoo(
+                    self.symbols, self.blacklist,
+                    progress_cb=self._on_progress,
                     stop_flag=self._stop,
                 )
             else:
@@ -998,15 +1023,20 @@ class EarningsFillWorker(QThread):
                 )
                 filled, errors = targeted_fill_yahoo(
                     gaps, self.blacklist,
-                    progress_cb=lambda d, t: self.progress.emit(d, t),
+                    progress_cb=self._on_progress,
                     stop_flag=self._stop,
                 )
             self.log_msg.emit(
                 f"Earnings fill done: {filled} filled, {errors} errors/no-data"
             )
+            self.outcome.emit({"mode": self.mode, "filled": filled,
+                               "errors": errors, "total": self._total,
+                               "crashed": False})
             self.finished.emit(filled, errors)
         except Exception as exc:
             self.log_msg.emit(f"Earnings fill error: {exc}")
+            self.outcome.emit({"mode": self.mode, "filled": 0, "errors": 0,
+                               "total": self._total, "crashed": True})
             self.finished.emit(0, 0)
 
 
@@ -1344,33 +1374,34 @@ class ZacksFillWorker(QThread):
 
 
 # ============================================================================
-# Finnhub deep-history fill worker (Phase 2)
+# Framework-source fill workers (finnhub / finviz) — v9.0.0 shared body
 # ============================================================================
 
-class FinnhubFillWorker(QThread):
-    """Runs ``finnhub_fill.bulk_fill_finnhub`` / ``gap_fill_finnhub`` on
-    a background thread. Mirrors the ZacksFillWorker control surface
-    (start/stop/log/progress) and adds an ``etf_identified`` signal for
-    live blacklist updates.
+class SourceFillWorker(QThread):
+    """Runs one framework source's ``bulk_fill_<key>`` / ``gap_fill_<key>``
+    on a background thread (v9.0.0: the shared body of what were the
+    hand-copied FinnhubFillWorker and FinvizFillWorker).
 
-    On a Finnhub block trigger (≥ FINNHUB_CONSEC_BLOCK_LIMIT consecutive
-    non-empty failures), the worker pauses + verifies the API key + rewinds
-    to the first ticker in the failure window — same step-back pattern as
-    the Zacks Imperva auto-pause. After FINNHUB_MAX_BLOCKS_PER_RUN total
-    blocks, the worker halts. There's no GUI interaction during a block;
-    the user just gets log output and can hit "Stop Finnhub Fill" if they
-    want to abort.
+    A subclass sets ``SOURCE`` (an `earnings_sources` key) and declares the
+    source's live "ticker not covered" signal under the name its descriptor
+    gives (``empty_identified`` / ``etf_identified``), so the GUI can grow
+    the source's skip list as uncovered tickers are met.
+
+    On a block trigger (≥ <PREFIX>_CONSEC_BLOCK_LIMIT consecutive real
+    failures) the fill pauses with exponential backoff, then rewinds to the
+    first ticker in the failure window. After <PREFIX>_MAX_BLOCKS_PER_RUN
+    blocks it halts; the user can hit "Stop <Source> Fill" at any time.
     """
+
+    SOURCE = ""
 
     # Per-ticker failure breakdown emitted at end of run, {sentinel} ->
     # [tickers]. v6.3.2: `fill_framework.run_fill_loop` has always invoked
-    # `failed_cb` on every failure path — this worker simply never passed one,
+    # `failed_cb` on every failure path — the workers simply never passed one,
     # so the classification the fill already did was computed and discarded.
     failure_breakdown = pyqtSignal(dict)
     log_msg = pyqtSignal(str)
     progress = pyqtSignal(int, int)              # done, total
-    etf_identified = pyqtSignal(str)             # ticker — emitted live so the
-                                                 # GUI can grow finnhub_blacklist
     finished = pyqtSignal(int, int)              # filled, errors
 
     def __init__(self, symbols: list[str], blacklist: set[str], *,
@@ -1395,23 +1426,27 @@ class FinnhubFillWorker(QThread):
         self._stop[0] = True
 
     def run(self):
-        from .. import finnhub_fill
-
+        import importlib
+        from .. import earnings_sources
+        src = earnings_sources.get(self.SOURCE)
+        name = src.name
         try:
+            fill = importlib.import_module(f"..{src.fill_module}", __package__)
+
             def progress_cb(d, t):
                 self.progress.emit(d, t)
 
-            def etf_cb(sym):
-                # Forward to the main thread via signal so the GUI's
-                # blacklist set update happens on the UI thread.
+            def empty_cb(sym):
+                # Forward to the main thread via signal so the GUI's skip-set
+                # update happens on the UI thread.
                 try:
-                    self.etf_identified.emit(sym)
+                    getattr(self, src.empty_signal).emit(sym)
                 except Exception:
                     pass
 
             def block_cb(consec, blocks_so_far):
                 self.log_msg.emit(
-                    f"Finnhub: hit {blocks_so_far} block-pause(s) — halting."
+                    f"{name}: hit {blocks_so_far} block-pause(s) — halting."
                 )
                 return "stop"
 
@@ -1424,173 +1459,61 @@ class FinnhubFillWorker(QThread):
                 except Exception:
                     pass
 
+            kwargs = dict(
+                progress_cb=progress_cb, stop_flag=self._stop,
+                flush_every=self.flush_every, on_block_callback=block_cb,
+                failed_cb=failed_cb, **{src.empty_kwarg: empty_cb},
+            )
             if self.mode == "bulk":
                 self.log_msg.emit(
-                    f"Finnhub bulk fill: {len(self.symbols)} ticker(s) "
-                    f"(may run several hours)"
+                    f"{name} bulk fill: {len(self.symbols)} ticker(s) "
+                    f"{src.bulk_note}"
                 )
-                filled, errors = finnhub_fill.bulk_fill_finnhub(
-                    self.symbols, self.blacklist,
-                    progress_cb=progress_cb,
-                    stop_flag=self._stop,
-                    flush_every=self.flush_every,
-                    on_block_callback=block_cb,
-                    on_etf_identified=etf_cb,
-                    failed_cb=failed_cb,
-                )
+                filled, errors = getattr(fill, f"bulk_fill_{src.key}")(
+                    self.symbols, self.blacklist, **kwargs)
             elif self.mode in ("gap", "targeted"):
                 # "targeted" == smart-refresh: process exactly the
-                # caller-supplied candidate list. gap_fill_finnhub already
+                # caller-supplied candidate list. The gap fill already
                 # iterates only the provided symbols (no checkpoint resume),
                 # so it's the right primitive for both.
-                _label = ("Finnhub smart refresh" if self.mode == "targeted"
-                          else "Finnhub gap fill")
-                self.log_msg.emit(
-                    f"{_label}: {len(self.symbols)} ticker(s)"
-                )
-                filled, errors = finnhub_fill.gap_fill_finnhub(
-                    self.symbols, self.blacklist,
-                    progress_cb=progress_cb,
-                    stop_flag=self._stop,
-                    flush_every=self.flush_every,
-                    on_block_callback=block_cb,
-                    on_etf_identified=etf_cb,
-                    failed_cb=failed_cb,
-                )
+                _label = (f"{name} smart refresh" if self.mode == "targeted"
+                          else f"{name} gap fill")
+                self.log_msg.emit(f"{_label}: {len(self.symbols)} ticker(s)")
+                filled, errors = getattr(fill, f"gap_fill_{src.key}")(
+                    self.symbols, self.blacklist, **kwargs)
             else:
-                raise ValueError(f"unknown FinnhubFillWorker mode: {self.mode!r}")
+                raise ValueError(
+                    f"unknown {type(self).__name__} mode: {self.mode!r}")
 
             self.failure_breakdown.emit(dict(self._failures_by_kind))
             self.finished.emit(filled, errors)
         except Exception as exc:
-            log.error("FinnhubFillWorker crashed: %s", exc, exc_info=True)
-            self.log_msg.emit(f"Finnhub fill error: {exc}")
             # Surface whatever was classified before the crash — a partial
             # breakdown is still actionable.
             self.failure_breakdown.emit(dict(self._failures_by_kind))
+            log.error("%s crashed: %s", type(self).__name__, exc, exc_info=True)
+            self.log_msg.emit(f"{name} fill error: {exc}")
             self.finished.emit(0, 0)
+
+
+class FinnhubFillWorker(SourceFillWorker):
+    """``finnhub_fill.bulk_fill_finnhub`` / ``gap_fill_finnhub``. On a block
+    the fill also re-verifies the API key before resuming."""
+    SOURCE = "finnhub"
+    etf_identified = pyqtSignal(str)             # ticker — emitted live so the
+                                                 # GUI can grow finnhub_blacklist
 
 
 # ============================================================================
 # Finviz earnings fill worker (top-priority adjusted source)
 # ============================================================================
 
-class FinvizFillWorker(QThread):
-    """Runs ``finviz_fill.bulk_fill_finviz`` / ``gap_fill_finviz`` on a
-    background thread. Mirrors the FinnhubFillWorker control surface
-    (start/stop/log/progress) and exposes an ``empty_identified`` signal
-    so the GUI can grow the finviz skip list live as tickers finviz
-    doesn't cover (no earningsData) are encountered.
-
-    Finviz is paced deliberately slow (config.FINVIZ_MIN_INTERVAL_SEC ±
-    jitter) for an overnight-safe bulk. On a block trigger (≥
-    FINVIZ_CONSEC_BLOCK_LIMIT consecutive real failures) the worker
-    pauses with exponential backoff then rewinds to the first ticker in
-    the failure window. After FINVIZ_MAX_BLOCKS_PER_RUN total blocks it
-    halts; the user can hit "Stop Finviz Fill" at any time.
-    """
-
-    # Per-ticker failure breakdown emitted at end of run, {sentinel} ->
-    # [tickers]. v6.3.2: `fill_framework.run_fill_loop` has always invoked
-    # `failed_cb` on every failure path — this worker simply never passed one,
-    # so the classification the fill already did was computed and discarded.
-    failure_breakdown = pyqtSignal(dict)
-    log_msg = pyqtSignal(str)
-    progress = pyqtSignal(int, int)              # done, total
+class FinvizFillWorker(SourceFillWorker):
+    """``finviz_fill.bulk_fill_finviz`` / ``gap_fill_finviz``. Paced
+    deliberately slow (config.FINVIZ_MIN_INTERVAL_SEC ± jitter) for an
+    overnight-safe bulk."""
+    SOURCE = "finviz"
     empty_identified = pyqtSignal(str)           # ticker — emitted live
-    finished = pyqtSignal(int, int)              # filled, errors
-
-    def __init__(self, symbols: list[str], blacklist: set[str], *,
-                 mode: str = "bulk",
-                 flush_every: int = config.FILL_FLUSH_EVERY):
-        """``mode`` ∈ {"bulk", "gap", "targeted"}. "targeted" is the
-        smart-refresh path — same iterate-exactly-these-symbols semantics
-        as "gap". Spot fills run inline in the main thread — no worker
-        needed for one ticker."""
-        super().__init__()
-        self.symbols = list(symbols)
-        self.blacklist = set(blacklist)
-        self.mode = mode
-        self.flush_every = flush_every
-        self._stop = [False]
-        # v6.3.2: per-ticker failure classification for the Show Last
-        # <Source> Failures report. Populated by `failed_cb` inside run().
-        self._failures_by_kind: dict = {}
-        self._failure_details: dict = {}
-
-    def request_stop(self):
-        self._stop[0] = True
-
-    def run(self):
-        from .. import finviz_fill
-
-        try:
-            def progress_cb(d, t):
-                self.progress.emit(d, t)
-
-            def empty_cb(sym):
-                try:
-                    self.empty_identified.emit(sym)
-                except Exception:
-                    pass
-
-            def block_cb(consec, blocks_so_far):
-                self.log_msg.emit(
-                    f"Finviz: hit {blocks_so_far} block-pause(s) — halting."
-                )
-                return "stop"
-
-            def failed_cb(sym, kind, detail=None):
-                try:
-                    self._failures_by_kind.setdefault(str(kind), []).append(sym)
-                    if detail:
-                        self._failure_details[sym] = str(detail)
-                except Exception:
-                    pass
-
-            if self.mode == "bulk":
-                self.log_msg.emit(
-                    f"Finviz bulk fill: {len(self.symbols)} ticker(s) "
-                    f"(slow overnight pace — may run many hours)"
-                )
-                filled, errors = finviz_fill.bulk_fill_finviz(
-                    self.symbols, self.blacklist,
-                    progress_cb=progress_cb,
-                    stop_flag=self._stop,
-                    flush_every=self.flush_every,
-                    on_block_callback=block_cb,
-                    on_empty_identified=empty_cb,
-                    failed_cb=failed_cb,
-                )
-            elif self.mode in ("gap", "targeted"):
-                # "targeted" == smart-refresh: process exactly the
-                # caller-supplied candidate list. gap_fill_finviz already
-                # iterates only the provided symbols (no checkpoint resume),
-                # so it's the right primitive for both.
-                _label = ("Finviz smart refresh" if self.mode == "targeted"
-                          else "Finviz gap fill")
-                self.log_msg.emit(
-                    f"{_label}: {len(self.symbols)} ticker(s)"
-                )
-                filled, errors = finviz_fill.gap_fill_finviz(
-                    self.symbols, self.blacklist,
-                    progress_cb=progress_cb,
-                    stop_flag=self._stop,
-                    flush_every=self.flush_every,
-                    on_block_callback=block_cb,
-                    on_empty_identified=empty_cb,
-                    failed_cb=failed_cb,
-                )
-            else:
-                raise ValueError(f"unknown FinvizFillWorker mode: {self.mode!r}")
-
-            self.failure_breakdown.emit(dict(self._failures_by_kind))
-            self.finished.emit(filled, errors)
-        except Exception as exc:
-            self.failure_breakdown.emit(dict(self._failures_by_kind))
-            log.error("FinvizFillWorker crashed: %s", exc, exc_info=True)
-            self.log_msg.emit(f"Finviz fill error: {exc}")
-            self.finished.emit(0, 0)
 
 
 # (EDGAR fill worker removed 2026-05-31 — earnings EDGAR source dropped.)

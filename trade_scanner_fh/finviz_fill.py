@@ -325,8 +325,27 @@ def _fetch_one_ticker(
 
     # finviz's next scheduled date (from a dropped forward row) → routed
     # to earnings_dates by the fill, never into per-quarter history.
-    out.next_date = _next_date_from_entries(data, pd.Timestamp(now).normalize())
+    today = pd.Timestamp(now).normalize()
+    out.next_date = _next_date_from_entries(data, today)
+    if out.next_date is None:
+        # v9.0.0 (README open issue 4): a thin or semi-annual ticker (MOB)
+        # carries no forward row, so the entries give no next date. The page's
+        # top-level `earningsDate` (finviz's nearest event) still can — but
+        # only when it is in the future: when nothing is scheduled finviz puts
+        # the most recent report there, which is not a next date.
+        out.next_date = _next_date_from_top_level(
+            finviz_client.last_earnings_date(), today)
     return out
+
+
+def _next_date_from_top_level(value, today: pd.Timestamp) -> Optional[pd.Timestamp]:
+    """The page's top-level `earningsDate`, normalised, when strictly after
+    `today`; None otherwise (absent, unparseable, today or past)."""
+    ed = pd.to_datetime(value, errors="coerce")
+    if pd.isna(ed):
+        return None
+    ed = pd.Timestamp(ed).normalize()
+    return ed if ed > today else None
 
 
 # ──────────────────────────────────────────────────────────────────────

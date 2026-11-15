@@ -639,215 +639,92 @@ def test_refresh_action_blocks_double_launch(_qapp, tmp_data_dir):
 
 
 # ──────────────────────────────────────────────────────────────────────
-# Bulk-fill threshold guard in main_window (preserved from old suite)
+# Bulk-fill threshold guard on the live smart-refresh path
 # ──────────────────────────────────────────────────────────────────────
+# v9.0.0: these four drove the dormant Zacks-only
+# `_kick_off_zacks_smart_refresh`, removed as dead code. The guard they
+# protect lives on the launch-time multi-source refresh
+# (`EarningsRefreshCoordinator._kick_off_smart_refresh`, through MainWindow's
+# delegate), so that is what they exercise now.
 
 
-def test_bulk_threshold_prompt_yes_kicks_off_targeted_worker(
-    _qapp, tmp_data_dir, monkeypatch,
-):
-    from PyQt6.QtWidgets import QMessageBox
+def _live_refresh_window(monkeypatch, candidates, threshold):
     from trade_scanner_fh import config as cfg
     from trade_scanner_fh.gui.main_window import MainWindow
 
-    monkeypatch.setattr(cfg, "ZACKS_SMART_REFRESH_BULK_THRESHOLD", 10)
-    bulk_candidates = [f"T{i:04d}" for i in range(50)]
+    monkeypatch.setattr(cfg, "ZACKS_SMART_REFRESH_BULK_THRESHOLD", threshold)
     monkeypatch.setattr(
         "trade_scanner_fh.earnings_history.find_smart_refresh_candidates",
-        lambda u, b: bulk_candidates,
+        lambda u, b: list(candidates),
     )
-
     parent = MainWindow.__new__(MainWindow)
-    parent._zacks_worker = None
-    parent._universe_df = pd.DataFrame({"symbol": bulk_candidates})
-    parent._symbols = bulk_candidates
+    parent._universe_df = pd.DataFrame({"symbol": list(candidates)})
+    parent._symbols = list(candidates)
+    parent._get_universe_symbols = lambda: list(candidates)
+    parent._etf_adr_auto_skip_set = lambda: set()
     parent._blacklist = set()
     parent._zacks_blacklist = set()
-    parent._zacks_auto_refresh_ref = [True]
+    parent._finviz_blacklist = set()
+    parent._finnhub_blacklist = set()
+    parent._earnings_auto_refresh_ref = [True]
     parent.log_panel = MagicMock()
-    parent.act_zacks_auto_refresh = MagicMock()
+    launches = []
+    parent._launch_smart_refresh_workers = (
+        lambda c, **kw: launches.append((list(c), kw)))
+    return parent, launches
 
-    spawned = {}
 
-    class FakeWorker:
-        def __init__(self, syms, blk, mode):
-            spawned["syms"] = syms
-            spawned["mode"] = mode
-            self.log_msg = MagicMock()
-            self.progress = MagicMock()
-            self.finished = MagicMock()
-            self.failure_breakdown = MagicMock()
-            self.failure_details = MagicMock()
-            self.imperva_block_detected = MagicMock()
-        def isRunning(self):
-            return False
-        def start(self):
-            spawned["started"] = True
-
-    with patch(
-        "trade_scanner_fh.gui.main_window.ZacksFillWorker",
-        FakeWorker,
-    ), patch.object(
-        QMessageBox, "question",
-        return_value=QMessageBox.StandardButton.Yes,
-    ):
-        import types
-        bound = types.MethodType(
-            MainWindow._kick_off_zacks_smart_refresh, parent,
-        )
-        bound()
-
-    assert spawned.get("started") is True
-    assert spawned["mode"] == "targeted"
-    assert spawned["syms"] == bulk_candidates
+def test_bulk_threshold_prompt_yes_launches_the_refresh(
+    _qapp, tmp_data_dir, monkeypatch,
+):
+    from PyQt6.QtWidgets import QMessageBox
+    bulk = [f"T{i:04d}" for i in range(50)]
+    parent, launches = _live_refresh_window(monkeypatch, bulk, 10)
+    with patch.object(QMessageBox, "question",
+                      return_value=QMessageBox.StandardButton.Yes):
+        parent._kick_off_smart_refresh()
+    assert len(launches) == 1
+    assert launches[0][0] == bulk
+    assert launches[0][1]["due"] is True
 
 
 def test_bulk_threshold_prompt_no_skips_run(
     _qapp, tmp_data_dir, monkeypatch,
 ):
     from PyQt6.QtWidgets import QMessageBox
-    from trade_scanner_fh import config as cfg
-    from trade_scanner_fh.gui.main_window import MainWindow
-
-    monkeypatch.setattr(cfg, "ZACKS_SMART_REFRESH_BULK_THRESHOLD", 10)
-    bulk_candidates = [f"T{i:04d}" for i in range(50)]
-    monkeypatch.setattr(
-        "trade_scanner_fh.earnings_history.find_smart_refresh_candidates",
-        lambda u, b: bulk_candidates,
-    )
-
-    parent = MainWindow.__new__(MainWindow)
-    parent._zacks_worker = None
-    parent._universe_df = pd.DataFrame({"symbol": bulk_candidates})
-    parent._symbols = bulk_candidates
-    parent._blacklist = set()
-    parent._zacks_blacklist = set()
-    parent._zacks_auto_refresh_ref = [True]
-    parent.log_panel = MagicMock()
-    parent.act_zacks_auto_refresh = MagicMock()
-
-    spawned = {}
-
-    class FakeWorker:
-        def __init__(self, *a, **kw):
-            spawned["called"] = True
-        def isRunning(self):
-            return False
-        def start(self):
-            spawned["started"] = True
-
-    with patch(
-        "trade_scanner_fh.gui.main_window.ZacksFillWorker",
-        FakeWorker,
-    ), patch.object(
-        QMessageBox, "question",
-        return_value=QMessageBox.StandardButton.No,
-    ):
-        import types
-        bound = types.MethodType(
-            MainWindow._kick_off_zacks_smart_refresh, parent,
-        )
-        bound()
-
-    assert "started" not in spawned
-    assert parent._zacks_auto_refresh_ref[0] is True
+    bulk = [f"T{i:04d}" for i in range(50)]
+    parent, launches = _live_refresh_window(monkeypatch, bulk, 10)
+    with patch.object(QMessageBox, "question",
+                      return_value=QMessageBox.StandardButton.No):
+        parent._kick_off_smart_refresh()
+    assert launches == []
+    assert parent._earnings_auto_refresh_ref[0] is True
 
 
-def test_bulk_threshold_prompt_cancel_disables_toggle(
+def test_bulk_threshold_prompt_cancel_disables_auto_refresh(
     _qapp, tmp_data_dir, monkeypatch,
 ):
     from PyQt6.QtWidgets import QMessageBox
-    from trade_scanner_fh import config as cfg
-    from trade_scanner_fh.gui.main_window import MainWindow
-
-    monkeypatch.setattr(cfg, "ZACKS_SMART_REFRESH_BULK_THRESHOLD", 10)
-    bulk_candidates = [f"T{i:04d}" for i in range(50)]
-    monkeypatch.setattr(
-        "trade_scanner_fh.earnings_history.find_smart_refresh_candidates",
-        lambda u, b: bulk_candidates,
-    )
-
-    parent = MainWindow.__new__(MainWindow)
-    parent._zacks_worker = None
-    parent._universe_df = pd.DataFrame({"symbol": bulk_candidates})
-    parent._symbols = bulk_candidates
-    parent._blacklist = set()
-    parent._zacks_blacklist = set()
-    parent._zacks_auto_refresh_ref = [True]
-    parent.log_panel = MagicMock()
-    fake_action = MagicMock()
-    parent.act_zacks_auto_refresh = fake_action
-
-    with patch.object(
-        QMessageBox, "question",
-        return_value=QMessageBox.StandardButton.Cancel,
-    ):
-        import types
-        bound = types.MethodType(
-            MainWindow._kick_off_zacks_smart_refresh, parent,
-        )
-        bound()
-
-    assert parent._zacks_auto_refresh_ref[0] is False
-    fake_action.setChecked.assert_called_with(False)
+    bulk = [f"T{i:04d}" for i in range(50)]
+    parent, launches = _live_refresh_window(monkeypatch, bulk, 10)
+    with patch.object(QMessageBox, "question",
+                      return_value=QMessageBox.StandardButton.Cancel):
+        parent._kick_off_smart_refresh()
+    assert launches == []
+    assert parent._earnings_auto_refresh_ref[0] is False
 
 
 def test_under_threshold_skips_prompt_and_starts_directly(
     _qapp, tmp_data_dir, monkeypatch,
 ):
     from PyQt6.QtWidgets import QMessageBox
-    from trade_scanner_fh import config as cfg
-    from trade_scanner_fh.gui.main_window import MainWindow
-
-    monkeypatch.setattr(cfg, "ZACKS_SMART_REFRESH_BULK_THRESHOLD", 100)
     small = ["AAPL", "MSFT", "PLUG"]
-    monkeypatch.setattr(
-        "trade_scanner_fh.earnings_history.find_smart_refresh_candidates",
-        lambda u, b: small,
-    )
-
-    parent = MainWindow.__new__(MainWindow)
-    parent._zacks_worker = None
-    parent._universe_df = pd.DataFrame({"symbol": ["AAPL", "MSFT", "PLUG"]})
-    parent._symbols = ["AAPL", "MSFT", "PLUG"]
-    parent._blacklist = set()
-    parent._zacks_blacklist = set()
-    parent._zacks_auto_refresh_ref = [True]
-    parent.log_panel = MagicMock()
-
-    spawned = {}
-
-    class FakeWorker:
-        def __init__(self, syms, blk, mode):
-            spawned["syms"] = syms
-            spawned["mode"] = mode
-            self.log_msg = MagicMock()
-            self.progress = MagicMock()
-            self.finished = MagicMock()
-            self.failure_breakdown = MagicMock()
-            self.failure_details = MagicMock()
-            self.imperva_block_detected = MagicMock()
-        def isRunning(self):
-            return False
-        def start(self):
-            spawned["started"] = True
-
-    with patch(
-        "trade_scanner_fh.gui.main_window.ZacksFillWorker",
-        FakeWorker,
-    ), patch.object(
-        QMessageBox, "question",
-        side_effect=AssertionError("prompt should not appear"),
-    ):
-        import types
-        bound = types.MethodType(
-            MainWindow._kick_off_zacks_smart_refresh, parent,
-        )
-        bound()
-
-    assert spawned.get("started") is True
-    assert spawned["mode"] == "targeted"
-    assert spawned["syms"] == small
+    parent, launches = _live_refresh_window(monkeypatch, small, 100)
+    with patch.object(QMessageBox, "question",
+                      side_effect=AssertionError("prompt should not appear")):
+        parent._kick_off_smart_refresh()
+    assert len(launches) == 1
+    assert launches[0][0] == small
 
 
 # ──────────────────────────────────────────────────────────────────────

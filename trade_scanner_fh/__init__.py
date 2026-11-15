@@ -1,13 +1,14 @@
-﻿"""trade_scanner_fh — Zacks earnings fork of trading_scanner.
+﻿"""trade_scanner_fh — a breakout / momentum stock scanner with an earnings layer.
 
-This fork extends the parent project with a Playwright-based Zacks
-scraper for full per-quarter earnings history (EPS / revenue + surprises),
-new filterable scan inputs (Reported EPS, Surprise EPS/Rev $/%, Consecutive
-Beats), and a wide-format multi-quarter results display when beats filters
-are active. Yahoo remains available as a dates-only fallback for tickers
-that Zacks doesn't cover.
+Scans a US-listed universe over cached daily OHLCV with three-state filter
+families (Off / Filter / Display Only), declared in `filters/` (see
+`filters.registry`). Earnings data comes from a per-quarter history merged
+across Finviz (top priority), Zacks and Finnhub — all adjusted / non-GAAP —
+plus last / next report dates from the Nasdaq calendar and Yahoo. Every
+date-sensitive read is clamped to the scan's End date (point-in-time).
 
-Forked from trading_scanner. See TINYEARNINGS_FORK.md for the spec.
+The GUI lives in `gui/`; user data lives in `scanner_data/` beside the exe
+(or `TRADE_SCANNER_FH_DATA_DIR` when running from source).
 """
 __version__ = "8.2.0"
 __title__ = "trade_scanner_fh"

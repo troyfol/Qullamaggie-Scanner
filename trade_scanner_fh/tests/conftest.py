@@ -51,14 +51,23 @@ def _isolate_main_window(monkeypatch, tmp_path_factory):
     Tests that exercise `_startup` itself would opt out by re-patching;
     none do today.
 
+    * v9.0.0: `config.LOG_DIR`, where every MainWindow opens its session
+      logs, points at a per-test temp folder.
+
     * v8.0.1: every OHLCV run's `_finish` reads and writes the flagged-
       session list (`ohlcv_suspect_sessions.json`) and the Color Rules
       dialog reads and writes the favorites file. Both resolve under the
       import-time DATA_DIR, i.e. the dev store, so both are pointed at a
       per-test temp file here. Tests of those files re-patch as needed.
     """
+    from trade_scanner_fh import config as _cfg
     from trade_scanner_fh import data_engine as _de
     state_dir = tmp_path_factory.mktemp("v801_state")
+    # v9.0.0: a real MainWindow opens four per-session log files
+    # (scan / ohlcv / universe / bridge) under config.LOG_DIR. Nothing
+    # redirected it here, so every suite run wrote ~24 of them into the
+    # package's dev scanner_data/logs/ (found 2026-11-14; 284 that day).
+    monkeypatch.setattr(_cfg, "LOG_DIR", state_dir / "logs")
     monkeypatch.setattr(_de, "_suspect_sessions_path",
                         lambda: state_dir / "ohlcv_suspect_sessions.json")
     try:
@@ -113,37 +122,14 @@ def _redirect_data_dir_derived_paths(config, tmp_path, monkeypatch) -> None:
     exactly the leak the paragraph above warns about. Every remaining
     constant is now redirected, so the trap is closed rather than
     re-documented."""
-    monkeypatch.setattr(config, "EARNINGS_HISTORY_PARQUET",
-                        tmp_path / "earnings_history.parquet")
-    monkeypatch.setattr(config, "EARNINGS_PARQUET",
-                        tmp_path / "earnings_dates.parquet")
-    monkeypatch.setattr(config, "FINVIZ_BULK_CHECKPOINT",
-                        tmp_path / ".finviz_bulk_checkpoint.json")
-    monkeypatch.setattr(config, "FINNHUB_BULK_CHECKPOINT",
-                        tmp_path / ".finnhub_bulk_checkpoint.json")
-    monkeypatch.setattr(config, "ZACKS_BULK_CHECKPOINT",
-                        tmp_path / ".zacks_bulk_checkpoint.json")
-    monkeypatch.setattr(config, "PARQUET_SCHEMA_FILE",
-                        tmp_path / "ohlcv" / "_schema_version.txt")
-    monkeypatch.setattr(config, "FINVIZ_BLACKLIST_FILE",
-                        tmp_path / "finviz_blacklist.txt")
-    monkeypatch.setattr(config, "FINNHUB_BLACKLIST_FILE",
-                        tmp_path / "finnhub_blacklist.txt")
-    # v7.0.0 finviz snapshot store. Separate from the earnings-side finviz
-    # paths above: different page, different store, different skip list.
-    monkeypatch.setattr(config, "FINVIZ_SNAPSHOT_PARQUET",
-                        tmp_path / "finviz_snapshot.parquet")
-    monkeypatch.setattr(config, "FINVIZ_SNAPSHOT_BLACKLIST_FILE",
-                        tmp_path / "finviz_snapshot_blacklist.txt")
-    monkeypatch.setattr(config, "FINVIZ_SNAPSHOT_BULK_CHECKPOINT",
-                        tmp_path / ".finviz_snapshot_checkpoint.json")
-    monkeypatch.setattr(config, "TICKER_CSV", tmp_path / "universe.csv")
-    monkeypatch.setattr(config, "FAILED_TICKERS_LOG",
-                        tmp_path / "failed_tickers.log")
-    monkeypatch.setattr(config, "LOG_DIR", tmp_path / "logs")
-    monkeypatch.setattr(config, "FTP_RAW_DIR", tmp_path / "ftp_raw")
-    raw_root = tmp_path / "earnings_raw"
-    monkeypatch.setattr(config, "RAW_EARNINGS_DIR", raw_root)
+    # v9.0.0: driven by `config.DATA_DIR_PATHS`, the registry of every such
+    # constant, instead of a hand-kept list — the list drifted twice (6 of
+    # 13 here at the 2026-08-16 audit; PARQUET_DIR, SECTOR_MAP_PARQUET and the
+    # two split artifacts were still missing at v8.2.0). A drift guard keeps
+    # the registry complete (tests/test_data_dir_paths.py).
+    for name, rel in config.DATA_DIR_PATHS.items():
+        monkeypatch.setattr(config, name, tmp_path / rel)
+    raw_root = config.RAW_EARNINGS_DIR
     # Pre-create the per-source folders (mirrors config.ensure_dirs and
     # the per-module tmp_raw fixtures) so raw-layer read paths don't
     # trip over a missing directory.

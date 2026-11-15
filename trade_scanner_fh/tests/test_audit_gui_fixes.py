@@ -138,21 +138,29 @@ def test_l9_inner_fill_exception_emits_partial_candidates(_qapp, tmp_path,
 def test_h1_smart_refresh_connects_imperva_signal(_qapp, monkeypatch, tmp_path):
     """Audit H1: the smart-refresh launch path must connect
     imperva_block_detected to the cookie-refresh slot — a bug that left
-    the worker hanging forever on the resume Event when blocked."""
-    # Verify by inspecting the slot connection list. We do this via the
-    # source rather than a live launch (which depends on universe data).
-    src = (
-        __import__("trade_scanner_fh.gui.main_window", fromlist=["x"])
-        .__file__
-    )
-    text = open(src, encoding="utf-8").read()
-    # Find the _kick_off_zacks_smart_refresh function
-    start = text.index("def _kick_off_zacks_smart_refresh")
-    end = text.index("\n    def ", start + 1)
-    body = text[start:end]
-    assert "imperva_block_detected.connect" in body, (
-        "smart-refresh path must wire the Imperva auto-pause dialog"
-    )
+    the worker hanging forever on the resume Event when blocked.
+
+    v9.0.0: checked on the LIVE launch path (the coordinator's Zacks
+    bring-up, which the smart refresh uses) by spawning a stand-in worker,
+    not by reading the source of the dormant Zacks-only refresh, which was
+    removed as dead code."""
+    from unittest.mock import MagicMock, patch
+    from trade_scanner_fh.gui.main_window import MainWindow
+
+    win = MainWindow.__new__(MainWindow)
+    win.log_panel = MagicMock()
+    win.status = MagicMock()
+    win._blacklist, win._zacks_blacklist = set(), set()
+    win._etf_adr_auto_skip_set = lambda: set()
+    win._earn_prog_begin = MagicMock()
+    win._on_imperva_block_detected = MagicMock(name="cookie_refresh_slot")
+    with patch("trade_scanner_fh.gui.main_window.ZacksFillWorker") as cls:
+        win._start_zacks_worker(["AAA"], mode="targeted",
+                                label="Smart refresh (zacks)")
+    worker = cls.return_value
+    worker.imperva_block_detected.connect.assert_called_once_with(
+        win._on_imperva_block_detected)
+    worker.start.assert_called_once_with()
 
 
 def test_m7_cookie_textedit_helper_starts_masked_when_existing(_qapp):
@@ -170,158 +178,6 @@ def test_m7_cookie_textedit_helper_starts_masked_when_existing(_qapp):
     # When initial empty, button reads Hide (visible by default)
     txt2, btn2 = helper(instance, "", hide_initially=True)
     assert btn2.text() == "Hide"
-
-
-# ──────────────────────────────────────────────────────────────────────
-# Send Misses → Zacks Skip List button (failures dialog)
-# ──────────────────────────────────────────────────────────────────────
-
-def _make_minimal_main_window_for_skip_list(tmp_path, monkeypatch):
-    """Build a MainWindow shell that has just enough state to exercise
-    `_send_zacks_misses_to_skip_list` — bypasses __init__ and wires
-    the in-memory skip-list set + the on-disk path to a tmp file so
-    the test doesn't touch the user's real scanner_data."""
-    from trade_scanner_fh.gui.main_window import MainWindow
-    from trade_scanner_fh import config
-
-    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
-
-    parent = MainWindow.__new__(MainWindow)
-    parent._zacks_blacklist = set()
-    parent._ZACKS_BLACKLIST_FILE = tmp_path / "zacks_blacklist.txt"
-    parent.log_panel = MagicMock()
-    return parent
-
-
-def test_send_misses_to_skip_list_dedupes_against_existing(_qapp, tmp_path, monkeypatch):
-    """Pre-existing tickers on the skip list are NOT added again. The
-    new-add count reflects only tickers that weren't already present."""
-    from PyQt6.QtWidgets import QMessageBox
-    from unittest.mock import patch
-
-    parent = _make_minimal_main_window_for_skip_list(tmp_path, monkeypatch)
-    parent._zacks_blacklist = {"AAPL", "MSFT"}  # pre-existing entries
-
-    breakdown = {
-        "blocked": ["AAPL", "GOOGL"],     # AAPL is dup, GOOGL is new
-        "not_found": ["MSFT", "NVDA"],    # MSFT is dup, NVDA is new
-        "http_error": ["TSLA"],           # TSLA is new
-    }
-
-    with patch.object(QMessageBox, "information") as info:
-        parent._send_zacks_misses_to_skip_list(breakdown, parent_dlg=None)
-
-    # 3 new (GOOGL, NVDA, TSLA), 2 already on list (AAPL, MSFT)
-    assert "AAPL" in parent._zacks_blacklist
-    assert "MSFT" in parent._zacks_blacklist
-    assert "GOOGL" in parent._zacks_blacklist
-    assert "NVDA" in parent._zacks_blacklist
-    assert "TSLA" in parent._zacks_blacklist
-    assert len(parent._zacks_blacklist) == 5
-
-    # Dialog message reports the counts
-    args = info.call_args
-    msg = args[0][2] if len(args[0]) >= 3 else str(args)
-    assert "<b>3</b>" in msg, f"expected 3 new, msg = {msg}"
-    assert "<b>2</b>" in msg, f"expected 2 already-on-list, msg = {msg}"
-
-    # File written: one entry per line, sorted. Since audit 2026-08-12 (INT-5)
-    # each line is TICKER<TAB>ADDED_ON<TAB>REASON under a `#` header, so the
-    # skip lists can support a re-validation cadence; assert on the ticker
-    # column rather than the whole line.
-    written = (tmp_path / "zacks_blacklist.txt").read_text(encoding="utf-8")
-    tickers = [ln.split("\t")[0] for ln in written.split("\n")
-               if ln.strip() and not ln.startswith("#")]
-    assert tickers == ["AAPL", "GOOGL", "MSFT", "NVDA", "TSLA"]
-
-
-def test_send_misses_to_skip_list_normalizes_unicode_dashes(_qapp, tmp_path, monkeypatch):
-    """Unicode minus / en-dash / em-dash variants in ticker text get
-    normalized to ASCII hyphen via `_normalize_ticker`."""
-    from PyQt6.QtWidgets import QMessageBox
-    from unittest.mock import patch
-
-    parent = _make_minimal_main_window_for_skip_list(tmp_path, monkeypatch)
-    breakdown = {
-        "blocked": ["BRK—A", "BF–B", "RDS−A"],  # em / en / minus
-    }
-    with patch.object(QMessageBox, "information"):
-        parent._send_zacks_misses_to_skip_list(breakdown, parent_dlg=None)
-
-    assert parent._zacks_blacklist == {"BRK-A", "BF-B", "RDS-A"}
-
-
-def test_send_misses_to_skip_list_idempotent_re_click_is_noop(_qapp, tmp_path, monkeypatch):
-    """Re-clicking the button after a successful save is a no-op —
-    everything is already on the list, no spurious double-add."""
-    from PyQt6.QtWidgets import QMessageBox
-    from unittest.mock import patch
-
-    parent = _make_minimal_main_window_for_skip_list(tmp_path, monkeypatch)
-    breakdown = {"blocked": ["AAPL", "MSFT"]}
-
-    with patch.object(QMessageBox, "information"):
-        parent._send_zacks_misses_to_skip_list(breakdown, parent_dlg=None)
-    snapshot = set(parent._zacks_blacklist)
-    assert snapshot == {"AAPL", "MSFT"}
-
-    with patch.object(QMessageBox, "information") as info2:
-        parent._send_zacks_misses_to_skip_list(breakdown, parent_dlg=None)
-    assert parent._zacks_blacklist == snapshot
-    title = info2.call_args[0][1]
-    assert title == "Nothing New"
-
-
-def test_send_misses_to_skip_list_empty_breakdown_shows_info(_qapp, tmp_path, monkeypatch):
-    """Empty breakdown shows an info dialog rather than no-op."""
-    from PyQt6.QtWidgets import QMessageBox
-    from unittest.mock import patch
-
-    parent = _make_minimal_main_window_for_skip_list(tmp_path, monkeypatch)
-
-    with patch.object(QMessageBox, "information") as info:
-        parent._send_zacks_misses_to_skip_list({}, parent_dlg=None)
-    assert parent._zacks_blacklist == set()
-    info.assert_called_once()
-    title = info.call_args[0][1]
-    assert title == "Nothing to Send"
-
-
-def test_send_misses_to_skip_list_filters_blank_tickers(_qapp, tmp_path, monkeypatch):
-    """Blank / whitespace-only tickers are skipped — they'd produce
-    empty lines in the file otherwise."""
-    from PyQt6.QtWidgets import QMessageBox
-    from unittest.mock import patch
-
-    parent = _make_minimal_main_window_for_skip_list(tmp_path, monkeypatch)
-    breakdown = {"blocked": ["AAPL", "", "  ", "MSFT"]}
-    with patch.object(QMessageBox, "information"):
-        parent._send_zacks_misses_to_skip_list(breakdown, parent_dlg=None)
-    assert parent._zacks_blacklist == {"AAPL", "MSFT"}
-
-
-def test_send_misses_to_skip_list_save_failure_rolls_back(_qapp, tmp_path, monkeypatch):
-    """If the atomic write fails, the in-memory set is rolled back so
-    a retry sees the same state. User gets a critical-error dialog."""
-    from PyQt6.QtWidgets import QMessageBox
-    from unittest.mock import patch
-
-    parent = _make_minimal_main_window_for_skip_list(tmp_path, monkeypatch)
-    breakdown = {"blocked": ["AAPL", "MSFT"]}
-
-    parent._save_zacks_blacklist = lambda: (_ for _ in ()).throw(
-        OSError("simulated disk-full"),
-    )
-
-    with patch.object(QMessageBox, "critical") as crit, \
-         patch.object(QMessageBox, "information"):
-        parent._send_zacks_misses_to_skip_list(breakdown, parent_dlg=None)
-
-    # Rollback: in-memory set is empty again
-    assert parent._zacks_blacklist == set()
-    crit.assert_called_once()
-    title = crit.call_args[0][1]
-    assert title == "Save Failed"
 
 
 # ──────────────────────────────────────────────────────────────────────

@@ -22,11 +22,25 @@ def test_fallback_still_stacks_the_buttons():
 
 def test_no_qapplication_falls_back_instead_of_aborting():
     """QPixmap without a QGuiApplication is a fatal Qt error, not a Python
-    exception, so the try/except below it cannot save the process."""
-    from PyQt6.QtGui import QGuiApplication
-    if QGuiApplication.instance() is not None:
-        pytest.skip("a QApplication already exists in this process")
-    assert theme.spinbox_arrow_css() == theme._SPIN_FALLBACK
+    exception, so the try/except below it cannot save the process.
+
+    v9.0.0: checked in a fresh interpreter. In-process it could only run when
+    no earlier test module's QApplication was still alive, which depends on
+    test order and garbage-collection timing — so it skipped on some full
+    runs and not others."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent.parent
+    code = ("import sys; sys.path.insert(0, sys.argv[1]);"
+            "from PyQt6.QtGui import QGuiApplication;"
+            "assert QGuiApplication.instance() is None;"
+            "from trade_scanner_fh.gui import theme;"
+            "assert theme.spinbox_arrow_css() == theme._SPIN_FALLBACK;"
+            "print('ok')")
+    res = subprocess.run([sys.executable, "-I", "-c", code, str(root)],
+                         capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0 and res.stdout.strip().endswith("ok"), res.stderr
 
 
 def test_unwritable_asset_dir_falls_back_instead_of_raising(_qapp, tmp_path):

@@ -1703,6 +1703,12 @@ def cell_tooltip(key: str, row_data):
         return " · ".join([f"Q-{k}", f"reported {date}"]
                           + ([f"fiscal quarter {fq}"] if fq else []))
     if key in _CURR_TIP_KEYS:
+        if row_data.get("_last_report_uncaptured"):
+            # v9.0.0 (README open issue 13): the calendar's report is newer
+            # than every captured quarter, so the Curr cells are blank.
+            date = _tip_date(row_data.get("last_report_date"))
+            return (f"Reported {date} per the earnings calendar · no source "
+                    f"has this quarter's numbers yet") if date else None
         side = "rev" if "_rev" in key else "eps"
         date = _tip_date(_first_present(
             row_data, "last_report_date", f"q1_report_date_{side}"))

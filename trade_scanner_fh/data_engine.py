@@ -735,12 +735,28 @@ def record_gap_attempts(symbols: list[str], *, today=None) -> None:
         log.debug("gap attempt ledger write failed: %s", exc)
 
 
+def median_dollar_volume(symbol: str, bars: Optional[int] = None) -> Optional[float]:
+    """Median Close × Volume over the last `bars` cached sessions, or None
+    when the file can't be read. Reads two columns of one parquet."""
+    n = config.OHLCV_GAP_LIQUIDITY_BARS if bars is None else int(bars)
+    try:
+        df = pd.read_parquet(_parquet_path(symbol), columns=["Close", "Volume"])
+    except Exception:
+        return None
+    tail = df.tail(n)
+    if tail.empty:
+        return None
+    dv = (tail["Close"].astype("float64") * tail["Volume"].astype("float64")).dropna()
+    return float(dv.median()) if not dv.empty else None
+
+
 def select_gap_rebuilds(
     gaps: dict,
     *,
     limit: Optional[int] = None,
     recheck_days: Optional[int] = None,
     today=None,
+    liquidity=None,
 ) -> list[str]:
     """Worst-first, bounded, and skipping anything attempted recently.
 
@@ -748,6 +764,16 @@ def select_gap_rebuilds(
     trading halt, or bars the provider simply doesn't have — from being
     rebuilt on every single launch forever. The bound is what stops the first
     run after this ships from queueing thousands of full re-pulls.
+
+    ``liquidity`` (v9.0.0, README open issue 7): a ``symbol -> float | None``
+    callable (`median_dollar_volume`). When given, names at or above
+    ``config.OHLCV_GAP_LIQUID_DOLLAR_VOL`` go first, worst-first within each
+    tier. Measured on the 2026-11-06 store: 921 holed tickers, 267 of them
+    liquid with a median of ONE missing session (provider holes a rebuild
+    fixes); the 654 illiquid ones average ~42 "missing" sessions that are
+    mostly days with no trades, which no rebuild can fix. Ranked by count
+    alone they took every top slot, so the liquid names needed 5 runs at 200
+    a run. Unknown liquidity ranks as illiquid.
     """
     if not gaps:
         return []
@@ -770,7 +796,19 @@ def select_gap_rebuilds(
                 pass                  # unparseable stamp → treat as eligible
         eligible.append((sym, missing))
 
-    eligible.sort(key=lambda kv: (-kv[1], str(kv[0])))
+    if liquidity is None:
+        eligible.sort(key=lambda kv: (-kv[1], str(kv[0])))
+    else:
+        floor = config.OHLCV_GAP_LIQUID_DOLLAR_VOL
+
+        def _tier(sym) -> int:
+            try:
+                dv = liquidity(sym)
+            except Exception:
+                dv = None
+            return 0 if dv is not None and dv >= floor else 1
+        tiers = {sym: _tier(sym) for sym, _ in eligible}
+        eligible.sort(key=lambda kv: (tiers[kv[0]], -kv[1], str(kv[0])))
     if cap is not None and cap >= 0:
         eligible = eligible[:int(cap)]
     return [s for s, _ in eligible]

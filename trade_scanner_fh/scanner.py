@@ -25,7 +25,7 @@ import pandas as pd
 from . import config, indicators
 from .data_engine import load_ohlcv
 from .filters import registry as _reg
-from .filters.spec import ComputeContext
+from .filters.spec import NEEDS_DATES, NEEDS_SECTOR, ComputeContext
 
 log = logging.getLogger("scanner.scan")
 
@@ -953,20 +953,31 @@ class ScanContext:
     split_anchors: dict[str, pd.Timestamp] = field(default_factory=dict)
 
 
+def _needs(params_list: list[ScanParams], need: str) -> bool:
+    """Does any LIVE family (Filter or Display Only) in any of these scans
+    declare `need`? v9.0.0: the scan's optional loads are gated on the
+    registry's declared data needs, so a new family that needs a store gets it
+    by declaring so — and Display Only always counts."""
+    return any(
+        need in spec.needs and spec.is_live(p)
+        for p in params_list for spec in _reg.STANDARD_SPECS
+    )
+
+
 def _needs_sector(params_list: list[ScanParams]) -> bool:
-    return any(p.rs_sector_enabled for p in params_list)
+    # v9.0.0 fix: this checked only `rs_sector_enabled`, so RS vs Sector in
+    # Display Only never got a sector map and its column stayed empty — the
+    # same trap audit BUG-7 fixed for the date columns below.
+    return _needs(params_list, NEEDS_SECTOR)
 
 
 def _needs_earnings_dates(params_list: list[ScanParams]) -> bool:
     # Audit BUG-7: display-only counts too — the per-ticker block is gated on
     # a non-empty lookup, so without these flags a display-only user gets
-    # empty days_since_er / days_until_er columns.
-    return any(
-        p.days_since_earnings_enabled or p.days_since_earnings_display_only
-        or p.days_until_earnings_enabled or p.days_until_earnings_display_only
-        or p.days_until_max_enabled or p.days_until_max_display_only
-        for p in params_list
-    )
+    # empty days_since_er / days_until_er columns. v9.0.0: the current-quarter
+    # families declare the dates too (their calendar fallback, README open
+    # issue 13).
+    return _needs(params_list, NEEDS_DATES)
 
 
 def seam_relevance_cutoff(params: ScanParams) -> Optional[pd.Timestamp]:

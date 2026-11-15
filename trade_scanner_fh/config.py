@@ -79,6 +79,68 @@ if _override_path is not None:
     DATA_DIR = _override_path
 else:
     DATA_DIR = APP_ROOT / "scanner_data"
+# Every module-level path below that is derived from DATA_DIR, as
+# name -> path relative to DATA_DIR (v9.0.0, invariant 63). These constants are
+# baked at import, so a test that swaps DATA_DIR must swap each of them too;
+# the fixtures redirect exactly this set (tests/conftest.py) and a drift guard
+# (tests/test_data_dir_paths.py) fails if a new one is added here without an
+# entry. For a NEW path, prefer a call-time helper (`data_path(name)`, or one
+# like `earnings_source_parquet()`) over another module constant.
+DATA_DIR_PATHS: dict[str, str] = {
+    "PARQUET_DIR": "ohlcv",
+    "LOG_DIR": "logs",
+    "TICKER_CSV": "universe.csv",
+    "FAILED_TICKERS_LOG": "failed_tickers.log",
+    "FTP_RAW_DIR": "ftp_raw",
+    "RAW_EARNINGS_DIR": "earnings_raw",
+    "PARQUET_SCHEMA_FILE": "ohlcv/_schema_version.txt",
+    "SPLIT_SEAM_SKIP_FILE": "split_seam_skip.txt",
+    "SPLIT_ANCHORS_PARQUET": "split_anchors.parquet",
+    "SECTOR_MAP_PARQUET": "sector_map.parquet",
+    "EARNINGS_PARQUET": "earnings_dates.parquet",
+    "EARNINGS_HISTORY_PARQUET": "earnings_history.parquet",
+    "FINNHUB_BULK_CHECKPOINT": ".finnhub_bulk_checkpoint.json",
+    "FINNHUB_BLACKLIST_FILE": "finnhub_blacklist.txt",
+    "ZACKS_BULK_CHECKPOINT": ".zacks_bulk_checkpoint.json",
+    "FINVIZ_BULK_CHECKPOINT": ".finviz_bulk_checkpoint.json",
+    "FINVIZ_BLACKLIST_FILE": "finviz_blacklist.txt",
+    "FINVIZ_SNAPSHOT_PARQUET": "finviz_snapshot.parquet",
+    "FINVIZ_SNAPSHOT_BULK_CHECKPOINT": ".finviz_snapshot_checkpoint.json",
+    "FINVIZ_SNAPSHOT_BLACKLIST_FILE": "finviz_snapshot_blacklist.txt",
+}
+
+
+def data_path(relative: str) -> Path:
+    """`DATA_DIR / relative`, resolved at CALL time — so a test's patch of
+    DATA_DIR applies. Use for any scanner_data path that is not one of the
+    legacy constants in DATA_DIR_PATHS."""
+    return DATA_DIR / relative
+
+
+class DataDirPath:
+    """A class attribute naming a scanner_data file, resolved at CALL time
+    (v9.0.0, invariant 63): `DATA_DIR / relative`, or one of the path
+    constants above read when accessed. MainWindow's skip-list and greylist
+    paths used to be `config.DATA_DIR / ...` baked at import, so a test that
+    patched DATA_DIR still read and wrote the real file.
+
+    A non-data descriptor on purpose: assigning the attribute on an INSTANCE
+    (``w._GREYLIST_FILE = tmp_path / ...``, the established test idiom)
+    shadows it as before."""
+
+    def __init__(self, relative: Optional[str] = None, *,
+                 config_attr: Optional[str] = None):
+        assert (relative is None) != (config_attr is None)
+        self.relative = relative
+        self.config_attr = config_attr
+
+    def __get__(self, obj, objtype=None) -> Path:
+        mod = sys.modules[__name__]
+        if self.config_attr is not None:
+            return getattr(mod, self.config_attr)
+        return mod.DATA_DIR / self.relative
+
+
 PARQUET_DIR = DATA_DIR / "ohlcv"          # one .parquet per ticker
 LOG_DIR = DATA_DIR / "logs"
 TICKER_CSV = DATA_DIR / "universe.csv"    # cached ticker list (full metadata)
@@ -901,6 +963,13 @@ OHLCV_GAP_MAX_REBUILDS_PER_RUN = 200
 # this window. Same shape as SKIP_RECHECK_DAYS.
 OHLCV_GAP_RECHECK_DAYS = 90
 OHLCV_GAP_ATTEMPTS_FILE = ".ohlcv_gap_attempts.json"
+# v9.0.0 (README open issue 7): liquid names are repaired first. A holed ticker
+# whose median Close × Volume over its last OHLCV_GAP_LIQUIDITY_BARS cached
+# sessions is at least this many dollars ranks ahead of every illiquid one
+# (worst-first within each tier) — an illiquid name's "missing" sessions are
+# mostly no-trade days a rebuild can't fill. $1M is the README's "liquid".
+OHLCV_GAP_LIQUID_DOLLAR_VOL = 1_000_000
+OHLCV_GAP_LIQUIDITY_BARS = 60
 
 # -- OHLCV anomaly report (audit 2026-08-16, F12) --------------------------
 # `validate_ticker` is the only OHLCV integrity check in the project — negative
@@ -1343,6 +1412,27 @@ NASDAQ_AUTO_REFRESH_ENABLED = True
 # Manual "Refresh Now" stamps the timestamp so back-to-back manual +
 # auto runs don't double up.
 NASDAQ_REFRESH_DAYS = 1
+# v9.0.0: a sweep marks the day done only when it failed on no more than this
+# fraction of the calendar days it fetched, and didn't crash. On 2026-10-18 a
+# sweep failed 130 of 130 days (no network) and was still stamped, so the day's
+# dates were never retried. A larger failure share leaves the sweep due.
+NASDAQ_SWEEP_MAX_FAIL_FRACTION = 0.10
+# v9.0.0 (README open issue 13): when the calendar's last report (as of the
+# scan end) is more than this many days newer than every captured quarter, the
+# quarter is treated as reported-but-uncaptured: Last Report Date shows the
+# calendar's date and the current-quarter values are blank. A smaller gap is the
+# same report dated a few days apart (15 such tickers on the 2026-11-06 store,
+# against 171 with a whole missing quarter — median gap 90 days).
+CALENDAR_FALLBACK_MIN_DAYS = 30
+# v9.0.0 (README open issue 6): after each daily Nasdaq sweep, refresh the
+# report dates of up to this many Yahoo-dated tickers (the names the Nasdaq
+# calendar doesn't cover) before the earnings smart refresh runs. ~940 such
+# names / 150 per day ≈ one full cycle a week. 0 turns the chain off; the
+# menu's Targeted Fill Earnings Dates (Yahoo) still works either way.
+YAHOO_DATES_REFRESH_CAP = 150
+# A Yahoo-dated ticker is due when its Yahoo row is this many days old, or as
+# soon as the next date Yahoo gave for it has arrived.
+YAHOO_DATES_STALE_DAYS = 7
 
 # Smart-refresh staleness thresholds (source-neutral — drives the
 # finviz / zacks / finnhub refresh candidate selection). The selector is

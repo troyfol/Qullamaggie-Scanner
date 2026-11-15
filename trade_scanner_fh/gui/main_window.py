@@ -19,6 +19,7 @@ import logging
 import logging.handlers
 import sys
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping, Optional
 
@@ -50,6 +51,9 @@ from ..scanner import (
 from ..ticker_universe import load_universe
 from ..tradestation import BridgeConfig
 from .blacklists import BlacklistManager, normalize_ticker
+from . import source_fills
+from . import earnings_diagnostics
+from .. import earnings_sources
 from .columns import ColumnManager
 from .dialogs import (
     ColumnsManagerDialog, ExcelExportDialog, SequencedRunDialog,
@@ -97,7 +101,19 @@ def _primary_mouse_button_down() -> bool:
         return False
 
 
-PRESETS_DIR = config.DATA_DIR / "presets"
+# v9.0.0 (invariant 63): resolved at CALL time via `_presets_dir()`, so a
+# test's patch of config.DATA_DIR applies. Setting a path here overrides it —
+# the tests and the golden-master harness do exactly that.
+PRESETS_DIR: Optional[Path] = None
+
+
+def _presets_dir() -> Path:
+    return PRESETS_DIR if PRESETS_DIR is not None else config.DATA_DIR / "presets"
+
+
+# MainWindow's scanner_data file attributes are `config.DataDirPath`
+# descriptors (v9.0.0): resolved when read, not baked at import.
+_DataDirPath = config.DataDirPath
 # Note: directory is created lazily in main() via config.ensure_dirs() +
 # explicit mkdir below — NOT at import time — so merely importing this module
 # has no filesystem side effects (aids tests and non-GUI usage).
@@ -209,7 +225,7 @@ class MainWindow(QMainWindow):
         # toggled-slot persistence in `_on_zacks_auto_refresh_toggled`.
         # Phase 5 of the Finnhub augmentation: this ref no longer drives
         # any auto-trigger — the toggle's been removed and the launch
-        # sequence does NOT call _kick_off_zacks_smart_refresh anymore.
+        # sequence does not run a Zacks-only refresh (removed v9.0.0).
         # Kept as a structural attribute for back-compat with tests that
         # still construct it.
         self._zacks_auto_refresh_ref: list[bool] = [config.ZACKS_AUTO_REFRESH_ENABLED]
@@ -662,231 +678,9 @@ class MainWindow(QMainWindow):
         act_stop_sector.triggered.connect(self._stop_sector_fill)
         data_menu.addAction(act_stop_sector)
 
-        # --- Earnings (Zacks — primary, Phase 6 §6.1) -----------------
-        data_menu.addSeparator()
-        earn_zacks_label = QAction("— Earnings (Zacks — primary) —", self)
-        earn_zacks_label.setEnabled(False)
-        data_menu.addAction(earn_zacks_label)
-
-        act_bulk_zacks = QAction("Bulk Fill Earnings (Zacks)", self)
-        act_bulk_zacks.setToolTip(
-            "Scrape full per-quarter EPS + revenue history from Zacks for the "
-            "entire universe. Multi-hour run — use only on first setup or when "
-            "doing a deliberate full refresh."
-        )
-        act_bulk_zacks.triggered.connect(self._bulk_fill_zacks)
-        data_menu.addAction(act_bulk_zacks)
-
-        act_tgt_zacks = QAction("Gap Fill Earnings (Zacks)", self)
-        act_tgt_zacks.setToolTip(
-            "Run Zacks against tickers that have NO Zacks-source rows yet in "
-            "earnings_history.parquet. Tickers finviz / Finnhub already cover "
-            "ARE included — Zacks coverage is independent."
-        )
-        act_tgt_zacks.triggered.connect(self._gap_fill_zacks)
-        data_menu.addAction(act_tgt_zacks)
-
-        act_spot_zacks = QAction("Spot Fill Earnings (Zacks)...", self)
-        act_spot_zacks.setToolTip(
-            "Fetch ONE ticker from Zacks on demand. Bypasses the ETF/ADR "
-            "auto-skip (you typed the symbol); only the user-curated skip "
-            "lists block it."
-        )
-        act_spot_zacks.triggered.connect(self._spot_fill_zacks)
-        data_menu.addAction(act_spot_zacks)
-
-        act_stop_zacks = QAction("Stop Zacks Fill", self)
-        act_stop_zacks.setToolTip("Stop a running Zacks fill operation.")
-        act_stop_zacks.triggered.connect(self._stop_zacks_fill)
-        data_menu.addAction(act_stop_zacks)
-
-        act_zacks_cookies = QAction("Set Zacks Cookies...", self)
-        act_zacks_cookies.setToolTip(
-            "Paste a fresh `key=value; key=value; ...` cookie string from a "
-            "logged-in browser session. Required to bypass Imperva when the "
-            "default impersonated TLS handshake gets flagged."
-        )
-        act_zacks_cookies.triggered.connect(self._set_zacks_cookies_dialog)
-        data_menu.addAction(act_zacks_cookies)
-
-        act_zacks_open_cookie_browser = QAction(
-            "Refresh Zacks Cookies (Open Browser)...", self,
-        )
-        act_zacks_open_cookie_browser.setToolTip(
-            "Open Firefox at the persistent Zacks profile (kept under "
-            "scanner_data/firefox_zacks_profile/). The browser lands on "
-            "the AAPL earnings calendar; complete any CAPTCHA / login, "
-            "then close Firefox. The scanner watches for the close and "
-            "captures the cookies automatically. Use Settings → Set "
-            "Cookie Browser Monitor to pin the browser to a specific "
-            "monitor."
-        )
-        act_zacks_open_cookie_browser.triggered.connect(
-            self._refresh_zacks_cookies_action
-        )
-        data_menu.addAction(act_zacks_open_cookie_browser)
-        # Reference for use by the imperva auto-pause path so it can
-        # disable the action while a cookie-wait is in flight.
-        self.act_zacks_open_cookie_browser = act_zacks_open_cookie_browser
-
-
-        act_zacks_show_failures = QAction(
-            "Show Last Zacks Failures...", self,
-        )
-        act_zacks_show_failures.setToolTip(
-            "Per-ticker breakdown of the most recent Zacks fill's "
-            "failures, grouped by cause: Imperva blocks, tickers Zacks "
-            "doesn't cover (auto-added to the Zacks skip list), HTTP "
-            "errors, parse errors."
-        )
-        act_zacks_show_failures.triggered.connect(
-            lambda: self._show_source_failures("zacks")
-        )
-        data_menu.addAction(act_zacks_show_failures)
-
-        act_zacks_skip_list = QAction("Edit Zacks Skip List...", self)
-        act_zacks_skip_list.setToolTip(
-            "View and edit the Zacks-only skip list — tickers known "
-            "not to be on Zacks (ETFs / ADRs / delisted). Auto-populated "
-            "by failed Zacks lookups and by the bulk-fill ETF/ADR "
-            "pre-skip. Honored ONLY by Zacks fills; OHLCV / sector / "
-            "scan / Finn+YH paths still see these tickers normally."
-        )
-        act_zacks_skip_list.triggered.connect(
-            self._show_zacks_skip_list_editor
-        )
-        data_menu.addAction(act_zacks_skip_list)
-
-        # --- Earnings (Finviz — top-priority adjusted source) ---------
-        # Scrapes the finviz earnings tab (ty=ea). Adjusted/non-GAAP EPS
-        # matching Zacks ~98%, with finer revenue precision + real dates.
-        # Highest dedup priority (finviz > zacks > finnhub). Paced slow
-        # for an overnight-safe bulk; ETFs/ADRs + the OHLCV blacklist are
-        # pre-skipped so funds never cost a request.
-        data_menu.addSeparator()
-        earn_finviz_label = QAction("— Earnings (Finviz — top priority) —", self)
-        earn_finviz_label.setEnabled(False)
-        data_menu.addAction(earn_finviz_label)
-
-        act_bulk_finviz = QAction("Bulk Fill Earnings (Finviz)", self)
-        act_bulk_finviz.setToolTip(
-            "Scrape finviz earnings for the entire universe (ex-ETF/ADR "
-            "and ex-blacklist). One request per ticker at a deliberately "
-            "slow pace — intended to run OVERNIGHT (~11 hrs for a ~10k "
-            "universe). Resumable: a killed run picks up from the last "
-            "checkpoint on the next launch."
-        )
-        act_bulk_finviz.triggered.connect(self._bulk_fill_finviz)
-        data_menu.addAction(act_bulk_finviz)
-
-        act_gap_finviz = QAction("Gap Fill Earnings (Finviz)", self)
-        act_gap_finviz.setToolTip(
-            "Run finviz against tickers that have NO finviz-source rows "
-            "yet in earnings_history.parquet. Tickers Zacks / Finnhub "
-            "already cover ARE included — finviz coverage is independent."
-        )
-        act_gap_finviz.triggered.connect(self._gap_fill_finviz)
-        data_menu.addAction(act_gap_finviz)
-
-        act_spot_finviz = QAction("Spot Fill Earnings (Finviz)...", self)
-        act_spot_finviz.setToolTip(
-            "Fetch one ticker's finviz earnings on demand and write its "
-            "rows immediately."
-        )
-        act_spot_finviz.triggered.connect(self._spot_fill_finviz)
-        data_menu.addAction(act_spot_finviz)
-
-        act_stop_finviz = QAction("Stop Finviz Fill", self)
-        act_stop_finviz.setToolTip("Stop a running finviz fill operation.")
-        act_stop_finviz.triggered.connect(self._stop_finviz_fill)
-        data_menu.addAction(act_stop_finviz)
-
-        act_finviz_show_failures = QAction(
-            "Show Last Finviz Failures...", self,
-        )
-        act_finviz_show_failures.setToolTip(
-            "Per-ticker breakdown of the most recent Finviz fill's failures, grouped by cause and by whether the cause is a property of the ticker, the moment, or Finviz itself. Tick the kinds you want and add just those to the Finviz skip list. Persisted to scanner_data/finviz_failures.csv, so an overnight fill is still reviewable in the morning."
-        )
-        act_finviz_show_failures.triggered.connect(
-            lambda: self._show_source_failures("finviz")
-        )
-        data_menu.addAction(act_finviz_show_failures)
-
-        act_finviz_skip_list = QAction("Edit Finviz Skip List...", self)
-        act_finviz_skip_list.setToolTip(
-            "View and edit the finviz-only skip list. Auto-populated by "
-            "tickers finviz doesn't cover (no earningsData — ETFs, funds, "
-            "brand-new listings). Honored ONLY by finviz fills."
-        )
-        act_finviz_skip_list.triggered.connect(
-            self._show_finviz_skip_list_editor
-        )
-        data_menu.addAction(act_finviz_skip_list)
-
-        # --- Earnings (Finnhub — deep history, Phase 2) ---------------
-        # First-class earnings-history source via /stock/earnings.
-        # Coexists with Zacks rows in earnings_history.parquet via
-        # the (ticker, source) soft-PK; read-side dedup prefers Zacks.
-        data_menu.addSeparator()
-        earn_finnhub_label = QAction("— Earnings (Finnhub — deep history) —", self)
-        earn_finnhub_label.setEnabled(False)
-        data_menu.addAction(earn_finnhub_label)
-
-        act_bulk_finnhub = QAction("Bulk Fill Earnings (Finnhub)", self)
-        act_bulk_finnhub.setToolTip(
-            "Pull /stock/earnings + /calendar/earnings for the entire "
-            "universe. Two API calls per ticker @ ~52/min — ~9.5 hours "
-            "for a 15k universe. Resumable: a killed run picks up from "
-            "the last checkpoint on the next launch."
-        )
-        act_bulk_finnhub.triggered.connect(self._bulk_fill_finnhub)
-        data_menu.addAction(act_bulk_finnhub)
-
-        act_gap_finnhub = QAction("Gap Fill Earnings (Finnhub)", self)
-        act_gap_finnhub.setToolTip(
-            "Run Finnhub against tickers that have NO Finnhub-source "
-            "rows yet in earnings_history.parquet. Tickers Zacks already "
-            "covers ARE included — Finnhub coverage is independent."
-        )
-        act_gap_finnhub.triggered.connect(self._gap_fill_finnhub)
-        data_menu.addAction(act_gap_finnhub)
-
-        act_spot_finnhub = QAction("Spot Fill Earnings (Finnhub)...", self)
-        act_spot_finnhub.setToolTip(
-            "Fetch one ticker on demand and write its rows immediately. "
-            "Useful when a freshly-listed ticker isn't covered by the "
-            "last bulk."
-        )
-        act_spot_finnhub.triggered.connect(self._spot_fill_finnhub)
-        data_menu.addAction(act_spot_finnhub)
-
-        act_stop_finnhub = QAction("Stop Finnhub Fill", self)
-        act_stop_finnhub.setToolTip("Stop a running Finnhub fill operation.")
-        act_stop_finnhub.triggered.connect(self._stop_finnhub_fill)
-        data_menu.addAction(act_stop_finnhub)
-
-        act_finnhub_show_failures = QAction(
-            "Show Last Finnhub Failures...", self,
-        )
-        act_finnhub_show_failures.setToolTip(
-            "Per-ticker breakdown of the most recent Finnhub fill's failures, grouped by cause and by whether the cause is a property of the ticker, the moment, or Finnhub itself. Tick the kinds you want and add just those to the Finnhub skip list. Persisted to scanner_data/finnhub_failures.csv, so an overnight fill is still reviewable in the morning."
-        )
-        act_finnhub_show_failures.triggered.connect(
-            lambda: self._show_source_failures("finnhub")
-        )
-        data_menu.addAction(act_finnhub_show_failures)
-
-        act_finnhub_skip_list = QAction("Edit Finnhub Skip List...", self)
-        act_finnhub_skip_list.setToolTip(
-            "View and edit the Finnhub-only skip list. Auto-populated "
-            "by tickers whose /stock/earnings response is empty (ETFs, "
-            "funds, recently-IPO'd, delisted). Honored ONLY by Finnhub "
-            "fills."
-        )
-        act_finnhub_skip_list.triggered.connect(
-            self._show_finnhub_skip_list_editor
-        )
-        data_menu.addAction(act_finnhub_skip_list)
+        # --- Earnings sources: Zacks, Finviz, Finnhub (v9.0.0: one group
+        # per `earnings_sources` descriptor, built by gui/source_fills.py).
+        source_fills.build_menu_groups(self, data_menu)
 
         # (EDGAR earnings menu removed 2026-05-31 — GAAP source dropped.)
 
@@ -2332,117 +2126,10 @@ class MainWindow(QMainWindow):
     def _run_earnings_smart_refresh_now(self) -> None:
         self._earn_coord._run_earnings_smart_refresh_now()
 
-    # ── Zacks smart refresh ────────────────────────────────────────────
-
-    def _kick_off_zacks_smart_refresh(self):
-        """Phase 5: launch the daily Zacks targeted fill against tickers
-        that look due for a new quarter. No-op when no universe is loaded
-        or when an existing Zacks worker is already running.
-
-        Bulk-fill threshold guard: pre-compute candidates synchronously
-        and prompt the user before kicking off the worker if the
-        candidate set looks like a first-time fill (>
-        ZACKS_SMART_REFRESH_BULK_THRESHOLD, default 1000). Avoids the
-        surprise of "daily refresh" silently turning into a 5-hour
-        full-universe pull on a fresh install.
-        """
-        if self._zacks_worker and self._zacks_worker.isRunning():
-            return
-        if self._universe_df is None and not self._symbols:
-            return
-        # Use the broader universe (not just the symbols with OHLCV) so we
-        # pick up gap-fill candidates that don't yet have a parquet —
-        # Zacks doesn't depend on OHLCV cache.
-        if self._universe_df is not None:
-            universe_syms = [
-                s for s in self._universe_df["symbol"].tolist()
-                if isinstance(s, str) and s.strip()
-            ]
-        else:
-            universe_syms = list(self._symbols)
-        if not universe_syms:
-            return
-
-        # Pre-compute candidates so we can guard the threshold. The
-        # compute is sub-second for any realistic universe.
-        from ..earnings_history import find_smart_refresh_candidates
-        candidates = find_smart_refresh_candidates(
-            universe_syms, self._zacks_skip_set(),
-        )
-        threshold = config.ZACKS_SMART_REFRESH_BULK_THRESHOLD
-        if len(candidates) > threshold:
-            est_hours = len(candidates) * 1.5 / 3600.0  # 1.5s pacing default
-            choice = QMessageBox.question(
-                self,
-                "Zacks Smart Refresh — Bulk-Sized Run Detected",
-                (
-                    f"The smart refresh would queue <b>{len(candidates):,}</b> "
-                    f"tickers ({len(candidates) * 100 // len(universe_syms)}% "
-                    f"of your universe).\n\n"
-                    f"This usually means earnings_history.parquet is empty "
-                    f"or just-installed — what's about to run is functionally "
-                    f"a full bulk fill (~{est_hours:.1f} hours at the default "
-                    f"1.5s pacing).\n\n"
-                    f"<b>Yes</b> — run it now (same as Bulk Fill from the menu)\n"
-                    f"<b>No</b> — skip this launch's smart refresh (toggle "
-                    f"stays on; will ask again next launch)\n"
-                    f"<b>Cancel</b> — skip AND turn off auto-refresh for this "
-                    f"session (re-enable from Data menu)\n\n"
-                    f"Continue?"
-                ),
-                QMessageBox.StandardButton.Yes
-                | QMessageBox.StandardButton.No
-                | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.No,
-            )
-            if choice == QMessageBox.StandardButton.Cancel:
-                self._zacks_auto_refresh_ref[0] = False
-                if hasattr(self, "act_zacks_auto_refresh"):
-                    self.act_zacks_auto_refresh.setChecked(False)
-                self.log_panel.write_line(
-                    "Zacks auto-refresh disabled for this session "
-                    "(re-enable from Data menu)."
-                )
-                return
-            if choice != QMessageBox.StandardButton.Yes:
-                self.log_panel.write_line(
-                    f"Zacks smart refresh skipped ({len(candidates):,} "
-                    "candidates would have queued)."
-                )
-                return
-            # User said Yes — proceed. Switch to mode="targeted" with
-            # the explicit candidate list so we don't recompute (and so
-            # the menu stop button reads correctly).
-            self.log_panel.write_line(
-                f"Zacks bulk-sized refresh: {len(candidates):,} ticker(s) "
-                f"approved — kicking off."
-            )
-            self._zacks_worker = ZacksFillWorker(
-                candidates, self._zacks_skip_set(), mode="targeted",
-            )
-        elif not candidates:
-            # Nothing due — silent skip.
-            return
-        else:
-            self.log_panel.write_line(
-                f"Zacks smart refresh: {len(candidates)} candidate ticker(s) due."
-            )
-            self._zacks_worker = ZacksFillWorker(
-                candidates, self._zacks_skip_set(), mode="targeted",
-            )
-        self._zacks_worker.log_msg.connect(self.log_panel.write_line)
-        self._zacks_worker.progress.connect(self._on_zacks_progress)
-        self._zacks_worker.finished.connect(self._on_zacks_done)
-        self._zacks_worker.failure_breakdown.connect(self._on_zacks_failures)
-        self._zacks_worker.failure_details.connect(
-            self._on_zacks_failure_details)
-        # Audit H1: the daily smart refresh must surface the cookie
-        # refresh dialog if Imperva blocks mid-run, otherwise the worker
-        # blocks indefinitely on its resume Event with no UX recovery.
-        self._zacks_worker.imperva_block_detected.connect(
-            self._on_imperva_block_detected
-        )
-        self._zacks_worker.start()
+    # ── Zacks fill slots ───────────────────────────────────────────────
+    # (The dormant Zacks-only `_kick_off_zacks_smart_refresh` was removed
+    # in v9.0.0: the launch-time refresh is the coordinator's multi-source
+    # one, `_kick_off_smart_refresh`.)
 
     @pyqtSlot(int, int)
     def _on_zacks_progress(self, done: int, total: int):
@@ -2470,9 +2157,8 @@ class MainWindow(QMainWindow):
     # so the failure report can be written once and parameterised by source
     # instead of three near-identical dialogs (v6.3.2).
     _SOURCE_SKIP_ATTRS: dict = {
-        "zacks": ("_zacks_blacklist", "_save_zacks_blacklist"),
-        "finviz": ("_finviz_blacklist", "_save_finviz_blacklist"),
-        "finnhub": ("_finnhub_blacklist", "_save_finnhub_blacklist"),
+        _src.key: (_src.skip_attr, _src.skip_saver)
+        for _src in earnings_sources.SOURCES
     }
 
     def _stash_source_failures(self, source: str, breakdown: dict) -> None:
@@ -2581,92 +2267,10 @@ class MainWindow(QMainWindow):
     # `_show_last_zacks_failures` lived here until v6.3.2. It was the
     # Zacks-only, all-or-nothing version of the failure report; the Data menu
     # now routes all three sources through `_show_source_failures`, which
-    # groups the kinds and lets you add only the ones you mean. The bulk-add
-    # helper below is kept: it is the "everything at once" primitive, it is
-    # pinned by tests, and nothing about it was wrong.
-
-    def _send_zacks_misses_to_skip_list(self, breakdown: dict, parent_dlg) -> None:
-        """Bulk-add every ticker in `breakdown` (across ALL failure
-        kinds) to the Zacks skip list. Normalizes ticker text, dedupes
-        against the in-memory set + against itself, persists via the
-        atomic-write path, and reports the result to the user.
-
-        Idempotent: re-clicking after a save is a no-op (everything is
-        already on the list). Safe to call from the dialog's button
-        slot — wraps every mutating step in try/except so a write
-        failure surfaces as a dialog instead of silently dropping the
-        change."""
-        if not breakdown:
-            QMessageBox.information(
-                parent_dlg, "Nothing to Send",
-                "No failure breakdown is available to send.",
-            )
-            return
-
-        # Flatten all kinds → list of raw tickers
-        all_misses: list[str] = []
-        for tickers in breakdown.values():
-            if tickers:
-                all_misses.extend(tickers)
-
-        # Normalize + dedupe within the batch first; then check against
-        # the existing skip set. Counts let the user see what happened.
-        seen_in_batch: set[str] = set()
-        new_skips: list[str] = []
-        already_on_list = 0
-        for raw in all_misses:
-            norm = self._normalize_ticker(raw)
-            if not norm or norm in seen_in_batch:
-                continue
-            seen_in_batch.add(norm)
-            if norm in self._zacks_blacklist:
-                already_on_list += 1
-            else:
-                new_skips.append(norm)
-
-        total_unique = len(seen_in_batch)
-
-        if not new_skips:
-            QMessageBox.information(
-                parent_dlg, "Nothing New",
-                f"All {total_unique} unique ticker(s) in this failure "
-                f"batch are already on the Zacks skip list. Nothing added.",
-            )
-            return
-
-        # Mutate + persist
-        for t in new_skips:
-            self._zacks_blacklist.add(t)
-        try:
-            self._save_zacks_blacklist()
-        except Exception as exc:
-            # Roll back the in-memory add so a later retry sees the
-            # same state.
-            for t in new_skips:
-                self._zacks_blacklist.discard(t)
-            log.error("Save zacks_blacklist failed: %s", exc, exc_info=True)
-            QMessageBox.critical(
-                parent_dlg, "Save Failed",
-                f"Could not write zacks_blacklist.txt:\n{exc}\n\n"
-                "No changes were saved; the in-memory skip list was "
-                "rolled back so you can retry.",
-            )
-            return
-
-        self.log_panel.write_line(
-            f"Zacks skip list: added {len(new_skips)} new ticker(s) from "
-            f"failure dialog ({already_on_list} already present, "
-            f"{total_unique} total unique misses). "
-            f"List size now {len(self._zacks_blacklist)}."
-        )
-        QMessageBox.information(
-            parent_dlg, "Skip List Updated",
-            f"Added <b>{len(new_skips)}</b> new ticker(s) to the Zacks "
-            f"skip list.<br><br>"
-            f"<b>{already_on_list}</b> were already on the list.<br>"
-            f"<b>{total_unique}</b> total unique misses processed.<br><br>"
-            f"List size: <b>{len(self._zacks_blacklist)}</b>",
-        )
+    # groups the kinds and lets you add only the ones you mean. Its bulk-add
+    # helper, `_send_zacks_misses_to_skip_list`, had no caller after that and
+    # was removed in v9.0.0; `_add_to_source_skip_list` above is the live
+    # path, and its tests carry the invariants the helper's tests pinned.
 
     # ── Force refresh actions ─────────────────────────────────────────────
 
@@ -3255,7 +2859,7 @@ class MainWindow(QMainWindow):
     # path attrs are read at call time: tests shadow them on bare `__new__`
     # instances, exactly like the pre-extraction direct reads.
 
-    _BLACKLIST_FILE = config.DATA_DIR / "blacklist.txt"
+    _BLACKLIST_FILE = _DataDirPath("blacklist.txt")
     # Zacks-only skip list: tickers known not to be on Zacks. Honored
     # by ZacksFillWorker (in addition to the universal blacklist) so
     # bulk / smart-refresh fills don't waste cycles on definitively-
@@ -3263,7 +2867,7 @@ class MainWindow(QMainWindow):
     # during fills and by the bulk-fill ETF/ADR pre-skip pass.
     # Critically does NOT affect OHLCV / sector / scan / Yahoo paths —
     # those still see the ticker normally.
-    _ZACKS_BLACKLIST_FILE = config.DATA_DIR / "zacks_blacklist.txt"
+    _ZACKS_BLACKLIST_FILE = _DataDirPath("zacks_blacklist.txt")
 
     @staticmethod
     def _normalize_ticker(t: str) -> str:
@@ -3376,9 +2980,7 @@ class MainWindow(QMainWindow):
     def _load_zacks_blacklist(self):
         """Load Zacks-only skip-list tickers from disk. Empty set if
         file missing — auto-populated as the user runs fills."""
-        self._zacks_blacklist = BlacklistManager(
-            self._ZACKS_BLACKLIST_FILE, label="Zacks skip list",
-        ).load()
+        source_fills.load_skip_list(self, "zacks")
 
     # Class-level default so the save delegates work on an instance built with
     # __new__ (the established test idiom — see tests/test_blacklist_manager.py).
@@ -3424,20 +3026,10 @@ class MainWindow(QMainWindow):
         mgr.save_entries(entries)
 
     def _save_zacks_blacklist(self):
-        """Atomic write of zacks_blacklist.txt — one entry per line for
-        easy diffing / inspection.
-
-        Defensively strips newlines/carriage-returns/whitespace from
-        each ticker before joining so that a crafted upstream symbol
-        (or a clipboard-paste mishap in the manual editor dialog)
-        can't inject phantom entries on the next line.
-
-        Audit 2026-08-12 (INT-5): now records ADDED_ON and REASON per entry.
-        """
-        self._save_skip_list_with_reasons(
-            self._ZACKS_BLACKLIST_FILE, "Zacks skip list",
-            self._zacks_blacklist, "zacks",
-        )
+        """Atomic write of zacks_blacklist.txt, one entry per line with its
+        ADDED_ON and REASON (audit 2026-08-12, INT-5); see
+        `_save_skip_list_with_reasons`."""
+        source_fills.save_skip_list(self, "zacks")
 
     # ── Finnhub-only skip list (Phase 2 mirror of the Zacks pattern) ───
     #
@@ -3446,25 +3038,16 @@ class MainWindow(QMainWindow):
     # during fills. Like the Zacks list, this DOES NOT affect OHLCV /
     # sector / scan paths.
 
-    _FINNHUB_BLACKLIST_FILE = config.FINNHUB_BLACKLIST_FILE
+    _FINNHUB_BLACKLIST_FILE = _DataDirPath(config_attr="FINNHUB_BLACKLIST_FILE")
 
     def _load_finnhub_blacklist(self):
         """Load Finnhub-only skip-list tickers from disk."""
-        self._finnhub_blacklist = BlacklistManager(
-            self._FINNHUB_BLACKLIST_FILE, label="Finnhub skip list",
-        ).load()
+        source_fills.load_skip_list(self, "finnhub")
 
     def _save_finnhub_blacklist(self):
-        """Atomic write of finnhub_blacklist.txt.
-
-        Defensive newline/whitespace strip per the same rationale as
-        _save_zacks_blacklist. Audit 2026-08-12 (INT-5): records ADDED_ON and
-        REASON per entry so re-validation is possible.
-        """
-        self._save_skip_list_with_reasons(
-            self._FINNHUB_BLACKLIST_FILE, "Finnhub skip list",
-            self._finnhub_blacklist, "finnhub",
-        )
+        """Atomic write of finnhub_blacklist.txt with ADDED_ON and REASON per
+        entry (audit 2026-08-12, INT-5)."""
+        source_fills.save_skip_list(self, "finnhub")
 
     def _combined_finnhub_skip_set(self) -> set[str]:
         """Combined skip set for Finnhub bulk / gap fills:
@@ -3560,127 +3143,12 @@ class MainWindow(QMainWindow):
             )
 
     def _show_zacks_skip_list_editor(self):
-        """Open a dialog to view/edit the Zacks-only skip list. One
-        ticker per line for diffability — the file format itself uses
-        line-per-ticker (vs the universal blacklist's CSV)."""
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Zacks Skip List")
-        dlg.setModal(True)
-        dlg.setMinimumWidth(560)
-        dlg.setMinimumHeight(480)
-        layout = QVBoxLayout(dlg)
-
-        lbl = QLabel(
-            "Tickers in this list are <b>skipped only by Zacks earnings "
-            "fills</b> (in addition to the universal blacklist). OHLCV "
-            "downloads, sector fills, scans, and Finn+YH earnings all "
-            "still see these tickers normally.\n\n"
-            "Auto-populated by:\n"
-            "  • Failed Zacks lookups classified as 'not on Zacks' "
-            "(every fill)\n"
-            "  • Bulk Fill Earnings (Zacks): pre-skip pass over "
-            "universe.csv ETF/ADR flags\n\n"
-            f"Tickers are {FORMAT_NOTE}."
-        )
-        lbl.setWordWrap(True)
-        layout.addWidget(lbl)
-
-        txt = QTextEdit()
-        txt.setFont(QFont("Consolas", 9))
-        txt.setPlaceholderText("e.g.\nAAPL\nQQQ\nSPY")
-        txt.setPlainText("\n".join(sorted(self._zacks_blacklist)))
-        layout.addWidget(txt)
-
-        count_lbl = QLabel(
-            f"Currently on Zacks skip list: {len(self._zacks_blacklist)}"
-        )
-        layout.addWidget(count_lbl)
-
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
-        btn_ok = QPushButton("OK")
-        btn_ok.clicked.connect(dlg.accept)
-        btn_row.addWidget(btn_ok)
-        btn_cancel = QPushButton("Cancel")
-        btn_cancel.clicked.connect(dlg.reject)
-        btn_row.addWidget(btn_cancel)
-        layout.addLayout(btn_row)
-
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        new_set = set(parse_ticker_list(txt.toPlainText()))
-        if new_set != self._zacks_blacklist:
-            self._zacks_blacklist = new_set
-            try:
-                self._save_zacks_blacklist()
-                self.log_panel.write_line(
-                    f"Zacks skip list updated: {len(new_set)} tickers."
-                )
-            except Exception as exc:
-                QMessageBox.warning(
-                    self, "Save Failed",
-                    f"Could not save Zacks skip list: {exc}",
-                )
+        """Data → Edit Zacks Skip List… (see source_fills.edit_skip_list)."""
+        source_fills.edit_skip_list(self, "zacks")
 
     def _show_finnhub_skip_list_editor(self):
-        """Open a dialog to view/edit the Finnhub-only skip list. Mirrors
-        the Zacks skip-list editor — line-per-ticker for diffability."""
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Finnhub Skip List")
-        dlg.setModal(True)
-        dlg.setMinimumWidth(560)
-        dlg.setMinimumHeight(480)
-        layout = QVBoxLayout(dlg)
-
-        lbl = QLabel(
-            "Tickers in this list are <b>skipped only by Finnhub earnings "
-            "fills</b> (in addition to the universal blacklist). OHLCV "
-            "downloads, sector fills, scans, and Zacks earnings all still "
-            "see these tickers normally.\n\n"
-            "Auto-populated by tickers whose <code>/stock/earnings</code> "
-            "response is <code>[]</code> — Finnhub doesn't cover them "
-            "(ETFs, funds, recently-IPO'd, delisted).\n\n"
-            f"Tickers are {FORMAT_NOTE}."
-        )
-        lbl.setWordWrap(True)
-        layout.addWidget(lbl)
-
-        txt = QTextEdit()
-        txt.setFont(QFont("Consolas", 9))
-        txt.setPlaceholderText("e.g.\nQQQ\nSPY\nVTI")
-        txt.setPlainText("\n".join(sorted(self._finnhub_blacklist)))
-        layout.addWidget(txt)
-
-        count_lbl = QLabel(
-            f"Currently on Finnhub skip list: {len(self._finnhub_blacklist)}"
-        )
-        layout.addWidget(count_lbl)
-
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
-        btn_ok = QPushButton("OK")
-        btn_ok.clicked.connect(dlg.accept)
-        btn_row.addWidget(btn_ok)
-        btn_cancel = QPushButton("Cancel")
-        btn_cancel.clicked.connect(dlg.reject)
-        btn_row.addWidget(btn_cancel)
-        layout.addLayout(btn_row)
-
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        new_set = set(parse_ticker_list(txt.toPlainText()))
-        if new_set != self._finnhub_blacklist:
-            self._finnhub_blacklist = new_set
-            try:
-                self._save_finnhub_blacklist()
-                self.log_panel.write_line(
-                    f"Finnhub skip list updated: {len(new_set)} tickers."
-                )
-            except Exception as exc:
-                QMessageBox.warning(
-                    self, "Save Failed",
-                    f"Could not save Finnhub skip list: {exc}",
-                )
+        """Data → Edit Finnhub Skip List… (see source_fills.edit_skip_list)."""
+        source_fills.edit_skip_list(self, "finnhub")
 
     # ── Finnhub menu handlers (Phase 2) ────────────────────────────────
 
@@ -3700,134 +3168,19 @@ class MainWindow(QMainWindow):
 
     def _bulk_fill_finnhub(self):
         """Menu: full universe Finnhub deep-history pull. ~9.5 hrs."""
-        if self._finnhub_worker and self._finnhub_worker.isRunning():
-            self.log_panel.write_line("Finnhub fill already running.")
-            return
-        if not self._check_finnhub_key_or_warn():
-            return
-
-        # Universe blacklist gets unioned into the Finnhub skip list at
-        # run start so any tickers the user added to the main blacklist
-        # since the last run are honored. Idempotent.
-        skip = self._combined_finnhub_skip_set()
-
-        if QMessageBox.question(
-            self, "Bulk Fill Earnings (Finnhub)",
-            "This pulls 5 years of EPS + revenue + announcement-date "
-            "history for every ticker in your universe that isn't on the "
-            "Finnhub skip list.\n\n"
-            "Two API calls per ticker @ ~52/min — estimated ~9 hours for "
-            "a 15k-ticker universe.\n\n"
-            "Progress is checkpointed every 25 tickers — a kill mid-run "
-            "resumes from the last checkpoint on next launch.\n\n"
-            "Continue?",
-        ) != QMessageBox.StandardButton.Yes:
-            return
-
-        syms = self._get_universe_symbols()
-        self._log_etf_adr_preskip("Finnhub bulk fill", syms)
-        self._auto_added_finnhub_skips = 0
-        self._start_finnhub_worker(syms, skip, mode="bulk",
-                                   label="Finnhub bulk fill")
+        source_fills.bulk_fill(self, "finnhub")
 
     def _gap_fill_finnhub(self):
         """Menu: Finnhub fill for tickers without any Finnhub-source
         rows in earnings_history.parquet."""
-        if self._finnhub_worker and self._finnhub_worker.isRunning():
-            self.log_panel.write_line("Finnhub fill already running.")
-            return
-        if not self._check_finnhub_key_or_warn():
-            return
-
-        from ..finnhub_fill import find_finnhub_gap_tickers
-        skip = self._combined_finnhub_skip_set()
-        syms = self._get_universe_symbols()
-        self._log_etf_adr_preskip("Finnhub gap fill", syms)
-        gaps = find_finnhub_gap_tickers(syms, skip)
-        if not gaps:
-            QMessageBox.information(
-                self, "No Gaps",
-                "Every ticker in the universe already has Finnhub "
-                "history. Nothing to do.",
-            )
-            return
-        self.log_panel.write_line(
-            f"Finnhub gap fill: {len(gaps)} gap ticker(s) identified."
-        )
-        self._auto_added_finnhub_skips = 0
-        self._start_finnhub_worker(gaps, skip, mode="gap",
-                                   label="Finnhub gap fill")
+        source_fills.gap_fill(self, "finnhub")
 
     def _spot_fill_finnhub(self):
-        """Menu: single-ticker Finnhub fetch via input dialog. Bypasses
-        the ETF/ADR auto-skip (the user explicitly typed the symbol
-        so we run it even if universe.csv flags it as a fund) — only
-        the user-curated skip lists block a spot fill."""
-        if self._finnhub_worker and self._finnhub_worker.isRunning():
-            self.log_panel.write_line("Finnhub fill already running.")
-            return
-        if not self._check_finnhub_key_or_warn():
-            return
-
-        sym, ok = QInputDialog.getText(
-            self, "Spot Fill Earnings (Finnhub)",
-            "Ticker:",
-        )
-        # v8.0.2: a pasted finviz tag — AGL(HB) — is dropped.
-        norm = self._normalize_ticker(strip_qualifiers(sym)) if ok else ""
-        if not norm:
-            return
-        # User-only skip (universe blacklist + Finnhub-specific skip
-        # list). Excludes the ETF/ADR auto-skip — see method docstring.
-        user_only_skip = self._blacklist | self._finnhub_blacklist
-        if norm in user_only_skip:
-            self._info_plain(
-                "Skipped",
-                f"{norm} is on the Finnhub skip list — remove it first "
-                "via Edit Finnhub Skip List...",
-            )
-            return
-        # The fill itself still receives the user-only skip so it
-        # doesn't get filtered out at the start of _fill_via_finnhub.
-        skip = user_only_skip
-
-        # Spot fills are short — run inline without a worker thread.
-        # Wrap in a try/except so the GUI doesn't crash on unexpected
-        # exceptions inside the fill.
-        from .. import finnhub_fill
-        self.log_panel.write_line(f"Finnhub spot fill: {norm}...")
-        try:
-            count, status = finnhub_fill.spot_fill_finnhub(
-                norm, skip, on_etf_identified=self._on_finnhub_etf_identified,
-            )
-        except Exception as exc:
-            self._log_error(
-                "finnhub-spot-fill", f"Finnhub spot fill failed: {exc}", exc,
-            )
-            return
-
-        if status == "ok":
-            self.log_panel.write_line(
-                f"Finnhub spot fill done: {norm} → {count} quarter(s) written."
-            )
-        elif status == "empty":
-            if self._auto_added_finnhub_skips:
-                self._save_finnhub_blacklist()
-            self.log_panel.write_line(
-                f"Finnhub returned empty for {norm} (likely an ETF / "
-                "fund / uncovered) — added to Finnhub skip list."
-            )
-        else:
-            self.log_panel.write_line(
-                f"Finnhub spot fill: {norm} → status='{status}'."
-            )
+        """Menu: single-ticker Finnhub fetch (see source_fills.spot_fill)."""
+        source_fills.spot_fill(self, "finnhub")
 
     def _stop_finnhub_fill(self):
-        if self._finnhub_worker and self._finnhub_worker.isRunning():
-            self._finnhub_worker.request_stop()
-            self.log_panel.write_line("Finnhub fill stop requested.")
-        else:
-            self.log_panel.write_line("No Finnhub fill running.")
+        source_fills.stop_fill(self, "finnhub")
 
     def _start_finnhub_worker(self, symbols: list[str], skip: set[str],
                               *, mode: str, label: str):
@@ -3844,24 +3197,16 @@ class MainWindow(QMainWindow):
 
     # ── Finviz-only skip list + fill handlers (top-priority source) ──────
 
-    _FINVIZ_BLACKLIST_FILE = config.FINVIZ_BLACKLIST_FILE
+    _FINVIZ_BLACKLIST_FILE = _DataDirPath(config_attr="FINVIZ_BLACKLIST_FILE")
 
     def _load_finviz_blacklist(self):
         """Load finviz-only skip-list tickers from disk."""
-        self._finviz_blacklist = BlacklistManager(
-            self._FINVIZ_BLACKLIST_FILE, label="finviz skip list",
-        ).load()
+        source_fills.load_skip_list(self, "finviz")
 
     def _save_finviz_blacklist(self):
-        """Atomic write of finviz_blacklist.txt.
-
-        Audit 2026-08-12 (INT-5): writes TICKER<TAB>ADDED_ON<TAB>REASON, keeping
-        the dates already on disk and stamping this session's reason codes on
-        newly-added entries."""
-        self._save_skip_list_with_reasons(
-            self._FINVIZ_BLACKLIST_FILE, "finviz skip list",
-            self._finviz_blacklist, "finviz",
-        )
+        """Atomic write of finviz_blacklist.txt: TICKER<TAB>ADDED_ON<TAB>REASON,
+        keeping the dates already on disk (audit 2026-08-12, INT-5)."""
+        source_fills.save_skip_list(self, "finviz")
 
     # ── Finviz SNAPSHOT skip list (v7.0.0) ──────────────────────────────
     # Separate file from the earnings skip list above. That one records
@@ -3869,7 +3214,8 @@ class MainWindow(QMainWindow):
     # ETF and says nothing about the snapshot grid — an ETF has no earnings
     # tab but does carry Beta, Volatility and performance figures.
 
-    _FINVIZ_SNAPSHOT_BLACKLIST_FILE = config.FINVIZ_SNAPSHOT_BLACKLIST_FILE
+    _FINVIZ_SNAPSHOT_BLACKLIST_FILE = _DataDirPath(
+        config_attr="FINVIZ_SNAPSHOT_BLACKLIST_FILE")
 
     def _load_finviz_snapshot_blacklist(self):
         self._finviz_snapshot_blacklist = BlacklistManager(
@@ -4454,73 +3800,18 @@ class MainWindow(QMainWindow):
         return True
 
     def _show_finviz_skip_list_editor(self):
-        """View/edit the finviz-only skip list (line-per-ticker)."""
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Finviz Skip List")
-        dlg.setModal(True)
-        dlg.setMinimumWidth(560)
-        dlg.setMinimumHeight(480)
-        layout = QVBoxLayout(dlg)
-
-        lbl = QLabel(
-            "Tickers in this list are <b>skipped only by finviz earnings "
-            "fills</b> (in addition to the universal blacklist). OHLCV "
-            "downloads, sector fills, scans, and other earnings sources "
-            "all still see these tickers normally.\n\n"
-            "Auto-populated by tickers finviz doesn't cover (no "
-            "<code>earningsData</code> — ETFs, funds, brand-new listings)."
-            f"\n\nTickers are {FORMAT_NOTE}."
-        )
-        lbl.setWordWrap(True)
-        layout.addWidget(lbl)
-
-        txt = QTextEdit()
-        txt.setFont(QFont("Consolas", 9))
-        txt.setPlaceholderText("e.g.\nQQQ\nSPY\nVTI")
-        txt.setPlainText("\n".join(sorted(self._finviz_blacklist)))
-        layout.addWidget(txt)
-
-        count_lbl = QLabel(
-            f"Currently on finviz skip list: {len(self._finviz_blacklist)}"
-        )
-        layout.addWidget(count_lbl)
-
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
-        btn_ok = QPushButton("OK")
-        btn_ok.clicked.connect(dlg.accept)
-        btn_row.addWidget(btn_ok)
-        btn_cancel = QPushButton("Cancel")
-        btn_cancel.clicked.connect(dlg.reject)
-        btn_row.addWidget(btn_cancel)
-        layout.addLayout(btn_row)
-
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        new_set = set(parse_ticker_list(txt.toPlainText()))
-        if new_set != self._finviz_blacklist:
-            self._finviz_blacklist = new_set
-            try:
-                self._save_finviz_blacklist()
-                self.log_panel.write_line(
-                    f"Finviz skip list updated: {len(new_set)} tickers."
-                )
-            except Exception as exc:
-                QMessageBox.warning(
-                    self, "Save Failed",
-                    f"Could not save finviz skip list: {exc}",
-                )
+        """Data → Edit Finviz Skip List… (see source_fills.edit_skip_list)."""
+        source_fills.edit_skip_list(self, "finviz")
 
     # ── Skip-list re-validation (audit 2026-08-12, INT-5) ──────────────
 
     #: (source_key, label, skip-file config attr, in-memory set attr, saver)
-    _RECHECKABLE_SKIP_LISTS = (
-        ("finviz", "Finviz", "_FINVIZ_BLACKLIST_FILE",
-         "_finviz_blacklist", "_save_finviz_blacklist"),
-        ("finnhub", "Finnhub", "_FINNHUB_BLACKLIST_FILE",
-         "_finnhub_blacklist", "_save_finnhub_blacklist"),
-        ("zacks", "Zacks", "_ZACKS_BLACKLIST_FILE",
-         "_zacks_blacklist", "_save_zacks_blacklist"),
+    _RECHECKABLE_SKIP_LISTS = tuple(
+        (_src.key, _src.name, _src.skip_path_attr, _src.skip_attr,
+         _src.skip_saver)
+        for _src in (earnings_sources.get(_k)
+                     for _k in ("finviz", "finnhub", "zacks"))
+    ) + (
         # v7.0.0. Listed here so Re-check Stale Skips offers it as its own
         # source rather than lumping it in with finviz earnings — the two
         # lists mean different things and are re-checked at different costs.
@@ -4695,202 +3986,27 @@ class MainWindow(QMainWindow):
     # ── Orphaned-data pruning (audit 2026-08-12, INT-14) ───────────────
 
     def _find_orphaned_data(self) -> tuple[list, list]:
-        """(orphan OHLCV paths, orphan history tickers) — cached data whose
-        ticker is no longer in universe.csv. Pure read."""
-        universe = set(self._get_universe_symbols() or [])
-        if not universe:
-            return ([], [])
-        orphan_parquets = [
-            p for p in config.PARQUET_DIR.glob("*.parquet")
-            if p.stem not in universe
-        ]
-        orphan_tickers: list[str] = []
-        try:
-            from .. import earnings_history as eh
-            df = eh.load_earnings_history()
-            if df is not None and not df.empty:
-                have = set(df["ticker"].astype(str).unique())
-                orphan_tickers = sorted(have - universe)
-        except Exception as exc:
-            log.warning("Could not scan earnings history for orphans: %s", exc)
-        return (sorted(orphan_parquets), orphan_tickers)
+        """(orphan OHLCV paths, orphan history tickers) — cached data whose (moved to gui/earnings_diagnostics.py in v9.0.0)."""
+        return earnings_diagnostics._find_orphaned_data(self)
 
     def _prune_orphaned_data(self):
-        """Menu: delete cached data for tickers no longer in the universe.
-
-        Strictly opt-in with an itemised confirmation. A ticker absent from
-        today's universe.csv is NOT necessarily gone — it can be re-listed,
-        or a single bad universe refresh can drop it — so this must never run
-        automatically. The live tree carried 593 orphan parquets (~25 MB) and
-        236 orphan history tickers at audit time.
-        """
-        parquets, tickers = self._find_orphaned_data()
-        if not parquets and not tickers:
-            self._info_plain(
-                "Prune Orphaned Data",
-                "Nothing to prune — every cached ticker is still in "
-                "universe.csv.",
-            )
-            return
-        mb = sum(p.stat().st_size for p in parquets) / (1024 * 1024) if parquets else 0.0
-        sample = ", ".join(p.stem for p in parquets[:8])
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle("Prune Orphaned Data?")
-        box.setTextFormat(Qt.TextFormat.PlainText)
-        box.setText(
-            f"These tickers are cached but are NOT in universe.csv:\n\n"
-            f"• {len(parquets)} OHLCV parquet file(s) — {mb:.1f} MB\n"
-            f"• {len(tickers)} ticker(s) with earnings history rows\n\n"
-            f"{('e.g. ' + sample) if sample else ''}\n\n"
-            f"A ticker can be absent because it was delisted — or because it "
-            f"was re-listed under a new symbol, or because one universe "
-            f"refresh came back short. Deleting is not reversible; the data "
-            f"would have to be re-downloaded.\n\nDelete them?"
-        )
-        box.setStandardButtons(
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-        box.setDefaultButton(QMessageBox.StandardButton.No)
-        if box.exec() != QMessageBox.StandardButton.Yes:
-            return
-
-        removed = 0
-        for p in parquets:
-            try:
-                p.unlink()
-                removed += 1
-            except OSError as exc:
-                log.warning("Could not delete %s: %s", p.name, exc)
-        rows_dropped = 0
-        if tickers:
-            try:
-                from .. import earnings_history as eh
-                with eh.HISTORY_WRITE_LOCK:
-                    df = eh.load_earnings_history()
-                    if df is not None and not df.empty:
-                        mask = df["ticker"].astype(str).isin(set(tickers))
-                        rows_dropped = int(mask.sum())
-                        if rows_dropped:
-                            eh.save_earnings_history(
-                                df.loc[~mask].reset_index(drop=True), sort=True)
-            except Exception as exc:
-                self._log_error("prune", f"Could not prune history rows: {exc}", exc)
-        from ..data_engine import clear_ohlcv_cache
-        clear_ohlcv_cache()
-        self.log_panel.write_line(
-            f"Pruned {removed} orphan parquet(s) and {rows_dropped} orphan "
-            f"earnings row(s)."
-        )
-        self._info_plain(
-            "Prune Orphaned Data",
-            f"Deleted {removed} parquet file(s) and {rows_dropped} earnings "
-            f"row(s).",
-        )
+        """Menu: delete cached data for tickers no longer in the universe. (moved to gui/earnings_diagnostics.py in v9.0.0)."""
+        return earnings_diagnostics._prune_orphaned_data(self)
 
     def _bulk_fill_finviz(self):
         """Menu: full-universe finviz pull (overnight)."""
-        if self._finviz_worker and self._finviz_worker.isRunning():
-            self.log_panel.write_line("Finviz fill already running.")
-            return
-        skip = self._combined_finviz_skip_set()
-        if QMessageBox.question(
-            self, "Bulk Fill Earnings (Finviz)",
-            "This scrapes finviz earnings for every ticker in your "
-            "universe that isn't an ETF/ADR or on a skip list.\n\n"
-            "One request per ticker at a deliberately SLOW pace to stay "
-            "under finviz's rate limit — estimated ~11 hours for a ~10k "
-            "universe. Intended to run overnight.\n\n"
-            "Progress is checkpointed every 25 tickers — a kill mid-run "
-            "resumes from the last checkpoint on next launch.\n\n"
-            "Continue?",
-        ) != QMessageBox.StandardButton.Yes:
-            return
-        syms = self._get_universe_symbols()
-        self._log_etf_adr_preskip("Finviz bulk fill", syms)
-        self._auto_added_finviz_skips = 0
-        self._start_finviz_worker(syms, skip, mode="bulk",
-                                  label="Finviz bulk fill")
+        source_fills.bulk_fill(self, "finviz")
 
     def _gap_fill_finviz(self):
         """Menu: finviz fill for tickers without any finviz-source rows."""
-        if self._finviz_worker and self._finviz_worker.isRunning():
-            self.log_panel.write_line("Finviz fill already running.")
-            return
-        from ..finviz_fill import find_finviz_gap_tickers
-        skip = self._combined_finviz_skip_set()
-        syms = self._get_universe_symbols()
-        self._log_etf_adr_preskip("Finviz gap fill", syms)
-        gaps = find_finviz_gap_tickers(syms, skip)
-        if not gaps:
-            QMessageBox.information(
-                self, "No Gaps",
-                "Every ticker in the universe already has finviz "
-                "history. Nothing to do.",
-            )
-            return
-        self.log_panel.write_line(
-            f"Finviz gap fill: {len(gaps)} gap ticker(s) identified."
-        )
-        self._auto_added_finviz_skips = 0
-        self._start_finviz_worker(gaps, skip, mode="gap",
-                                  label="Finviz gap fill")
+        source_fills.gap_fill(self, "finviz")
 
     def _spot_fill_finviz(self):
-        """Menu: single-ticker finviz fetch. Bypasses ETF/ADR auto-skip
-        (user typed the symbol) — only user-curated skip lists block it."""
-        if self._finviz_worker and self._finviz_worker.isRunning():
-            self.log_panel.write_line("Finviz fill already running.")
-            return
-        sym, ok = QInputDialog.getText(
-            self, "Spot Fill Earnings (Finviz)", "Ticker:",
-        )
-        # v8.0.2: a pasted finviz tag — AGL(HB) — is dropped.
-        norm = self._normalize_ticker(strip_qualifiers(sym)) if ok else ""
-        if not norm:
-            return
-        user_only_skip = self._blacklist | self._finviz_blacklist
-        if norm in user_only_skip:
-            self._info_plain(
-                "Skipped",
-                f"{norm} is on the finviz skip list — remove it first "
-                "via Edit Finviz Skip List...",
-            )
-            return
-        from .. import finviz_fill
-        self.log_panel.write_line(f"Finviz spot fill: {norm}...")
-        try:
-            count, status = finviz_fill.spot_fill_finviz(
-                norm, user_only_skip,
-                on_empty_identified=self._on_finviz_empty_identified,
-            )
-        except Exception as exc:
-            self._log_error(
-                "finviz-spot-fill", f"Finviz spot fill failed: {exc}", exc,
-            )
-            return
-
-        if status == "ok":
-            self.log_panel.write_line(
-                f"Finviz spot fill done: {norm} → {count} quarter(s) written."
-            )
-        elif status == "empty":
-            if self._auto_added_finviz_skips:
-                self._save_finviz_blacklist()
-            self.log_panel.write_line(
-                f"Finviz has no earnings for {norm} (likely an ETF / "
-                "fund / uncovered) — added to finviz skip list."
-            )
-        else:
-            self.log_panel.write_line(
-                f"Finviz spot fill: {norm} → status='{status}'."
-            )
+        """Menu: single-ticker finviz fetch (see source_fills.spot_fill)."""
+        source_fills.spot_fill(self, "finviz")
 
     def _stop_finviz_fill(self):
-        if self._finviz_worker and self._finviz_worker.isRunning():
-            self._finviz_worker.request_stop()
-            self.log_panel.write_line("Finviz fill stop requested.")
-        else:
-            self.log_panel.write_line("No finviz fill running.")
+        source_fills.stop_fill(self, "finviz")
 
     def _start_finviz_worker(self, symbols: list[str], skip: set[str],
                              *, mode: str, label: str):
@@ -4907,7 +4023,7 @@ class MainWindow(QMainWindow):
     # _filtered_symbols but still receive OHLCV / sector / earnings updates.
     # Use it to temporarily de-clutter scan output without halting refresh.
 
-    _GREYLIST_FILE = config.DATA_DIR / "greylist.txt"
+    _GREYLIST_FILE = _DataDirPath("greylist.txt")
 
     def _load_greylist(self):
         """Load grey-listed tickers from file. Degrades to an empty set on a
@@ -5036,12 +4152,22 @@ class MainWindow(QMainWindow):
         self._earnings_worker.progress.connect(
             lambda d, t: self.status.showMessage(f"Earnings calendar: {d}/{t}")
         )
+        outcome: dict = {}
+        self._earnings_worker.outcome.connect(outcome.update)
 
         def _on_done(f, e):
             # Phase 5: manual Nasdaq run resets the daily counter so
             # the next auto-trigger waits a full day regardless of
             # whether this run was triggered manually or automatically.
-            self._stamp_nasdaq_run_now()
+            # v9.0.0: only when the sweep did its job (README open issue 1).
+            ok, why = self._earn_coord._nasdaq_sweep_ok(outcome, e)
+            if ok:
+                self._stamp_nasdaq_run_now()
+            else:
+                self.log_panel.write_line(
+                    f"Nasdaq calendar sweep FAILED ({why}) — today's daily "
+                    f"sweep is still due."
+                )
             self.status.showMessage(
                 f"Earnings fill done: {f} filled, {e} errors"
             )
@@ -6066,104 +5192,12 @@ class MainWindow(QMainWindow):
     # ── Phase 6.5 Diagnostics ────────────────────────────────────────
 
     def _show_earnings_coverage_report(self):
-        """Menu: Data → Earnings → Diagnostics → Earnings Coverage Report.
-        Pure read — sub-second compute. Renders as a non-modal dialog
-        with counts + per-row drill-down into the actual ticker lists."""
-        from ..earnings_history import coverage_report
-        syms = self._get_universe_symbols()
-        if not syms:
-            QMessageBox.information(
-                self, "Coverage Report",
-                "No universe loaded. Run Refresh Universe first.",
-            )
-            return
-        try:
-            rep = coverage_report(syms, self._blacklist)
-        except Exception as exc:
-            QMessageBox.critical(
-                self, "Coverage Report Failed", f"{exc}",
-            )
-            return
-        self._render_coverage_dialog(rep)
+        """Menu: Data → Earnings → Diagnostics → Earnings Coverage Report. (moved to gui/earnings_diagnostics.py in v9.0.0)."""
+        return earnings_diagnostics._show_earnings_coverage_report(self)
 
     def _render_coverage_dialog(self, rep: dict) -> None:
-        """Render the coverage report dict as a read-only dialog."""
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Earnings Coverage Report")
-        dlg.setModal(False)
-        dlg.setMinimumWidth(520)
-        layout = QVBoxLayout(dlg)
-
-        def _fmt_quarter(ts):
-            if ts is None:
-                return "—"
-            try:
-                return pd.Timestamp(ts).strftime("%Y-%m-%d")
-            except Exception:
-                return str(ts)
-
-        in_scope = max(rep["in_scope"], 1)
-        header = QLabel(
-            f"<b>Universe:</b> {rep['total_universe']:,} tickers<br>"
-            f"&nbsp;&nbsp;blacklisted: {rep['blacklisted']:,}<br>"
-            f"&nbsp;&nbsp;in scope:    {rep['in_scope']:,}<br><br>"
-            f"<b>Most recent quarter per source:</b><br>"
-            f"&nbsp;&nbsp;Finviz:  {_fmt_quarter(rep.get('most_recent_finviz_quarter'))}<br>"
-            f"&nbsp;&nbsp;Zacks:   {_fmt_quarter(rep['most_recent_zacks_quarter'])}<br>"
-            f"&nbsp;&nbsp;Finnhub: {_fmt_quarter(rep['most_recent_finnhub_quarter'])}"
-        )
-        header.setTextFormat(Qt.TextFormat.RichText)
-        layout.addWidget(header)
-
-        def _make_row(label: str, bucket: dict, color: str):
-            row = QHBoxLayout()
-            pct = bucket["count"] / in_scope * 100
-            lbl = QLabel(
-                f"<span style='color:{color}'>● </span>"
-                f"<b>{label}:</b> {bucket['count']:,} "
-                f"({pct:.1f}% of in-scope)"
-            )
-            lbl.setTextFormat(Qt.TextFormat.RichText)
-            row.addWidget(lbl)
-            row.addStretch()
-            if bucket["tickers"]:
-                btn = QPushButton("Show tickers...")
-                btn.clicked.connect(
-                    lambda _, t=bucket["tickers"], lab=label:
-                    self._show_ticker_list_dialog(lab, t)
-                )
-                row.addWidget(btn)
-            return row
-
-        # Per-source coverage (overlapping sets — sum > in_scope is normal).
-        note = QLabel(
-            "<i>Under gap-fill, the same ticker can carry rows from "
-            "multiple sources covering different periods — the per-source "
-            "totals overlap.</i>"
-        )
-        note.setTextFormat(Qt.TextFormat.RichText)
-        note.setWordWrap(True)
-        layout.addWidget(note)
-
-        layout.addLayout(_make_row(
-            "Finviz coverage",  rep.get("finviz", {"count": 0, "tickers": []}),                          "#4caf50"))
-        layout.addLayout(_make_row(
-            "Zacks coverage",   rep.get("zacks", rep.get("zacks_only", {"count": 0, "tickers": []})),   "#2196f3"))
-        layout.addLayout(_make_row(
-            "Finnhub coverage", rep.get("finnhub", rep.get("finnhub_only", {"count": 0, "tickers": []})), "#ff9800"))
-        layout.addLayout(_make_row(
-            "No coverage at all", rep.get("no_coverage", rep["neither"]),                              "#f44336"))
-
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
-        btn_close = QPushButton("Close")
-        btn_close.clicked.connect(dlg.close)
-        btn_row.addWidget(btn_close)
-        layout.addLayout(btn_row)
-
-        dlg.show()
-        # Keep a ref so the non-modal dialog isn't GC'd immediately.
-        self._coverage_dialog = dlg
+        """Render the coverage report dict as a read-only dialog. (moved to gui/earnings_diagnostics.py in v9.0.0)."""
+        return earnings_diagnostics._render_coverage_dialog(self, rep=rep)
 
     def _show_ticker_list_dialog(self, title: str, tickers: list[str]) -> None:
         """Secondary popup for the coverage-report drill-downs. Caps
@@ -6197,227 +5231,12 @@ class MainWindow(QMainWindow):
         dlg.show()
 
     def _quarter_gap_refetch_row(self, dlg, history_df):
-        """Action row under the `missing_quarter` finding: re-fetch exactly
-        the gapped tickers, then rest them.
-
-        The list is recomputed here from `find_quarter_gap_tickers` +
-        `select_quarter_gap_refetches` rather than read off the finding, so
-        the tickers queued are by construction the tickers reported.
-        """
-        from ..earnings_history import (
-            find_quarter_gap_tickers, select_quarter_gap_refetches,
-            record_earnings_gap_attempts, clear_earnings_gap_attempts,
-            load_earnings_gap_attempts,
-        )
-        row = QHBoxLayout()
-        row.addSpacing(18)
-        gaps = find_quarter_gap_tickers(history_df)
-        targets = select_quarter_gap_refetches(gaps)
-
-        btn = QPushButton(f"Re-fetch these ({len(targets)})...")
-        btn.setToolTip(
-            "Run a targeted finviz + zacks fill against exactly the gapped "
-            "tickers, widest hole first. Each ticker is then rested for "
-            f"{config.EARNINGS_GAP_RECHECK_DAYS} days so it drops out of this "
-            "finding — a legitimate gap (a company that went dark, a "
-            "fiscal-year change) stops re-reporting instead of sitting in the "
-            "count forever."
-        )
-        btn.setEnabled(bool(targets))
-
-        def _do_refetch():
-            if self._earn_threads_active():
-                QMessageBox.warning(
-                    dlg, "Fill in progress",
-                    "An earnings fill is already running — wait for it to "
-                    "finish, then re-run the integrity check.",
-                )
-                return
-            if QMessageBox.question(
-                dlg, "Re-fetch gapped tickers",
-                f"Run a targeted <b>finviz + zacks</b> fill against "
-                f"<b>{len(targets):,}</b> ticker(s) with a missing quarter?"
-                f"<br><br>They are then rested for "
-                f"{config.EARNINGS_GAP_RECHECK_DAYS} days, so this finding "
-                f"shrinks to the ones you have not tried yet.<br><br>"
-                f"Widest holes first: "
-                f"{', '.join(targets[:8])}"
-                + (" ..." if len(targets) > 8 else ""),
-            ) != QMessageBox.StandardButton.Yes:
-                return
-            # Stamp BEFORE launching. A fill that errors on a ticker still
-            # counts as tried — the alternative is re-queueing a permanently
-            # uncoverable name every run, which is the churn this exists to
-            # stop. "Reset" below is the escape hatch.
-            record_earnings_gap_attempts(targets)
-            self.log_panel.write_line(
-                f"Quarter-gap re-fetch: queued {len(targets):,} ticker(s) "
-                f"(finviz + zacks), rested for "
-                f"{config.EARNINGS_GAP_RECHECK_DAYS} days."
-            )
-            self._launch_smart_refresh_workers(
-                list(targets), due=False, include_finnhub=False,
-            )
-            dlg.close()
-
-        btn.clicked.connect(_do_refetch)
-        row.addWidget(btn)
-
-        n_rested = len(load_earnings_gap_attempts())
-        btn_reset = QPushButton(f"Reset rested ({n_rested})")
-        btn_reset.setToolTip(
-            "Forget every recorded re-fetch attempt so all gapped tickers "
-            "become eligible again immediately."
-        )
-        btn_reset.setEnabled(bool(n_rested))
-
-        def _do_reset():
-            removed = clear_earnings_gap_attempts()
-            self.log_panel.write_line(
-                f"Quarter-gap ledger: cleared {removed:,} rested ticker(s)."
-            )
-            QMessageBox.information(
-                dlg, "Rested tickers cleared",
-                f"{removed:,} ticker(s) are eligible again. Re-run the "
-                f"integrity check to see the full list.",
-            )
-            btn_reset.setEnabled(False)
-
-        btn_reset.clicked.connect(_do_reset)
-        row.addWidget(btn_reset)
-        row.addStretch()
-        return row
+        """Action row under the `missing_quarter` finding: re-fetch exactly (moved to gui/earnings_diagnostics.py in v9.0.0)."""
+        return earnings_diagnostics._quarter_gap_refetch_row(self, dlg=dlg, history_df=history_df)
 
     def _verify_earnings_history_integrity(self):
-        """Menu: Data → Earnings → Diagnostics → Verify Integrity.
-        Walks earnings_history.parquet for known issues and renders a
-        dialog with per-check results + an auto-fix button for the
-        fixable ones."""
-        from ..earnings_history import (
-            load_earnings_history, verify_integrity, fix_integrity_issues,
-            save_earnings_history,
-        )
-        df = load_earnings_history()
-        if df is None or df.empty:
-            QMessageBox.information(
-                self, "Integrity Check",
-                "earnings_history.parquet doesn't exist or is empty. "
-                "Nothing to verify.",
-            )
-            return
-        try:
-            findings = verify_integrity(history_df=df)
-        except Exception as exc:
-            QMessageBox.critical(
-                self, "Integrity Check Failed", f"{exc}",
-            )
-            return
-
-        dlg = QDialog(self)
-        dlg.setWindowTitle("earnings_history Integrity Check")
-        dlg.setModal(False)
-        dlg.setMinimumWidth(620)
-        dlg.setMinimumHeight(420)
-        layout = QVBoxLayout(dlg)
-
-        if not findings:
-            layout.addWidget(QLabel(
-                f"<span style='color:#4caf50'>● PASS</span> — "
-                f"{len(df):,} rows, no integrity findings."
-            ))
-        else:
-            n_err = sum(1 for f in findings if f.severity == "error")
-            n_warn = sum(1 for f in findings if f.severity == "warning")
-            summary = QLabel(
-                f"<b>{len(findings)} finding(s):</b> "
-                f"{n_err} error, {n_warn} warning. "
-                f"Total rows scanned: {len(df):,}."
-            )
-            summary.setTextFormat(Qt.TextFormat.RichText)
-            layout.addWidget(summary)
-
-            for f in findings:
-                color = "#f44336" if f.severity == "error" else "#ff9800"
-                row_lbl = QLabel(
-                    f"<span style='color:{color}'>● </span>"
-                    f"<b>{f.check}</b> ({f.severity}, "
-                    f"{f.affected_rows} affected"
-                    + (", auto-fixable" if f.auto_fixable
-                       else ", NOT auto-fixable") + "):<br>"
-                    f"&nbsp;&nbsp;{f.description}"
-                )
-                row_lbl.setTextFormat(Qt.TextFormat.RichText)
-                row_lbl.setWordWrap(True)
-                layout.addWidget(row_lbl)
-                # `missing_quarter` is the one finding whose remedy is a
-                # fetch rather than a rewrite, so it gets its own action —
-                # otherwise the only way to act on 525 tickers was to read
-                # them out of a log and drive a fill by hand.
-                if f.check == "missing_quarter":
-                    layout.addLayout(
-                        self._quarter_gap_refetch_row(dlg, df))
-
-        btn_row = QHBoxLayout()
-        if any(f.auto_fixable for f in findings):
-            btn_fix = QPushButton("Auto-fix all fixable")
-
-            def _do_fix():
-                # Refuse while a fill is in flight — its appends would race
-                # this whole-file rewrite and one would clobber the other.
-                if self._earn_threads_active():
-                    QMessageBox.warning(
-                        dlg, "Fill in progress",
-                        "An earnings fill is currently running. Wait for it "
-                        "to finish before auto-fixing the parquet.",
-                    )
-                    return
-                if QMessageBox.question(
-                    dlg, "Confirm auto-fix",
-                    f"Apply auto-fix repairs to "
-                    f"earnings_history.parquet? This rewrites the file.",
-                ) != QMessageBox.StandardButton.Yes:
-                    return
-                from ..earnings_history import HISTORY_WRITE_LOCK
-                # Re-read inside the write lock so the repair targets the
-                # current on-disk state, not the snapshot captured when the
-                # dialog opened. fix_integrity_issues derives its repairs from
-                # the frame content (not stored row indices) and each repair is
-                # idempotent, so driving them with the original `findings` is
-                # safe against the freshly-read frame.
-                with HISTORY_WRITE_LOCK:
-                    df_now = load_earnings_history()
-                    if df_now is None or df_now.empty:
-                        QMessageBox.information(
-                            self, "Auto-fix",
-                            "earnings_history.parquet is now empty — "
-                            "nothing to fix.",
-                        )
-                        return
-                    fixed, msgs = fix_integrity_issues(df_now, findings)
-                    save_earnings_history(fixed, sort=True)
-                self.log_panel.write_line(
-                    f"Integrity auto-fix applied "
-                    f"({len(df_now) - len(fixed)} rows removed):"
-                )
-                for m in msgs:
-                    self.log_panel.write_line(f"  {m}")
-                dlg.close()
-                QMessageBox.information(
-                    self, "Auto-fix complete",
-                    f"earnings_history.parquet rewritten. Net row "
-                    f"change: {len(df_now):,} → {len(fixed):,}.",
-                )
-
-            btn_fix.clicked.connect(_do_fix)
-            btn_row.addWidget(btn_fix)
-        btn_row.addStretch()
-        btn_close = QPushButton("Close")
-        btn_close.clicked.connect(dlg.close)
-        btn_row.addWidget(btn_close)
-        layout.addLayout(btn_row)
-
-        dlg.show()
-        self._integrity_dialog = dlg
+        """Menu: Data → Earnings → Diagnostics → Verify Integrity. (moved to gui/earnings_diagnostics.py in v9.0.0)."""
+        return earnings_diagnostics._verify_earnings_history_integrity(self)
 
     def _on_zacks_auto_refresh_toggled(self, enabled: bool):
         """Menu: toggle whether the daily Zacks smart refresh runs at
@@ -6534,6 +5353,10 @@ class MainWindow(QMainWindow):
     @pyqtSlot(int, int)
     def _on_nasdaq_auto_refresh_done(self, filled: int, errors: int):
         self._earn_coord._on_nasdaq_auto_refresh_done(filled, errors)
+
+    @pyqtSlot(int, int)
+    def _on_yahoo_dates_chain_done(self, filled: int, errors: int):
+        self._earn_coord._on_yahoo_dates_chain_done(filled, errors)
 
     # ──────────────────────────────────────────────────────────────────
     # Match-color tolerance — settings menu + persistence
@@ -6994,89 +5817,8 @@ class MainWindow(QMainWindow):
         return default
 
     def _show_coverage_gaps(self):
-        """Show tickers missing OHLCV, sector, or earnings data."""
-        # Two dots — sector_map / earnings_cache live in trade_scanner_fh/,
-        # one level above this gui/ subpackage. Single-dot imports here
-        # were a leftover from before the Phase 6 gui split and crashed
-        # the dialog on click.
-        from ..sector_map import load_sector_map
-        from ..earnings_cache import load_earnings_cache
-
-        try:
-            universe = load_universe()
-        except FileNotFoundError:
-            QMessageBox.warning(self, "No Universe",
-                                "No universe file found. Download universe first.")
-            return
-
-        all_syms = sorted(
-            s for s in universe["symbol"].tolist()
-            if isinstance(s, str) and s.strip()
-        )
-
-        # OHLCV gaps: no parquet file at all (EFF-8: one glob)
-        _cached = cached_symbols()
-        ohlcv_missing = [s for s in all_syms if s not in _cached]
-
-        # Sector gaps
-        sector_df = load_sector_map()
-        if sector_df is not None and not sector_df.empty:
-            mapped = set(sector_df["ticker"].tolist())
-            sector_missing = [s for s in all_syms if s not in mapped]
-        else:
-            sector_missing = list(all_syms)
-
-        # Earnings gaps
-        earn_df = load_earnings_cache()
-        if earn_df is not None and not earn_df.empty:
-            mapped = set(earn_df["ticker"].tolist())
-            earnings_missing = [s for s in all_syms if s not in mapped]
-        else:
-            earnings_missing = list(all_syms)
-
-        # Build dialog
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Data Coverage Gaps")
-        dlg.resize(520, 500)
-        layout = QVBoxLayout(dlg)
-
-        summary = QLabel(
-            f"Universe: {len(all_syms)} tickers\n"
-            f"Missing OHLCV: {len(ohlcv_missing)}  |  "
-            f"Missing Sector: {len(sector_missing)}  |  "
-            f"Missing Earnings: {len(earnings_missing)}"
-        )
-        summary.setStyleSheet("font-weight: bold; padding: 4px;")
-        layout.addWidget(summary)
-
-        text = QTextEdit()
-        text.setReadOnly(True)
-        text.setFont(QFont("Consolas", 9))
-
-        lines = []
-        if ohlcv_missing:
-            lines.append(f"=== MISSING OHLCV ({len(ohlcv_missing)}) ===")
-            lines.append(", ".join(ohlcv_missing))
-            lines.append("")
-        if sector_missing:
-            lines.append(f"=== MISSING SECTOR ({len(sector_missing)}) ===")
-            lines.append(", ".join(sector_missing))
-            lines.append("")
-        if earnings_missing:
-            lines.append(f"=== MISSING EARNINGS ({len(earnings_missing)}) ===")
-            lines.append(", ".join(earnings_missing))
-            lines.append("")
-        if not lines:
-            lines.append("All tickers have complete data coverage.")
-
-        text.setPlainText("\n".join(lines))
-        layout.addWidget(text)
-
-        btn_close = QPushButton("Close")
-        btn_close.clicked.connect(dlg.accept)
-        layout.addWidget(btn_close)
-
-        dlg.exec()
+        """Show tickers missing OHLCV, sector, or earnings data. (moved to gui/earnings_diagnostics.py in v9.0.0)."""
+        return earnings_diagnostics._show_coverage_gaps(self)
 
     # ── Universe filters ─────────────────────────────────────────────────
 
@@ -9279,7 +8021,7 @@ class MainWindow(QMainWindow):
     def _refresh_preset_list(self):
         self.preset_combo.clear()
         self.preset_combo.addItem("(select preset)")
-        for p in sorted(PRESETS_DIR.glob("*.json")):
+        for p in sorted(_presets_dir().glob("*.json")):
             self.preset_combo.addItem(p.stem)
 
     @staticmethod
@@ -9404,7 +8146,7 @@ class MainWindow(QMainWindow):
             "omit_earlier_period_hits": self.chk_omit_intra_run.isChecked(),
         }
 
-        path = PRESETS_DIR / f"{name.strip()}.json"
+        path = _presets_dir() / f"{name.strip()}.json"
         config.atomic_write_text(path, json.dumps(data, indent=2))
         self.log_panel.write_line(f"Preset saved: {name}")
         self._refresh_preset_list()
@@ -9422,7 +8164,7 @@ class MainWindow(QMainWindow):
         name = self.preset_combo.currentText()
         if name == "(select preset)":
             return False
-        path = PRESETS_DIR / f"{name}.json"
+        path = _presets_dir() / f"{name}.json"
         if not path.exists():
             self._notify_scan_blocked(
                 "Not Found", f"Preset '{name}' not found.")
@@ -9688,7 +8430,7 @@ class MainWindow(QMainWindow):
         name = self.preset_combo.currentText()
         if name == "(select preset)":
             return
-        path = PRESETS_DIR / f"{name}.json"
+        path = _presets_dir() / f"{name}.json"
         if path.exists():
             path.unlink()
             self.log_panel.write_line(f"Preset deleted: {name}")
@@ -10080,10 +8822,27 @@ def main():
     import os
     os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
 
+    # v9.0.0: one running app per data folder, checked BEFORE anything below
+    # touches the store — the launch passes save earnings_history.parquet, and
+    # its write lock only serialises writers inside one process. Two copies
+    # launched in the same second on 2026-10-18 ran two Nasdaq sweeps at once
+    # (README open issue 1); see single_instance.py.
+    from .. import single_instance
+    if not single_instance.acquire(config.DATA_DIR):
+        _app = QApplication.instance() or QApplication(sys.argv)
+        QMessageBox.warning(
+            None, "Trade Scanner FH",
+            "Trade Scanner FH is already running with this data folder:\n"
+            f"{config.DATA_DIR}\n\n"
+            "Switch to the open window, or close it before starting another "
+            "copy. Two copies would both write to the same files.",
+        )
+        return
+
     # Create scanner_data/ subdirs now that we're at a real entry point
     # (config.py no longer does this at import time).
     config.ensure_dirs()
-    PRESETS_DIR.mkdir(parents=True, exist_ok=True)
+    _presets_dir().mkdir(parents=True, exist_ok=True)
 
     import logging as _startup_logging
     _startup_log = _startup_logging.getLogger("scanner.startup")
