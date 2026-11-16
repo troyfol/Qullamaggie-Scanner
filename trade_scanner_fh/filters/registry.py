@@ -20,8 +20,8 @@ from functools import lru_cache
 from typing import Optional
 
 from . import (
-    earnings_block, earnings_current, earnings_dates, finviz, gaps, quarter_series,
-    relative_strength, trend, volatility, volume,
+    earnings_block, earnings_current, earnings_dates, earnings_reaction, finviz,
+    gaps, quarter_series, relative_strength, trend, volatility, volume,
 )
 from .formatting import _fmt_date
 from .spec import BuildContext, Column, ComputeContext, ExtraField, FilterSpec
@@ -31,7 +31,8 @@ from .spec import BuildContext, Column, ComputeContext, ExtraField, FilterSpec
 # ─────────────────────────────────────────────────────────────────────────
 
 _GROUP_MODULES = (trend, gaps, volatility, volume, relative_strength,
-                  earnings_dates, earnings_current, quarter_series)
+                  earnings_dates, earnings_current, quarter_series,
+                  earnings_reaction)
 
 STANDARD_SPECS: tuple = tuple(s for m in _GROUP_MODULES for s in m.SPECS)
 FINVIZ_SPECS: tuple = finviz.field_specs()

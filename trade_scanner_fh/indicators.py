@@ -1299,3 +1299,387 @@ def beta_vs_benchmark(
     if not np.isfinite(cov):
         return np.nan
     return cov / var_b
+
+
+# ============================================================================
+# v9.0.0 — base structure, trend strength, volume balance, RS line, earnings
+# reaction. Pure functions over the frame up to the scan end (`full`); the
+# scanner never hands them a bar after `end_ts`. `Close` is float32 on disk,
+# so every series is taken as float64 first. Plain numpy on the trailing
+# slice each one reads: these run per ticker on the whole universe.
+# ============================================================================
+
+def _a64(values) -> np.ndarray:
+    """float64 array; anything non-numeric becomes NaN."""
+    try:
+        return np.asarray(values, dtype=np.float64)
+    except (TypeError, ValueError):
+        return pd.to_numeric(pd.Series(values), errors="coerce").to_numpy(
+            dtype=np.float64)
+
+
+def _finite(a: np.ndarray) -> np.ndarray:
+    return a[np.isfinite(a)]
+
+
+def _hi_lo(high: np.ndarray, low: np.ndarray):
+    """(max High, min Low) skipping unpriced bars, or (nan, nan)."""
+    h, lo = _finite(high), _finite(low)
+    if h.size == 0 or lo.size == 0:
+        return np.nan, np.nan
+    return float(h.max()), float(lo.min())
+
+
+def _range_of(high, low, last) -> float:
+    hi, lo = _hi_lo(high, low)
+    if not (np.isfinite(hi) and np.isfinite(lo) and np.isfinite(last)) or last <= 0:
+        return np.nan
+    return float((hi - lo) / last * 100.0)
+
+
+def range_pct(df: pd.DataFrame, *, lookback: int = 60) -> float:
+    """(highest High - lowest Low) over the last `lookback` bars, as a % of
+    the last Close. How wide the base is: a tight one reads low.
+
+    N/A with fewer than `lookback` bars, or a missing / non-positive last
+    Close. Unpriced highs and lows inside the span are skipped."""
+    lookback = int(lookback)
+    if df is None or lookback < 1 or len(df) < lookback:
+        return np.nan
+    h = _a64(df["High"].iloc[-lookback:])
+    lo = _a64(df["Low"].iloc[-lookback:])
+    last = float(_a64(df["Close"].iloc[-1:])[0])
+    return _range_of(h, lo, last)
+
+
+def range_stair(
+    df: pd.DataFrame, *, short: int = 20, mid: int = 40, long: int = 60,
+) -> tuple:
+    """`range_pct` at three lookbacks and whether they step down toward the
+    present: `(short_pct, mid_pct, long_pct, stair)` with `stair` True when
+    short < mid < long. `stair` is None when any of the three is N/A."""
+    spans = [int(short), int(mid), int(long)]
+    if df is None or len(df) == 0:
+        return np.nan, np.nan, np.nan, None
+    widest = max(spans)
+    h = _a64(df["High"].iloc[-widest:])
+    lo = _a64(df["Low"].iloc[-widest:])
+    last = float(_a64(df["Close"].iloc[-1:])[0])
+    vals = []
+    for n in spans:
+        vals.append(np.nan if n < 1 or len(df) < n
+                    else _range_of(h[-n:], lo[-n:], last))
+    s, m, lng = vals
+    if not (np.isfinite(s) and np.isfinite(m) and np.isfinite(lng)):
+        return s, m, lng, None
+    return s, m, lng, bool(s < m < lng)
+
+
+def base_position(df: pd.DataFrame, *, lookback: int = 60) -> float:
+    """Where the last Close sits in the last `lookback` bars' range, 0-100:
+    (Close - lowest Low) / (highest High - lowest Low) x 100. 100 = at the top
+    of the base. N/A when the range is zero, or with fewer than `lookback`
+    bars."""
+    lookback = int(lookback)
+    if df is None or lookback < 1 or len(df) < lookback:
+        return np.nan
+    hi, lo = _hi_lo(_a64(df["High"].iloc[-lookback:]), _a64(df["Low"].iloc[-lookback:]))
+    last = float(_a64(df["Close"].iloc[-1:])[0])
+    if not (np.isfinite(hi) and np.isfinite(lo) and np.isfinite(last)):
+        return np.nan
+    rng = hi - lo
+    if rng <= 0:
+        return np.nan
+    return float((last - lo) / rng * 100.0)
+
+
+UD_VOL_CAP = 10.0
+
+
+def up_down_volume_ratio(
+    df: pd.DataFrame, *, lookback: int = 50, cap: float = UD_VOL_CAP,
+) -> float:
+    """Volume on up-close sessions / volume on down-close sessions over the
+    last `lookback` sessions, each compared with the session before it (so
+    `lookback + 1` closes are read). Unchanged and unpriced sessions count on
+    neither side. Capped at `cap`, so a span with no down volume is finite;
+    N/A when there is neither up nor down volume."""
+    lookback = int(lookback)
+    if df is None or lookback < 1 or len(df) < lookback + 1:
+        return np.nan
+    c = _a64(df["Close"].iloc[-(lookback + 1):])
+    v = _a64(df["Volume"].iloc[-(lookback + 1):])[1:]
+    with np.errstate(invalid="ignore"):
+        chg = np.diff(c)
+        up = float(np.nansum(v[chg > 0]))
+        down = float(np.nansum(v[chg < 0]))
+    if down <= 0:
+        return float(cap) if up > 0 else np.nan
+    return float(min(up / down, cap))
+
+
+def _bbw_windows(close: np.ndarray, period: int, num_std: float) -> np.ndarray:
+    """Bollinger Band Width of every complete `period`-bar window in `close`
+    — per window the formula `bollinger_band_width` uses for the last one
+    ((Upper - Lower) / Middle, ddof=1), in float64. A window holding an
+    unpriced bar is NaN."""
+    if len(close) < period:
+        return np.empty(0)
+    w = np.lib.stride_tricks.sliding_window_view(close, period)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        mid = w.mean(axis=1)
+        sd = w.std(axis=1, ddof=1)
+        bbw = (2.0 * float(num_std) * sd) / np.where(mid != 0, mid, np.nan)
+    bbw[~np.isfinite(bbw)] = np.nan
+    return bbw
+
+
+def bbw_percentile(
+    df: pd.DataFrame, *, period: int = 20, num_std: float = 2.0, window: int = 126,
+) -> float:
+    """Share of the last `window` bars whose Bollinger Band Width was BELOW
+    the current one, 0-100 — `hv_percentile`'s definition applied to BBW: of
+    the last `window` BBW values (unpriced ones dropped), the last is
+    "current" and the rest are compared with it. Low = the bands are as
+    tight as they have been in the window."""
+    period, window = int(period), int(window)
+    if df is None or period < 2 or window < 2 or len(df) < period + 1:
+        return np.nan
+    close = _a64(df["Close"].iloc[-(window + period - 1):])
+    tail = _finite(_bbw_windows(close, period, num_std))
+    if tail.size < 2:
+        return np.nan
+    current, prior = tail[-1], tail[:-1]
+    # Below by more than float noise: two windows holding the same prices in
+    # a different order are an exact tie, but their computed widths can
+    # differ in the last bit (a sub-penny name trading at a dozen prices
+    # did, on the 2026-11-06 store). A tie is not "below".
+    below = prior < current - _BBW_TIE_REL * abs(current)
+    return float(below.sum() / prior.size * 100.0)
+
+
+_BBW_TIE_REL = 1e-9
+
+
+# ADX reads a bounded span: the last 22n bars (2n to form, 20n of warm-up),
+# Wilder-seeded at the span's start — the same window whatever history depth
+# a store holds, so a value is reproducible across stores and in a backtest.
+# Wilder smoothing forgets its seed at (1 - 1/n) per bar, so on a TRADED name
+# this equals a full-history ADX to well under 1e-6 (measured 2026-11-15).
+# On an untraded one — long runs of bars with no range, ~1% of the universe,
+# nearly all zero-volume OTC names — numerator and denominator decay together
+# and a full-history ADX keeps a memory of trading from before the span; this
+# reads the span itself, and a span with no range at all reads 0 (no trend).
+ADX_WARMUP_PERIODS = 20
+
+
+def adx_span(period: int) -> int:
+    """Bars `adx` reads for one value (its trailing reach)."""
+    return int(period) * (2 + ADX_WARMUP_PERIODS)
+
+
+def _wilder(values: np.ndarray, n: int) -> np.ndarray:
+    """Wilder's smoothed average: the first value is the mean of the first
+    `n`, then y = y_prev + (x - y_prev) / n. Length len(values) - n + 1.
+
+    Closed form of that recursion, y_t = a^t (y_0 + (1/n) sum_k x_k a^-k)
+    with a = 1 - 1/n, so it runs in numpy rather than a Python loop. The
+    span `adx` reads (at most 22n values) keeps a^-k under ~1e13, far inside
+    float64."""
+    a = 1.0 - 1.0 / n
+    seeded = np.concatenate(([values[:n].mean()], values[n:]))
+    k = np.arange(len(seeded), dtype=np.float64)
+    scale = a ** -k
+    acc = np.cumsum(seeded * scale / n)
+    acc = acc - acc[0]                         # the seed enters with weight 1
+    return (seeded[0] + acc) / scale
+
+
+def adx(df: pd.DataFrame, *, period: int = 14) -> float:
+    """Wilder's Average Directional Index, 0-100: trend STRENGTH, either
+    direction. Low (under ~20) = no trend, the condition a base forms in.
+
+    +DM / -DM / TR are Wilder-smoothed, DI = 100 x DM / TR, DX = 100 x
+    |+DI - -DI| / (+DI + -DI), and ADX is DX Wilder-smoothed again, over the
+    last `adx_span(period)` bars (see ADX_WARMUP_PERIODS). A stretch with no
+    range at all (TR 0, or both DIs 0) reads DX 0. Unpriced bars are dropped
+    first so a hole cannot poison the recursion. N/A with fewer than
+    2 x period priced bars."""
+    n = int(period)
+    if df is None or n < 2 or len(df) < 2 * n:
+        return np.nan
+    span = adx_span(n)
+    h = _a64(df["High"].iloc[-span:])
+    lo = _a64(df["Low"].iloc[-span:])
+    c = _a64(df["Close"].iloc[-span:])
+    ok = np.isfinite(h) & np.isfinite(lo) & np.isfinite(c)
+    h, lo, c = h[ok], lo[ok], c[ok]
+    if len(c) < 2 * n:
+        return np.nan
+    up = h[1:] - h[:-1]
+    down = lo[:-1] - lo[1:]
+    plus_dm = np.where((up > down) & (up > 0), up, 0.0)
+    minus_dm = np.where((down > up) & (down > 0), down, 0.0)
+    tr = np.maximum(h[1:] - lo[1:],
+                    np.maximum(np.abs(h[1:] - c[:-1]), np.abs(lo[1:] - c[:-1])))
+    atr = _wilder(tr, n)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        pdi = np.where(atr > 0, 100.0 * _wilder(plus_dm, n) / atr, 0.0)
+        mdi = np.where(atr > 0, 100.0 * _wilder(minus_dm, n) / atr, 0.0)
+        tot = pdi + mdi
+        dx = np.where(tot > 0, 100.0 * np.abs(pdi - mdi) / tot, 0.0)
+    if len(dx) < n:
+        return np.nan
+    return float(_wilder(dx, n)[-1])
+
+
+def rs_line_pct_below_high(
+    stock_df: pd.DataFrame, bench_df: pd.DataFrame, *, window: int = 252,
+) -> float:
+    """How far the RS line (Close / benchmark Close) sits below its own high
+    over the last `window` bars, in % (0 = at a new high).
+
+    The benchmark is matched by DATE to the stock's bars, never by position,
+    so a halted or late-listed stock cannot pair a stale close with a fresh
+    one; a session missing on either side is skipped. N/A with fewer than
+    `window` bars, or fewer than two sessions both priced."""
+    window = int(window)
+    if (stock_df is None or bench_df is None or window < 2
+            or len(stock_df) < window or bench_df.empty):
+        return np.nan
+    s_close = stock_df["Close"].iloc[-window:]
+    b_close = bench_df["Close"]
+    if b_close.index.is_unique:
+        b = _a64(b_close.reindex(s_close.index))
+    else:                                      # defensive: join like Beta does
+        b = _a64(pd.concat([s_close.rename("s"), b_close.rename("b")],
+                           axis=1, join="inner")["b"].reindex(s_close.index))
+    s = _a64(s_close)
+    ok = np.isfinite(s) & np.isfinite(b) & (s > 0) & (b > 0)
+    if ok.sum() < 2:
+        return np.nan
+    line = s[ok] / b[ok]
+    high = float(line.max())
+    if not np.isfinite(high) or high <= 0:
+        return np.nan
+    return float((high - float(line[-1])) / high * 100.0)
+
+
+ER_REACTION_MODES = ("last", "worst", "average")
+# Calendar days of bars kept before the oldest report a reaction may measure;
+# a report with no priced session in that margin is retried on every bar.
+_ER_MARGIN_DAYS = 60
+
+
+def earnings_reaction_one(
+    df: pd.DataFrame, report_date, report_time, *, sessions: int = 3,
+):
+    """One report's price reaction, in %.
+
+    Before the open (`report_time` "Open"): pre-report close = the last
+    session BEFORE the report date, day 1 = the first session on or after it.
+    Otherwise ("Close", "Market", "Unknown"): pre-report close = the last
+    session on or before the report date, day 1 = the next session. Reaction
+    = Close on day `sessions` / pre-report close - 1; if fewer sessions have
+    completed in `df` (it ends at the scan end), it is measured to the last
+    one. Unpriced bars are skipped.
+
+    Returns `(pct, sessions_measured)`; `("pending", 0)` when day 1 has not
+    closed yet; None when there is no pre-report close."""
+    return _reaction_on_closes(_priced_closes(df), report_date, report_time,
+                               sessions)
+
+
+def _priced_closes(df: pd.DataFrame, since=None) -> pd.Series:
+    close = df["Close"] if since is None else df["Close"].loc[since:]
+    vals = _a64(close)
+    keep = np.isfinite(vals) & (vals > 0)
+    return pd.Series(vals[keep], index=close.index[keep])
+
+
+def _reaction_on_closes(close: pd.Series, report_date, report_time, sessions):
+    if close.empty:
+        return None
+    rd = pd.Timestamp(report_date).normalize()
+    idx = close.index
+    if str(report_time or "").strip().lower() == "open":
+        pre_pos = int(idx.searchsorted(rd, side="left")) - 1
+    else:
+        pre_pos = int(idx.searchsorted(rd, side="right")) - 1
+    if pre_pos < 0:
+        return None
+    completed = len(close) - (pre_pos + 1)
+    if completed <= 0:
+        return ("pending", 0)
+    k = min(int(sessions), completed)
+    vals = close.to_numpy()
+    pct = (float(vals[pre_pos + k]) / float(vals[pre_pos]) - 1.0) * 100.0
+    return (pct, k)
+
+
+def _pick_reactions(close, reports, sessions, n):
+    picked = []
+    for rd, rt in reports:
+        res = _reaction_on_closes(close, rd, rt, sessions)
+        if res is None or res[0] == "pending":
+            continue
+        picked.append((pd.Timestamp(rd).normalize(), float(res[0]), int(res[1])))
+        if len(picked) >= int(n):
+            break
+    return picked
+
+
+def earnings_reaction(
+    df: pd.DataFrame, reports, *, sessions: int = 3, mode: str = "last", n: int = 4,
+) -> dict:
+    """The earnings-reaction value over `reports` — `(report_date,
+    report_time)` pairs, NEWEST FIRST, already limited to real announcements
+    on or before the scan end.
+
+    last     the newest report's reaction; N/A while its first session is
+             still to close (owner decision, v9.0.0)
+    worst    the lowest of the last `n` reports that have a reaction
+    average  their mean
+
+    Returns {"value", "dates" (reports used, newest first), "sessions"
+    (measured for the newest one used), "time" (its report time, Last mode),
+    "pending" (the pending report's date, or None)}."""
+    out = {"value": np.nan, "dates": [], "sessions": 0, "pending": None,
+           "time": None}
+    if df is None or df.empty:
+        return out
+    reports = list(reports)
+    if not reports:
+        return out
+    if mode not in ER_REACTION_MODES:
+        mode = "last"
+    margin = pd.Timedelta(days=_ER_MARGIN_DAYS)
+    if mode == "last":
+        rd, rt = reports[0]
+        close = _priced_closes(df, pd.Timestamp(rd).normalize() - margin)
+        res = _reaction_on_closes(close, rd, rt, sessions)
+        if res is None and len(close) < len(df):
+            res = _reaction_on_closes(_priced_closes(df), rd, rt, sessions)
+        if res is None:
+            return out
+        if res[0] == "pending":
+            out["pending"] = pd.Timestamp(rd).normalize()
+            out["time"] = rt
+            return out
+        out.update(value=float(res[0]), dates=[pd.Timestamp(rd).normalize()],
+                   sessions=int(res[1]), time=rt)
+        return out
+    # Only the newest n + 1 reports can be picked (at most one is pending), so
+    # the closes start a margin before the oldest of them; a short pick on a
+    # trimmed series is retried on every bar, so trimming never changes it.
+    oldest = pd.Timestamp(reports[min(len(reports), int(n) + 1) - 1][0]).normalize()
+    close = _priced_closes(df, oldest - margin)
+    picked = _pick_reactions(close, reports, sessions, n)
+    if len(picked) < int(n) and len(close) < len(df):
+        picked = _pick_reactions(_priced_closes(df), reports, sessions, n)
+    if not picked:
+        return out
+    vals = [p[1] for p in picked]
+    out.update(value=float(min(vals) if mode == "worst" else np.mean(vals)),
+               dates=[p[0] for p in picked], sessions=picked[0][2])
+    return out

@@ -1744,7 +1744,43 @@ def cell_tooltip(key: str, row_data):
     if key == "days_until_er":
         date = _tip_date(row_data.get("_next_er_date"))
         return f"Next earnings report {date}" if date else None
+    if key == "er_reaction":
+        return _er_reaction_tooltip(row_data)
+    if key == "rs_line_high":
+        bench = row_data.get("_rs_line_bench")
+        return f"RS line vs {bench}" if bench else None
     return None
+
+
+_ER_TIME_WORDS = {"open": "before the open", "close": "after the close",
+                  "market": "during market hours", "unknown": "time unknown"}
+
+
+def _er_reaction_tooltip(row_data):
+    """v9.0.0: which report(s) an Earnings Reaction cell measured."""
+    basis = row_data.get("_er_reaction_basis")
+    mode, n, sessions = basis if isinstance(basis, (tuple, list)) and len(basis) == 3 \
+        else ("last", 4, 3)
+    pending = row_data.get("_er_reaction_pending")
+    when = _ER_TIME_WORDS.get(str(row_data.get("_er_reaction_time") or "").lower())
+    if pending:
+        return (f"Report {pending}" + (f" {when}" if when else "")
+                + " · its first session has not closed yet")
+    dates = row_data.get("_er_reaction_dates")
+    if hasattr(dates, "tolist"):          # a numpy array after a frame round trip
+        dates = dates.tolist()
+    if not dates:
+        return None
+    measured = row_data.get("_er_reaction_sessions")
+    if mode == "last":
+        tip = f"Report {dates[0]}" + (f" {when}" if when else "")
+        if measured is not None and int(measured) < int(sessions):
+            return tip + f" · {measured} of {sessions} sessions so far"
+        return tip + f" · {sessions} session(s)"
+    word = "Worst" if mode == "worst" else "Average"
+    span = dates[0] if len(dates) == 1 else f"{dates[-1]} → {dates[0]}"
+    return (f"{word} of the last {len(dates)} report(s) ({span}) · "
+            f"{sessions} session(s) each")
 
 
 def _build_dynamic_columns(

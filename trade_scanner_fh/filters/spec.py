@@ -177,7 +177,8 @@ class Check:
     missing (column absent from the frame):
       "raise"  plain `df[col]` -> KeyError -> `run_scan` skips the stage
                (v8.2.0's behaviour for most single-column stages)
-      "fail"   every row fails (fail closed)
+      "fail"   every row fails (fail closed); with `numeric` the v9.0.0
+               families use it for "ge", "le" and "range" alike
     numeric: coerce the column with `pd.to_numeric(errors="coerce")` first.
     nan_passes: also pass rows whose value is NaN (RS Sector).
     flag: generate the display-only mirror (False for Min Price).
@@ -211,6 +212,16 @@ class Check:
             return mask
         if self.op == "range":
             return lambda df, p=p, c=col: (df[c] >= getattr(p, lo)) & (df[c] <= getattr(p, hi))
+        if self.missing == "fail" and self.numeric and self.op == "le":
+            # v9.0.0: the fail-closed numeric MAX shape (new families only;
+            # no v8.2.0 family used it). NaN fails, like the MIN shape below.
+            m = getattr(p, hi)
+
+            def mask(df, c=col, m=m):
+                if c not in df.columns:
+                    return pd.Series([False] * len(df), index=df.index)
+                return pd.to_numeric(df[c], errors="coerce") <= m
+            return mask
         if self.missing == "fail" and self.numeric:
             m = getattr(p, lo)
 

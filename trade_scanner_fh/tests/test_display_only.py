@@ -233,6 +233,10 @@ def test_display_only_checkbox_added_to_filter_rows(panel):
         # GENERATED from finviz_snapshot's field list rather than written out
         # here - a hand-kept inventory of 82 generated rows would rot.
         "beta_calc",
+        # v9.0.0 Phase 3: base structure, trend strength, volume balance,
+        # RS line, earnings reaction.
+        "range_pct", "range_stair", "base_pos", "bbw_pct", "adx", "ud_vol",
+        "rs_line_high", "er_reaction",
     }
     actual_supported = {
         k for k, row in panel.rows.items() if row.display_only is not None

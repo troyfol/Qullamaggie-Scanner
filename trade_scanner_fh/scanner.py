@@ -25,7 +25,7 @@ import pandas as pd
 from . import config, indicators
 from .data_engine import load_ohlcv
 from .filters import registry as _reg
-from .filters.spec import NEEDS_DATES, NEEDS_SECTOR, ComputeContext
+from .filters.spec import NEEDS_BENCHMARKS, NEEDS_DATES, NEEDS_SECTOR, ComputeContext
 
 log = logging.getLogger("scanner.scan")
 
@@ -1129,11 +1129,11 @@ def _needs_benchmarks(params: ScanParams) -> bool:
     * An RS row in Display Only mode (with no RS filter enabled) never got
       its column either.
     """
-    return any(
-        getattr(params, f"{prefix}_enabled", False)
-        or getattr(params, f"{prefix}_display_only", False)
-        for prefix in ("rs_market", "rs_nasdaq", "rs_sector", "beta_calc")
-    )
+    # v9.0.0: from the registry's declared needs (`NEEDS_BENCHMARKS`), so a
+    # new family that reads a benchmark gets it by declaring so. On v8.2.0's
+    # families this is exactly the old list: RS S&P / NASDAQ / Sector and
+    # Beta (calc).
+    return _needs([params], NEEDS_BENCHMARKS)
 
 
 def _apply_finviz_display_only_fails(df: pd.DataFrame,

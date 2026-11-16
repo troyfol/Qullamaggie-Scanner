@@ -4,6 +4,7 @@ the computed Beta."""
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 
 from .. import indicators
 from .spec import (
@@ -363,5 +364,170 @@ BETA_CALC = FilterSpec(
     score=None,
 )
 
+# ── Base structure (v9.0.0) ──────────────────────────────────────────────
+# Off by default; NaN fails the filter (fail closed) and shows N/A, not red,
+# in Display Only — the v7 families' convention.
+
+def _pct1(x) -> str:
+    return f"{x:.1f}%"
+
+
+RANGE_PCT = FilterSpec(
+    key="range_pct", prefix="range_pct", label="Range % (base width)",
+    section=CONTRACTION, group=GROUP,
+    params=(
+        Param("lookback", "Days", "int", 60, field="range_pct_lookback", read=int,
+              min=2, max=504),
+        Param("max_pct", "Max %", "float", 20.0, field="range_pct_max",
+              min=0.0, max=500.0, step=1.0),
+    ),
+    columns=(Column(
+        "range_pct", "Range%", _pct1,
+        tooltip="Range %: (highest High - lowest Low) over the last N bars, "
+                "as a % of the last Close. How wide the base is — lower is "
+                "tighter."),),
+    checks=(Check("range_pct", "le",
+                  lambda p: f"Range% ({p.range_pct_lookback}d) <= {p.range_pct_max:g}%",
+                  hi="range_pct_max", missing="fail", numeric=True),),
+    compute=lambda ctx: ctx.row.__setitem__(
+        "range_pct", indicators.range_pct(
+            ctx.full, lookback=ctx.params.range_pct_lookback)),
+    needs=frozenset({NEEDS_FULL}), trailing=lambda p: p.range_pct_lookback,
+    score=LOWER,
+)
+
+
+def _stair_compute(ctx):
+    p, row = ctx.params, ctx.row
+    s, m, lng, stair = indicators.range_stair(
+        ctx.full, short=p.range_stair_short_days, mid=p.range_stair_mid_days,
+        long=p.range_stair_long_days)
+    row["range_stair_short_pct"] = s
+    row["range_stair_mid_pct"] = m
+    row["range_stair_long_pct"] = lng
+    row["range_stair"] = stair          # True / False / None (N/A)
+
+
+def _stair_stage(params, bctx):
+    """Passes when the ranges step down (short < mid < long) AND the short
+    range is at most the Max. Fails closed: N/A, or the columns missing."""
+    if not RANGE_STAIR.is_filtering(params):
+        return []
+    mx = params.range_stair_max_short
+
+    def mask(df, mx=mx):
+        if "range_stair" not in df.columns or "range_stair_short_pct" not in df.columns:
+            return pd.Series([False] * len(df), index=df.index)
+        short = pd.to_numeric(df["range_stair_short_pct"], errors="coerce")
+        return df["range_stair"].eq(True) & (short <= mx)
+    return [(f"Range Stair {params.range_stair_short_days}/"
+             f"{params.range_stair_mid_days}/{params.range_stair_long_days}"
+             f" (short <= {mx:g}%)", mask)]
+
+
+def _stair_flag(params, row, fails):
+    """Display Only mirror of `_stair_stage`. The Stair cell carries the
+    family's verdict — red exactly when the filter would drop the row — and
+    the short range is also red when it is the reason (over the Max). N/A
+    stays N/A."""
+    if not params.range_stair_display_only:
+        return
+    stair = row.get("range_stair")
+    if stair is None or (isinstance(stair, float) and pd.isna(stair)):
+        return
+    short = row.get("range_stair_short_pct")
+    short_known = short is not None and not pd.isna(short)
+    over = short_known and float(short) > params.range_stair_max_short
+    if not (stair == True and short_known and not over):  # noqa: E712 - as the stage's .eq(True)
+        fails["range_stair"] = True
+    if over:
+        fails["range_stair_short_pct"] = True
+
+
+_STAIR_TIP = ("Range Stair: the base's range % over the {} lookback. Passes "
+              "when short < mid < long (the ranges contract toward today) and "
+              "the short range is at most the Max.")
+
+RANGE_STAIR = FilterSpec(
+    key="range_stair", prefix="range_stair", label="Range Stair (contracting)",
+    section=CONTRACTION, group=GROUP,
+    params=(
+        Param("short", "Short", "int", 20, field="range_stair_short_days", read=int,
+              min=2, max=504),
+        Param("mid", "Mid", "int", 40, field="range_stair_mid_days", read=int,
+              min=2, max=504),
+        Param("long", "Long", "int", 60, field="range_stair_long_days", read=int,
+              min=2, max=504),
+        Param("max_short", "Max short %", "float", 12.0, field="range_stair_max_short",
+              min=0.0, max=500.0, step=1.0),
+    ),
+    columns=(
+        Column("range_stair_short_pct", "Stair S%", _pct1, tooltip=_STAIR_TIP.format("short")),
+        Column("range_stair_mid_pct", "Stair M%", _pct1, tooltip=_STAIR_TIP.format("mid")),
+        Column("range_stair_long_pct", "Stair L%", _pct1, tooltip=_STAIR_TIP.format("long")),
+        Column("range_stair", "Stair", lambda x: "Yes" if x else "No",
+               tooltip="Range Stair: Yes when the short, mid and long ranges "
+                       "step down toward today (short < mid < long)."),
+    ),
+    stage_hook=_stair_stage, flag_hook=_stair_flag, compute=_stair_compute,
+    needs=frozenset({NEEDS_FULL}),
+    trailing=lambda p: max(p.range_stair_short_days, p.range_stair_mid_days,
+                           p.range_stair_long_days),
+    score=None,
+)
+
+BASE_POS = FilterSpec(
+    key="base_pos", prefix="base_pos", label="Position in Base (0-100)",
+    section=CONTRACTION, group=GROUP,
+    params=(
+        Param("lookback", "Days", "int", 60, field="base_pos_lookback", read=int,
+              min=2, max=504),
+        Param("min_pct", "Min %", "float", 60.0, field="base_pos_min",
+              min=0.0, max=100.0, step=5.0),
+    ),
+    columns=(Column(
+        "base_pos", "Base Pos%", lambda x: f"{x:.0f}%",
+        tooltip="Position in Base: where the last Close sits in the last N "
+                "bars' High-Low range, 0-100. 100 = at the top of the base. "
+                "N/A when the range is zero."),),
+    checks=(Check("base_pos", "ge",
+                  lambda p: f"Base Pos ({p.base_pos_lookback}d) >= {p.base_pos_min:g}%",
+                  lo="base_pos_min", missing="fail", numeric=True),),
+    compute=lambda ctx: ctx.row.__setitem__(
+        "base_pos", indicators.base_position(
+            ctx.full, lookback=ctx.params.base_pos_lookback)),
+    needs=frozenset({NEEDS_FULL}), trailing=lambda p: p.base_pos_lookback,
+    score=HIGHER,
+)
+
+BBW_PCT = FilterSpec(
+    key="bbw_pct", prefix="bbw_pct", label="BBW Percentile (0-100)",
+    section=CONTRACTION, group=GROUP,
+    params=(
+        Param("period", "Period", "int", 20, field="bbw_pct_period", read=int,
+              min=2, max=200),
+        Param("num_std", "Std", "float", 2.0, field="bbw_pct_num_std",
+              min=0.1, max=5.0, step=0.1),
+        Param("window", "Window", "int", 126, field="bbw_pct_window", read=int,
+              min=20, max=1260),
+        Param("max_pct", "Max", "float", 20.0, field="bbw_pct_max",
+              min=0.0, max=100.0, step=5.0),
+    ),
+    columns=(Column(
+        "bbw_pct", "BBW Pctile", lambda x: f"{x:.0f}",
+        tooltip="BBW Percentile: share of the window's days whose Bollinger "
+                "Band Width was below today's, 0-100 (as HV Percentile does "
+                "for HV). Low = the bands are as tight as they have been."),),
+    checks=(Check("bbw_pct", "le",
+                  lambda p: f"BBW Pctile ({p.bbw_pct_window}d) <= {p.bbw_pct_max:g}",
+                  hi="bbw_pct_max", missing="fail", numeric=True),),
+    compute=lambda ctx: ctx.row.__setitem__(
+        "bbw_pct", indicators.bbw_percentile(
+            ctx.full, period=ctx.params.bbw_pct_period,
+            num_std=ctx.params.bbw_pct_num_std, window=ctx.params.bbw_pct_window)),
+    needs=frozenset({NEEDS_FULL}),
+    trailing=lambda p: p.bbw_pct_window + p.bbw_pct_period, score=LOWER,
+)
+
 SPECS = (ADR, ADR_DOLLAR, ATR, BBW, ATR_RATIO, HV, YZ, ATR_PCT, HV_RANK, HV_PCT,
-         PRICE_ZSCORE, BETA_CALC)
+         PRICE_ZSCORE, BETA_CALC, RANGE_PCT, RANGE_STAIR, BASE_POS, BBW_PCT)

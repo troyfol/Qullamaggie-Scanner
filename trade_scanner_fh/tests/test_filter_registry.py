@@ -210,6 +210,8 @@ def _probe_columns(spec, p) -> list:
         return ["days_since_er"]
     if spec.key in ("days_until_er", "days_until_er_max"):
         return ["days_until_er"]
+    if spec.key == "range_stair":        # v9.0.0: verdict + short range
+        return ["range_stair", "range_stair_short_pct"]
     if spec.stage_hook is not None:      # current-quarter families
         return [spec.key]
     return [c.col(p) for c in spec.checks]
@@ -232,6 +234,10 @@ def test_stage_and_display_flag_agree_on_every_value(spec):
         for c in cols:
             if spec.key in ("sma1", "sma2"):
                 row[c] = rng.choice([50.0, 99.9, 100.0, 100.1, 150.0])
+            elif c == "range_stair":
+                row[c] = rng.choice([True, False])
+            elif c == "range_stair_short_pct":
+                row[c] = pf.range_stair_max_short + rng.choice([-10.0, -0.01, 0.0, 0.01, 10.0])
             else:
                 base = [getattr(pf, f) for f in
                         {chk.lo for chk in spec.checks if chk.lo}
@@ -318,6 +324,9 @@ def test_funnel_order_matches_v820_with_every_family_filtering():
         "Surprise Rev $", "Surprise Rev %", "YoY EPS %", "YoY Rev %",
         "Consec YoY EPS Growth", "Consec YoY Rev Growth", "Accel EPS Surp",
         "Accel Rev Surp", "Accel YoY EPS", "Accel YoY Rev",
+        # v9.0.0 Phase 3: after every v8.2.0 stage (before Period Avg / Max)
+        "ADX(", "Range% (", "Range Stair ", "Base Pos (", "BBW Pctile (",
+        "U/D Vol (", "RS Line within", "ER Reaction (",
     ]
     assert len(names) == len(expect_prefixes), names
     for got, want in zip(names, expect_prefixes):

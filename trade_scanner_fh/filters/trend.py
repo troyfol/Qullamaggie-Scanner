@@ -236,4 +236,32 @@ SURGE = FilterSpec(
     needs=frozenset({NEEDS_WINDOW}), score=HIGHER,
 )
 
-SPECS = (SMA1, SMA2, STI, DIST_HIGH, PCT_GAIN, TOP_PCT, SURGE)
+# ── ADX (v9.0.0) ─────────────────────────────────────────────────────────
+# Trend STRENGTH, either direction; the default band (0-20) selects names
+# with no trend, the state a base forms in. Fails closed like the v7 rows.
+
+ADX = FilterSpec(
+    key="adx", prefix="adx", label="ADX (trend strength)", section=TREND,
+    group=GROUP,
+    params=(
+        Param("period", "Period", "int", 14, field="adx_period", read=int,
+              min=2, max=100),
+        Param("min_adx", "Min", "float", 0.0, field="adx_min",
+              min=0.0, max=100.0, step=1.0),
+        Param("max_adx", "Max", "float", 20.0, field="adx_max",
+              min=0.0, max=100.0, step=1.0),
+    ),
+    columns=(Column(
+        "adx", "ADX", lambda x: f"{x:.1f}",
+        tooltip="ADX: Wilder's Average Directional Index, 0-100 — how strong "
+                "the trend is, up or down. Under ~20 = no trend."),),
+    checks=(Check("adx", "range",
+                  lambda p: f"ADX({p.adx_period}) {p.adx_min:g} to {p.adx_max:g}",
+                  lo="adx_min", hi="adx_max", missing="fail", numeric=True),),
+    compute=lambda ctx: ctx.row.__setitem__(
+        "adx", indicators.adx(ctx.full, period=ctx.params.adx_period)),
+    needs=frozenset({NEEDS_FULL}),
+    trailing=lambda p: indicators.adx_span(p.adx_period), score=None,
+)
+
+SPECS = (SMA1, SMA2, STI, DIST_HIGH, PCT_GAIN, TOP_PCT, SURGE, ADX)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .. import indicators
 from .spec import (
-    HIGHER, NEEDS_BENCHMARKS, NEEDS_FULL, NEEDS_SECTOR, NEEDS_WINDOW, Check, Column,
+    HIGHER, LOWER, NEEDS_BENCHMARKS, NEEDS_FULL, NEEDS_SECTOR, NEEDS_WINDOW, Check, Column,
     FilterSpec, Param,
 )
 
@@ -116,4 +116,59 @@ RS_SECTOR = FilterSpec(
     score=HIGHER,
 )
 
-SPECS = (RS_MARKET, RS_NASDAQ, RS_SECTOR)
+# ── RS line near its high (v9.0.0) ───────────────────────────────────────
+
+RS_LINE_BENCHMARKS = (("spy", "S&P 500 (SPY)"), ("oneq", "Nasdaq (ONEQ)"),
+                      ("sector", "Sector ETF"))
+_RS_LINE_TICKER = {"spy": "SPY", "oneq": "ONEQ"}
+
+
+def rs_line_benchmark_ticker(choice: str, symbol: str, sector_lookup) -> "str | None":
+    """The benchmark ticker a row measures against, or None (no sector ETF
+    for this ticker)."""
+    if choice == "sector":
+        return (sector_lookup or {}).get(symbol) or None
+    return _RS_LINE_TICKER.get(choice, "SPY")
+
+
+def _rs_line_compute(ctx):
+    p = ctx.params
+    ticker = rs_line_benchmark_ticker(p.rs_line_high_benchmark, ctx.symbol,
+                                      ctx.sector_lookup)
+    bench = (ctx.benchmarks or {}).get(ticker) if ticker else None
+    ctx.row["rs_line_high"] = (
+        indicators.rs_line_pct_below_high(ctx.full, bench, window=p.rs_line_high_window)
+        if bench is not None else float("nan"))
+    if bench is not None:
+        ctx.row["_rs_line_bench"] = ticker       # cell tooltip
+
+
+RS_LINE_HIGH = FilterSpec(
+    key="rs_line_high", prefix="rs_line_high", label="RS Line near High",
+    section=SECTION, group=GROUP,
+    params=(
+        Param("benchmark", "Vs", "combo", "spy", field="rs_line_high_benchmark",
+              read=lambda v: v or "spy", width=130, choices=RS_LINE_BENCHMARKS),
+        Param("window", "Window", "int", 252, field="rs_line_high_window", read=int,
+              min=20, max=1260),
+        Param("max_pct", "Within %", "float", 10.0, field="rs_line_high_max",
+              min=0.0, max=100.0, step=0.5),
+    ),
+    columns=(Column(
+        "rs_line_high", "RS Line Off Hi%", lambda x: f"{x:.1f}%",
+        tooltip="RS Line near High: how far the RS line (Close / benchmark "
+                "Close, matched by date) is below its own high over the "
+                "window, in %. 0 = the RS line is at a new high."),),
+    checks=(Check("rs_line_high", "le",
+                  lambda p: (f"RS Line within {p.rs_line_high_max:g}% of its "
+                             f"{p.rs_line_high_window}d high "
+                             f"[{dict(RS_LINE_BENCHMARKS)[p.rs_line_high_benchmark]}]"
+                             if p.rs_line_high_benchmark in dict(RS_LINE_BENCHMARKS)
+                             else f"RS Line within {p.rs_line_high_max:g}% of high"),
+                  hi="rs_line_high_max", missing="fail", numeric=True),),
+    compute=_rs_line_compute,
+    needs=frozenset({NEEDS_FULL, NEEDS_BENCHMARKS, NEEDS_SECTOR}),
+    trailing=lambda p: p.rs_line_high_window, score=LOWER,
+)
+
+SPECS = (RS_MARKET, RS_NASDAQ, RS_SECTOR, RS_LINE_HIGH)

@@ -104,4 +104,30 @@ RVOL = FilterSpec(
     trailing=lambda p: p.rvol_lookback + 1, trailing_when_live=False, score=HIGHER,
 )
 
-SPECS = (VOL_DRYUP, MIN_PRICE, AVG_VOL, DOLLAR_VOL, RVOL)
+# ── Up / down volume (v9.0.0) ────────────────────────────────────────────
+
+UD_VOL = FilterSpec(
+    key="ud_vol", prefix="ud_vol", label="Up / Down Volume Ratio",
+    section=SECTION, group=GROUP,
+    params=(
+        Param("lookback", "Days", "int", 50, field="ud_vol_lookback", read=int,
+              min=2, max=504),
+        Param("min_ratio", "Min", "float", 1.2, field="ud_vol_min",
+              min=0.0, max=indicators.UD_VOL_CAP, step=0.05),
+    ),
+    columns=(Column(
+        "ud_vol", "U/D Vol", lambda x: f"{x:.2f}",
+        tooltip="Up / Down Volume: volume on up-close days divided by volume "
+                f"on down-close days over the last N sessions. Above 1 = "
+                f"accumulation. Capped at {indicators.UD_VOL_CAP:g}."),),
+    checks=(Check("ud_vol", "ge",
+                  lambda p: f"U/D Vol ({p.ud_vol_lookback}d) >= {p.ud_vol_min:g}",
+                  lo="ud_vol_min", missing="fail", numeric=True),),
+    compute=lambda ctx: ctx.row.__setitem__(
+        "ud_vol", indicators.up_down_volume_ratio(
+            ctx.full, lookback=ctx.params.ud_vol_lookback)),
+    needs=frozenset({NEEDS_FULL}), trailing=lambda p: p.ud_vol_lookback + 1,
+    score=HIGHER,
+)
+
+SPECS = (VOL_DRYUP, MIN_PRICE, AVG_VOL, DOLLAR_VOL, RVOL, UD_VOL)

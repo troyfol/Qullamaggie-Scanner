@@ -189,7 +189,12 @@ def test_quarter_dates_ticked_alone_still_hides_q1_too(window):
 
 def test_every_v_column_has_a_header_tooltip_and_nothing_else_does():
     v_keys = {k for _h, k, _f in W.RESULT_COLUMNS if k.endswith("_vals")}
-    assert v_keys == set(W.HEADER_TOOLTIPS)
+    # v9.0.0: every new family's columns carry one too (brief section 8.1).
+    from trade_scanner_fh.filters import registry as R
+    v9 = {c.key for k in ("adx", "range_pct", "range_stair", "base_pos", "bbw_pct",
+                          "ud_vol", "rs_line_high", "er_reaction")
+          for c in R.get(k).columns}
+    assert v_keys | v9 == set(W.HEADER_TOOLTIPS)
     tip = W.header_tooltip("accel_rev_surp_vals")
     assert "Revenue surprise %" in tip and "oldest" in tip and "newest" in tip
     assert "Step pp" in tip
