@@ -131,7 +131,10 @@ def test_days_since_and_until_carry_their_dates_for_the_tooltip_only(
 # ======================================================================
 
 def test_one_dates_tick_per_non_beats_filter_all_hidden_by_default():
-    assert set(W.DEFAULT_HIDDEN_EARNINGS_TYPES) == DATE_TYPES
+    # v9.0.0 (Phase 4.5): the analyst-estimate types are hidden by default too.
+    assert set(W.DEFAULT_HIDDEN_EARNINGS_TYPES) == DATE_TYPES | {
+        "q_estimated_eps", "q_estimated_rev", "curr_estimated_eps",
+        "curr_estimated_rev"}
     labels = W.EARNINGS_COLUMN_TYPE_LABELS
     assert labels["dates_accel_eps_surp"] == "Accel EPS Surp Dates"
     assert labels["dates_last_report"] == "Last Report Date"
@@ -182,7 +185,8 @@ def test_default_hiding_removes_only_the_new_date_columns():
              "consec_eps_growth_end_date", "accel_eps_yoy_start_date",
              "accel_eps_yoy_end_date"}
     assert dates <= set(full)
-    assert shown == [k for k in full if k not in dates]
+    # v9.0.0: the Q-X blocks also carry the (default-hidden) estimates.
+    assert shown == [k for k in full if k not in dates and "estimated" not in k]
     assert "q1_report_date_eps" in shown, "beats' Q-X Dates stay visible"
 
 
@@ -244,7 +248,9 @@ def test_a_fresh_window_hides_every_new_date_column(window):
     assert menu["Accel YoY EPS Dates"] is True
     assert menu["Last Report Date"] is True
     assert menu["Q-X Date (EPS)"] is False
-    assert window.btn_hide_col_types.text() == "Hide Q Columns (3) ▾"
+    # v9.0.0: + the Q-X Est EPS type, hidden by default.
+    assert menu["Q-X Est EPS"] is True
+    assert window.btn_hide_col_types.text() == "Hide Q Columns (4) ▾"
 
 
 def test_unticking_shows_them_and_presets_remember(window, tmp_parquets):

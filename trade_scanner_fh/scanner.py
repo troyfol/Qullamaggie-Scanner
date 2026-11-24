@@ -433,12 +433,15 @@ _Q_BLOCK_FIELDS: dict = {
             ("reported_eps", "reported_eps"),
             ("surprise_eps_dollar", "surprise_eps"),
             ("surprise_eps_pct", "surprise_eps_pct"),
-            ("yoy_eps_pct", "yoy_eps_pct")),
+            ("yoy_eps_pct", "yoy_eps_pct"),
+            # v9.0.0 (Phase 4.5): hidden by default (Hide Q Columns).
+            ("estimated_eps", "estimated_eps")),
     "rev": (("report_date_rev", "report_date"),
             ("reported_rev", "reported_rev"),
             ("surprise_rev_dollar", "surprise_rev"),
             ("surprise_rev_pct", "surprise_rev_pct"),
-            ("yoy_rev_pct", "yoy_rev_pct")),
+            ("yoy_rev_pct", "yoy_rev_pct"),
+            ("estimated_rev", "estimated_rev")),
 }
 
 

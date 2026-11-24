@@ -28,12 +28,11 @@ DATA_COVERAGE_COLS = (
     "reported_rev", "surprise_rev_dollar", "surprise_rev_pct",
     "yoy_eps_pct", "yoy_rev_pct",
 )
-# The display-only flag's "row has any data" test reads only the six
-# reported / surprise columns (v8.2.0; YoY is not part of it).
-_FLAG_DATA_COLS = (
-    "reported_eps", "surprise_eps_dollar", "surprise_eps_pct",
-    "reported_rev", "surprise_rev_dollar", "surprise_rev_pct",
-)
+# v9.0.0: the display-only flag's "row has any data" test reads the SAME
+# eight columns as the funnel (v8.2.0 left YoY out of the flag, so a row with
+# only a YoY value and no date was kept by the funnel but flagged red in
+# Display Only — invariants 6-7).
+_FLAG_DATA_COLS = DATA_COVERAGE_COLS
 
 
 def data_present_mask(bctx):

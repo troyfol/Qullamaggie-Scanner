@@ -1220,11 +1220,13 @@ DATE_COLUMN_KEYS = {
 _Q_TYPE_LABELS: tuple[tuple[str, str], ...] = (
     ("q_report_date_eps",     "Q-X Date (EPS)"),
     ("q_reported_eps",        "Q-X Reported EPS"),
+    ("q_estimated_eps",       "Q-X Est EPS"),
     ("q_surprise_eps_dollar", "Q-X Surp EPS $"),
     ("q_surprise_eps_pct",    "Q-X Surp EPS %"),
     ("q_yoy_eps_pct",         "Q-X YoY EPS %"),
     ("q_report_date_rev",     "Q-X Date (Rev)"),
     ("q_reported_rev",        "Q-X Reported Rev"),
+    ("q_estimated_rev",       "Q-X Est Rev"),
     ("q_surprise_rev_dollar", "Q-X Surp Rev $"),
     ("q_surprise_rev_pct",    "Q-X Surp Rev %"),
     ("q_yoy_rev_pct",         "Q-X YoY Rev %"),
@@ -1288,9 +1290,24 @@ _DATE_TYPE_KEYS: dict[str, frozenset] = {
        for p in _DATE_TYPE_PREFIXES},
 }
 
+# v9.0.0 (Phase 4.5): the current quarter's analyst estimates, one tick per
+# side. The Q-X estimates are the `q_estimated_*` types above.
+_CURR_EST_TYPE_LABELS: tuple[tuple[str, str], ...] = (
+    ("curr_estimated_eps", "Curr Est EPS"),
+    ("curr_estimated_rev", "Curr Est Rev"),
+)
+_CURR_EST_TYPE_KEYS: dict[str, frozenset] = {
+    "curr_estimated_eps": frozenset({"estimated_eps"}),
+    "curr_estimated_rev": frozenset({"estimated_rev"}),
+}
+#: The estimate types (current and Q-X): hidden by default.
+ESTIMATE_EARNINGS_TYPES: frozenset = frozenset(
+    {"q_estimated_eps", "q_estimated_rev"} | set(_CURR_EST_TYPE_KEYS))
+
 #: Types hidden unless the user unticks them (MainWindow keeps the set of
 #: those it was asked to show).
-DEFAULT_HIDDEN_EARNINGS_TYPES: frozenset = frozenset(_DATE_TYPE_KEYS)
+DEFAULT_HIDDEN_EARNINGS_TYPES: frozenset = (
+    frozenset(_DATE_TYPE_KEYS) | ESTIMATE_EARNINGS_TYPES)
 
 #: The series filters' Start / End report-date columns. Real report dates, so
 #: they anchor their own date-match colour like Last Report Date does.
@@ -1311,6 +1328,7 @@ _OLDER_Q_DATE_SUFFIXES: frozenset = frozenset(
 EARNINGS_COLUMN_TYPES: tuple[tuple[str, str], ...] = (
     ((OLDER_Q_DATES_TYPE, "Q-X Dates except Q-1"),)
     + _Q_TYPE_LABELS + _SERIES_TYPE_LABELS + _DATE_TYPE_LABELS
+    + _CURR_EST_TYPE_LABELS
 )
 EARNINGS_COLUMN_TYPE_LABELS: dict[str, str] = dict(EARNINGS_COLUMN_TYPES)
 
@@ -1318,7 +1336,7 @@ EARNINGS_COLUMN_TYPE_LABELS: dict[str, str] = dict(EARNINGS_COLUMN_TYPES)
 # menu order. Built once at import.
 _KEY_TO_TYPES: dict[str, tuple] = {}
 for _type_id, _keys in list(_SERIES_TYPE_KEYS.items()) + list(
-        _DATE_TYPE_KEYS.items()):
+        _DATE_TYPE_KEYS.items()) + list(_CURR_EST_TYPE_KEYS.items()):
     for _key in _keys:
         _KEY_TO_TYPES[_key] = _KEY_TO_TYPES.get(_key, ()) + (_type_id,)
 del _type_id, _keys, _key
@@ -1525,9 +1543,9 @@ _SELF_ANCHOR_DATE_COLS: frozenset[str] = frozenset({
 _EARNINGS_ANCHOR_TOP_LEVEL: frozenset[str] = frozenset({
     "last_report_date",
     "reported_eps", "surprise_eps_dollar", "surprise_eps_pct",
-    "yoy_eps_pct",
+    "yoy_eps_pct", "estimated_eps",
     "reported_rev", "surprise_rev_dollar", "surprise_rev_pct",
-    "yoy_rev_pct",
+    "yoy_rev_pct", "estimated_rev",
 }) | _RUN_DATE_KEYS
 
 
@@ -1627,10 +1645,10 @@ def _anchor_date_value(key: str, row_data):
     # corresponding q1 date — which holds the same value when beats
     # is active and last_report_date is suppressed.
     if key in ("reported_eps", "surprise_eps_dollar", "surprise_eps_pct",
-               "yoy_eps_pct"):
+               "yoy_eps_pct", "estimated_eps"):
         return _first_present(row_data, "last_report_date", "q1_report_date_eps")
     if key in ("reported_rev", "surprise_rev_dollar", "surprise_rev_pct",
-               "yoy_rev_pct"):
+               "yoy_rev_pct", "estimated_rev"):
         return _first_present(row_data, "last_report_date", "q1_report_date_rev")
     return None
 
@@ -1648,7 +1666,7 @@ def _anchor_date_value(key: str, row_data):
 _CURR_TIP_KEYS: frozenset = frozenset({
     "reported_eps", "surprise_eps_dollar", "surprise_eps_pct", "yoy_eps_pct",
     "reported_rev", "surprise_rev_dollar", "surprise_rev_pct", "yoy_rev_pct",
-    "last_report_date",
+    "last_report_date", "estimated_eps", "estimated_rev",
 })
 
 # Every column a series filter emits -> its prefix.
@@ -1746,6 +1764,9 @@ def cell_tooltip(key: str, row_data):
         return f"Next earnings report {date}" if date else None
     if key == "er_reaction":
         return _er_reaction_tooltip(row_data)
+    tip = _earnings_metric_tooltip(key, row_data)
+    if tip is not None:
+        return tip
     if key == "rs_line_high":
         bench = row_data.get("_rs_line_bench")
         return f"RS line vs {bench}" if bench else None
@@ -1754,6 +1775,51 @@ def cell_tooltip(key: str, row_data):
 
 _ER_TIME_WORDS = {"open": "before the open", "close": "after the close",
                   "market": "during market hours", "unknown": "time unknown"}
+
+
+_DIV_KEYS: dict = {
+    f"{side}_{part}": side for side in ("eps", "rev")
+    for part in ("ttm_growth", "price_chg", "price_div")
+}
+
+
+def _earnings_metric_tooltip(key: str, row_data):
+    """v9.0.0 (Phase 4): which quarters / which price an earnings-derived
+    cell used. None for any other key."""
+    side = _DIV_KEYS.get(key)
+    if side is not None:
+        basis = row_data.get(f"_{side}_price_div_basis")
+        if not isinstance(basis, (tuple, list)) or len(basis) != 4:
+            return None
+        mode, anchor, newest, q5 = basis
+        if key.endswith("ttm_growth"):
+            return (f"TTM to fiscal quarter {newest} against the four quarters "
+                    f"before" if newest else None)
+        if anchor is None:
+            return ("No anchor close: the 5th-newest quarter is missing, has "
+                    "only a proxy date, or precedes the bars"
+                    if mode == "report" else "Fewer than 253 priced bars")
+        if mode == "report":
+            return (f"From the close on {anchor} (report of fiscal quarter "
+                    f"{q5}) to the scan End")
+        return f"From the close on {anchor} (252 bars back) to the scan End"
+    if key in ("sue_eps", "sue_rev"):
+        basis = row_data.get(f"_{key}_basis")
+        if not isinstance(basis, (tuple, list)) or len(basis) != 3:
+            return None
+        method, n, lookback = basis
+        word = "Time-series" if method == "time_series" else "Analyst"
+        return f"{word} SUE over {n} of the last {lookback} fiscal quarters"
+    if key in ("beats_nm_eps", "beats_nm_rev"):
+        basis = row_data.get(f"_{key}_basis")
+        n = row_data.get(key)
+        if (not isinstance(basis, (tuple, list)) or len(basis) != 2
+                or n is None or pd.isna(n)):
+            return None
+        m, thr = basis
+        return (f"{int(n)} of the last {int(m)} fiscal quarters beat by more "
+                f"than {float(thr):g}%")
+    return None
 
 
 def _er_reaction_tooltip(row_data):
@@ -1872,6 +1938,8 @@ def _build_dynamic_columns(
             (f"Q-{k} Date", f"q{k}_report_date_eps", _fmt_date),
             (f"Q-{k} Reported EPS", f"q{k}_reported_eps",
              lambda x: f"{x:.2f}"),
+            (f"Q-{k} Est EPS", f"q{k}_estimated_eps",
+             lambda x: f"{x:.2f}"),
             (f"Q-{k} Surp EPS $", f"q{k}_surprise_eps_dollar",
              lambda x: f"{x:+.2f}"),
             (f"Q-{k} Surp EPS %", f"q{k}_surprise_eps_pct",
@@ -1884,6 +1952,8 @@ def _build_dynamic_columns(
         return [
             (f"Q-{k} Date", f"q{k}_report_date_rev", _fmt_date),
             (f"Q-{k} Reported Rev", f"q{k}_reported_rev",
+             lambda x: f"{x:,.1f}"),
+            (f"Q-{k} Est Rev", f"q{k}_estimated_rev",
              lambda x: f"{x:,.1f}"),
             (f"Q-{k} Surp Rev $", f"q{k}_surprise_rev_dollar",
              lambda x: f"{x:+,.1f}"),

@@ -327,6 +327,8 @@ def test_funnel_order_matches_v820_with_every_family_filtering():
         # v9.0.0 Phase 3: after every v8.2.0 stage (before Period Avg / Max)
         "ADX(", "Range% (", "Range Stair ", "Base Pos (", "BBW Pctile (",
         "U/D Vol (", "RS Line within", "ER Reaction (",
+        "EPS-Price Div (", "Rev-Price Div (", "SUE EPS (", "SUE Rev (",
+        "EPS Beats >=", "Rev Beats >=",
     ]
     assert len(names) == len(expect_prefixes), names
     for got, want in zip(names, expect_prefixes):

@@ -237,6 +237,9 @@ def test_display_only_checkbox_added_to_filter_rows(panel):
         # RS line, earnings reaction.
         "range_pct", "range_stair", "base_pos", "bbw_pct", "adx", "ud_vol",
         "rs_line_high", "er_reaction",
+        # v9.0.0 Phase 4: earnings-derived metrics.
+        "eps_price_div", "rev_price_div", "sue_eps", "sue_rev",
+        "beats_nm_eps", "beats_nm_rev",
     }
     actual_supported = {
         k for k, row in panel.rows.items() if row.display_only is not None

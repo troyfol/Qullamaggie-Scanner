@@ -199,7 +199,10 @@ def test_scans_add_columns_on_the_right_and_keep_the_layout(window):
     # 3. A scan with no results leaves the layout alone (it used to wipe a
     #    saved order down to the always-visible columns).
     _scan(window, _frame()[0:0])
-    assert window._results_column_order == second
+    # The saved order keeps hidden columns in place (v9.0.0: the Q-X
+    # estimates, hidden by default); the visible order is the rest of it.
+    assert [k for k in window._results_column_order
+            if "estimated" not in k] == second
 
     # 4. ADR% switched off, a fourth quarter: ADR% drops out, Q-4 extends
     #    the run — in front of STI / HV, which were added after Q-3.

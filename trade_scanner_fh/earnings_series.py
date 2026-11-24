@@ -725,3 +725,153 @@ def accelerating_series(
         values=window_values(points, start_i, end_i),
         periods=window_periods(points, start_i, end_i),
     )
+
+
+# ----------------------------------------------------------------------
+# v9.0.0 (Phase 4): the fiscal grid and the earnings-derived metrics
+# ----------------------------------------------------------------------
+#
+# Every Phase 4 metric reads the quarter-series slice (`past_pref`: report
+# date on or before the scan end, real announcements over finnhub calendar
+# proxies, report_date DESC) placed on the FISCAL grid: slot 0 is the newest
+# fiscal quarter in the slice, slot k the quarter k fiscal quarters before it
+# (month arithmetic, `_period_steps`). A quarter the slice does not hold
+# leaves its slot empty, so a late filing (a Q1 announced before its Q4) is a
+# hole until the Q4 is reported, never a reordering.
+
+class FiscalGrid:
+    """One ticker's slice on the fiscal-quarter grid, newest first.
+
+    `slots[i]` is the grid position of the slice row at `rows[i]`, ascending;
+    only positions below `n` are kept. A period that appears twice keeps its
+    first row in the slice's order (report_date DESC — the newest report of
+    that quarter), as `build_quarter_points` does.
+    """
+    __slots__ = ("frame", "n", "slots", "rows")
+
+    def __init__(self, frame, n: int):
+        self.frame = frame
+        self.n = max(0, int(n))
+        self.slots: list = []
+        self.rows: list = []
+        if (frame is None or len(frame) == 0 or self.n == 0
+                or "period_ending" not in frame.columns):
+            return
+        pe = pd.to_datetime(frame["period_ending"], errors="coerce")
+        days = pe.to_numpy(dtype="datetime64[ns]").astype("datetime64[D]")
+        seen: set = set()
+        firsts = []
+        for i, d in enumerate(days):
+            if np.isnat(d) or d in seen:
+                continue
+            seen.add(d)
+            firsts.append(i)
+        firsts.sort(key=lambda i: days[i], reverse=True)
+        months = days.astype("datetime64[M]").astype(np.int64)
+        slot, prev = 0, None
+        for i in firsts:
+            m = int(months[i])
+            if prev is not None:
+                step = prev - m
+                if step <= 0:
+                    continue          # same month as a newer period: one quarter
+                slot += max(1, int(round(step / _MONTHS_PER_QUARTER)))
+            if slot >= self.n:
+                break
+            self.slots.append(slot)
+            self.rows.append(i)
+            prev = m
+
+    def values(self, col: str) -> np.ndarray:
+        """`col` by slot as float64, NaN where the slot is empty or the value
+        is missing / non-numeric."""
+        out = np.full(self.n, np.nan)
+        if not self.slots or col not in self.frame.columns:
+            return out
+        vals = pd.to_numeric(self.frame[col], errors="coerce").to_numpy(
+            dtype=np.float64, na_value=np.nan)
+        out[self.slots] = vals[self.rows]
+        return out
+
+    def row_at(self, slot: int):
+        """The slice row (a Series) at grid position `slot`, or None."""
+        try:
+            i = self.slots.index(slot)
+        except ValueError:
+            return None
+        return self.frame.iloc[self.rows[i]]
+
+
+def ttm_growth(values: np.ndarray, *, base: Optional[float] = None) -> float:
+    """TTM change %, newest four fiscal quarters (slots 0-3) against the four
+    before them (slots 4-7): (now - prior) / |prior| * 100.
+
+    NaN when any of the eight is empty (a hole), when prior is zero, and —
+    with `base` — when prior is below it (negative and tiny bases); without
+    one, when prior is not positive (the revenue rule)."""
+    v = np.asarray(values, dtype=np.float64)[:8]
+    if v.size < 8 or not np.isfinite(v).all():
+        return float("nan")
+    now = float(v[0] + v[1] + v[2] + v[3])
+    prior = float(v[4] + v[5] + v[6] + v[7])
+    if base is None:
+        if not prior > 0:
+            return float("nan")
+    elif prior < base or prior == 0:
+        return float("nan")
+    return (now - prior) / abs(prior) * 100.0
+
+
+# A deviation this small against the values' own scale is float noise, not a
+# spread (identical surprises can leave ~1e-17 after the two-pass mean).
+_SUE_ZERO_REL = 1e-9
+
+SUE_ANALYST = "analyst"
+SUE_TIME_SERIES = "time_series"
+
+
+def _standardised(latest: float, window: np.ndarray, min_quarters: int):
+    """(latest / sample SD of the window's finite values, n used)."""
+    x = window[np.isfinite(window)]
+    n = int(x.size)
+    if not np.isfinite(latest) or n < max(2, int(min_quarters)):
+        return float("nan"), n
+    sd = float(np.std(x, ddof=1))
+    scale = float(np.max(np.abs(x)))
+    if not sd > _SUE_ZERO_REL * scale:
+        return float("nan"), n
+    return float(latest) / sd, n
+
+
+def sue(grid: FiscalGrid, side: str, *, method: str, lookback: int,
+        min_quarters: int):
+    """Standardised unexpected earnings for `side` ("eps" | "rev"), as
+    (value, quarters used). NaN when the newest quarter has no figure, when
+    fewer than `min_quarters` of the last `lookback` have one, or when the
+    deviation is zero.
+
+    Analyst: the newest quarter's surprise in dollars over the sample SD
+    (ddof 1) of the last `lookback` quarters' surprises, newest included.
+    Time-series: (value - value four fiscal quarters earlier) over the sample
+    SD of that difference across the last `lookback` quarters."""
+    lookback = max(1, int(lookback))
+    if method == SUE_TIME_SERIES:
+        v = grid.values(f"reported_{side}")
+        if v.size < lookback + 4:
+            v = np.concatenate([v, np.full(lookback + 4 - v.size, np.nan)])
+        d = v[:lookback] - v[4:lookback + 4]
+    else:
+        d = grid.values(f"surprise_{side}")
+        if d.size < lookback:
+            d = np.concatenate([d, np.full(lookback - d.size, np.nan)])
+        d = d[:lookback]
+    return _standardised(d[0] if d.size else float("nan"), d, min_quarters)
+
+
+def beats_n_of_m(pct: np.ndarray, m: int, threshold: float) -> int:
+    """How many of the `m` newest fiscal quarters (slots 0..m-1) have a
+    surprise % strictly above `threshold`. An empty slot or a null surprise
+    is a miss (invariant 79)."""
+    w = np.asarray(pct, dtype=np.float64)[:max(0, int(m))]
+    with np.errstate(invalid="ignore"):
+        return int(np.count_nonzero(w > float(threshold)))

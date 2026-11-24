@@ -1160,6 +1160,12 @@ def hv_rank(
     return float((current - lo) / (hi - lo) * 100.0)
 
 
+# HV / BBW Percentile: a prior value counts as BELOW the current one only when
+# it is lower by more than this share of the current value. Below it the two
+# are an exact tie that float rounding broke (v9.0.0).
+PCTILE_TIE_REL = 1e-9
+
+
 def hv_percentile(
     df: pd.DataFrame, *, lookback: int = 20, window: int = TRADING_DAYS_PER_YEAR,
 ) -> float:
@@ -1183,7 +1189,12 @@ def hv_percentile(
     prior = tail.iloc[:-1]
     if prior.size == 0:
         return np.nan
-    return float((prior < current).sum() / prior.size * 100.0)
+    # v9.0.0: below by more than float noise. The rolling std breaks exact
+    # ties in its last bits — a window holding the same returns as an earlier
+    # one gives a width that differs by ~1e-14 — so a flat or sub-penny name
+    # read "below" on ties. A tie is not below (the rule bbw_percentile uses).
+    below = prior.to_numpy() < current - PCTILE_TIE_REL * abs(current)
+    return float(below.sum() / prior.size * 100.0)
 
 
 # Non-daily beta periods: Friday-close weeks (pandas "W-FRI") and calendar
@@ -1454,11 +1465,8 @@ def bbw_percentile(
     # a different order are an exact tie, but their computed widths can
     # differ in the last bit (a sub-penny name trading at a dozen prices
     # did, on the 2026-11-06 store). A tie is not "below".
-    below = prior < current - _BBW_TIE_REL * abs(current)
+    below = prior < current - PCTILE_TIE_REL * abs(current)
     return float(below.sum() / prior.size * 100.0)
-
-
-_BBW_TIE_REL = 1e-9
 
 
 # ADX reads a bounded span: the last 22n bars (2n to form, 20n of warm-up),
@@ -1683,3 +1691,48 @@ def earnings_reaction(
     out.update(value=float(min(vals) if mode == "worst" else np.mean(vals)),
                dates=[p[0] for p in picked], sessions=picked[0][2])
     return out
+
+
+# ── v9.0.0 Phase 4: price change for the earnings-price divergence ───────
+
+def price_change_pct(df: pd.DataFrame, *, since=None, bars=None):
+    """(% change, anchor date) of the last priced close in `df` (the bars up
+    to the scan end) against an anchor close:
+
+    * `since` — the last priced close ON OR BEFORE that date (a report date:
+      the day a figure became known; a weekend or holiday date reads the
+      session before it);
+    * `bars` — the close that many priced bars before the last one.
+
+    (NaN, None) when the anchor is not in the bars (the date precedes the
+    first one, or there are too few). Unpriced bars are skipped. Close is
+    float32 in the app (EFF-6); the ratio is taken in float64."""
+    nan = (float("nan"), None)
+    if df is None or len(df) == 0 or "Close" not in df.columns:
+        return nan
+    close = _a64(df["Close"])
+    ok = np.isfinite(close)
+    if not ok.any():
+        return nan
+    vals = close[ok]
+    dates = df.index.values[ok]
+    if since is not None:
+        ts = pd.Timestamp(since)
+        if ts.tzinfo is not None:
+            ts = ts.tz_localize(None)
+        # The last bar dated on or before that DAY (a report date carries no
+        # time): everything before the next midnight.
+        nxt = np.datetime64(ts.normalize() + pd.Timedelta(days=1), "ns")
+        pos = int(np.searchsorted(dates, nxt, side="left")) - 1
+        if pos < 0:
+            return nan
+    elif bars is not None:
+        pos = vals.size - 1 - int(bars)
+        if int(bars) < 1 or pos < 0:
+            return nan
+    else:
+        return nan
+    base = float(vals[pos])
+    if not base > 0:
+        return nan
+    return (float(vals[-1]) / base - 1.0) * 100.0, pd.Timestamp(dates[pos])

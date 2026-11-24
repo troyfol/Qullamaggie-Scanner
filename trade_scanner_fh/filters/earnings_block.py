@@ -10,7 +10,9 @@ same point-in-time slice of one ticker's history:
   columns;
 * the beats streaks and their Q-X blocks, then every series filter;
 * `_earnings_aligned_dates` — indicator dates (gap / surge) that land on any
-  report date, for the match colouring.
+  report date, for the match colouring;
+* v9.0.0: the current quarter's analyst estimates and the Phase 4
+  earnings-derived metrics (`earnings_metrics.populate`).
 
 Moved verbatim from `scanner._compute_ticker` (v9.0.0). The quarter-series
 helpers stay in `scanner` (tests call them by that name) and are looked up
@@ -22,7 +24,7 @@ import numpy as np
 import pandas as pd
 
 from .. import config
-from . import earnings_current, quarter_series
+from . import earnings_current, earnings_metrics, quarter_series
 
 # Indicator date columns considered for earnings-alignment. Excludes
 # `gain_start_date`: it is always populated (the first bar of the window), so
@@ -132,11 +134,19 @@ def compute_group(ctx) -> None:
         # Current-quarter columns: each only when its own family is live
         # (Off / Filter / Display Only, Option B).
         individual_active = False
+        est_sides: set = set()
         for spec in earnings_current.SPECS:
             if spec.is_live(params):
                 row[spec.key] = (np.nan if uncaptured else
                                  mr.get(earnings_current.SOURCE_COLUMN[spec.key][0]))
                 individual_active = True
+                est_sides.add(earnings_current.SOURCE_COLUMN[spec.key][1])
+        # v9.0.0 (Phase 4.5): the side's analyst estimate beside its current
+        # values, blank under the same calendar rule; hidden by default.
+        for side in ("eps", "rev"):
+            if side in est_sides:
+                row[f"estimated_{side}"] = (np.nan if uncaptured else
+                                            mr.get(f"estimated_{side}"))
         # last_report_date whenever any current-quarter family is live
         # (v8.0.2), hidden by default through Hide Q Columns.
         if individual_active:
@@ -172,6 +182,8 @@ def compute_group(ctx) -> None:
 
         # Every other quarter-series filter reads the same `past_pref`.
         S._populate_quarter_series(row, params, past_pref)
+        # v9.0.0 (Phase 4): the earnings-derived metrics — the same slice.
+        earnings_metrics.populate(ctx, past_pref)
 
     # Matched dates as ISO strings; the canonical map only when a fuzzy
     # match actually happened (keeps the exact-match row payload lean).

@@ -117,6 +117,7 @@ a = Analysis(
         'trade_scanner_fh.filters.quarter_series',
         'trade_scanner_fh.filters.finviz', 'trade_scanner_fh.filters.earnings_block',
         'trade_scanner_fh.filters.earnings_reaction',
+        'trade_scanner_fh.filters.earnings_metrics',
         'trade_scanner_fh.earnings_reconcile',
         # (EDGAR earnings modules removed 2026-05-31.)
         # Finviz earnings source (top-priority adjusted) — scraped via

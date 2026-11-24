@@ -46,7 +46,7 @@ from PyQt6.QtWidgets import (
 )
 
 from . import coloring as C
-from .widgets import _Q_COL_RE, cell_tooltip
+from .widgets import _Q_COL_RE, cell_tooltip, is_type_hidden
 
 log = logging.getLogger("scanner.gui")
 
@@ -58,12 +58,16 @@ _PCT_XL = '+0.00"%";-0.00"%";0.00"%"'
 METRICS: dict = {
     "eps": (
         ("reported_eps", "Reported EPS", "{:.2f}", "0.00"),
+        # v9.0.0 (Phase 4.5): shown when Hide Q Columns shows the Q-X Est
+        # type (hidden by default), like every other metric row.
+        ("estimated_eps", "Est EPS", "{:.2f}", "0.00"),
         ("surprise_eps_dollar", "Surp EPS $", "{:+.2f}", "+0.00;-0.00;0.00"),
         ("surprise_eps_pct", "Surp EPS %", "{:+.2f}%", _PCT_XL),
         ("yoy_eps_pct", "YoY EPS %", "{:+.2f}%", _PCT_XL),
     ),
     "rev": (
         ("reported_rev", "Reported Rev", "{:,.1f}", "#,##0.0"),
+        ("estimated_rev", "Est Rev", "{:,.1f}", "#,##0.0"),
         ("surprise_rev_dollar", "Surp Rev $", "{:+,.1f}",
          "+#,##0.0;-#,##0.0;0.0"),
         ("surprise_rev_pct", "Surp Rev %", "{:+.2f}%", _PCT_XL),
@@ -227,7 +231,8 @@ def build_quarter_view(row: dict, *, styles=None, hidden_types=(),
 
     # No Q-X blocks: the Current rows are the most recent quarter, if any.
     present = [s for s in _CURRENT_KEYS
-               if s in row and s not in hidden_keys]
+               if s in row and s not in hidden_keys
+               and not is_type_hidden(s, hidden_types)]
     if present:
         rd = _ts(row.get("last_report_date"))
         view.quarters = [QuarterHead(1, rd, _ts(row.get("_last_period_ending")))]

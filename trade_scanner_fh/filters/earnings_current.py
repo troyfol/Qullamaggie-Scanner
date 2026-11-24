@@ -124,5 +124,14 @@ YOY_REV_PCT = _spec("yoy_rev_pct", "Current YoY Rev % (min)", "Min %",
 # live (v8.0.2), hidden by default through Hide Q Columns.
 LAST_REPORT_COLUMN = Column("last_report_date", "Last Report Date", _fmt_date)
 
+# v9.0.0 (Phase 4.5): the analyst estimate for the most recent quarter, per
+# side, whenever any of that side's families above is live. Display only (no
+# family of their own), hidden by default through Hide Q Columns. Finviz rows
+# carry the estimate; other sources leave it blank.
+ESTIMATE_COLUMNS = (
+    Column("estimated_eps", "Curr Est EPS", lambda x: f"{x:.2f}"),
+    Column("estimated_rev", "Curr Est Rev", lambda x: f"{x:,.1f}"),
+)
+
 SPECS = (REPORTED_EPS, SURPRISE_EPS_DOLLAR, SURPRISE_EPS_PCT, REPORTED_REV,
          SURPRISE_REV_DOLLAR, SURPRISE_REV_PCT, YOY_EPS_PCT, YOY_REV_PCT)

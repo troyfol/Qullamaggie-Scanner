@@ -20,8 +20,9 @@ from functools import lru_cache
 from typing import Optional
 
 from . import (
-    earnings_block, earnings_current, earnings_dates, earnings_reaction, finviz,
-    gaps, quarter_series, relative_strength, trend, volatility, volume,
+    earnings_block, earnings_current, earnings_dates, earnings_metrics,
+    earnings_reaction, finviz, gaps, quarter_series, relative_strength, trend,
+    volatility, volume,
 )
 from .formatting import _fmt_date
 from .spec import BuildContext, Column, ComputeContext, ExtraField, FilterSpec
@@ -32,7 +33,7 @@ from .spec import BuildContext, Column, ComputeContext, ExtraField, FilterSpec
 
 _GROUP_MODULES = (trend, gaps, volatility, volume, relative_strength,
                   earnings_dates, earnings_current, quarter_series,
-                  earnings_reaction)
+                  earnings_reaction, earnings_metrics)
 
 STANDARD_SPECS: tuple = tuple(s for m in _GROUP_MODULES for s in m.SPECS)
 FINVIZ_SPECS: tuple = finviz.field_specs()
@@ -146,8 +147,12 @@ COLUMN_ORDER: tuple = (
     "surge_window", "vol_dryup", "rvol", "avg_vol", "dollar_vol", "rs_market",
     "rs_market_post_split", "rs_nasdaq", "rs_sector", "days_since_er",
     "days_until_er",
-    "reported_eps", "surprise_eps_dollar", "surprise_eps_pct", "yoy_eps_pct",
-    "reported_rev", "surprise_rev_dollar", "surprise_rev_pct", "yoy_rev_pct",
+    # v9.0.0: the Curr Est columns sit beside their Reported column (no
+    # v8.2.0 frame has them, so the v8.2.0 order is unchanged).
+    "reported_eps", "estimated_eps", "surprise_eps_dollar", "surprise_eps_pct",
+    "yoy_eps_pct",
+    "reported_rev", "estimated_rev", "surprise_rev_dollar", "surprise_rev_pct",
+    "yoy_rev_pct",
     "last_report_date",
     *(f"consec_{side}_growth{suffix}" for side in ("eps", "rev")
       for suffix in ("", "_span", "_vals", "_start_date", "_end_date",
@@ -325,6 +330,8 @@ def display_only_fails(params, row: dict) -> dict:
 def declared_columns() -> dict:
     cols = {c.key: c for c in CORE_COLUMNS}
     cols[earnings_current.LAST_REPORT_COLUMN.key] = earnings_current.LAST_REPORT_COLUMN
+    for c in earnings_current.ESTIMATE_COLUMNS:
+        cols[c.key] = c
     for spec in STANDARD_SPECS:
         for c in spec.columns:
             if c.key in cols:
