@@ -874,6 +874,66 @@ def _resolve_report_dates_as_of(last_e, next_e, end_ts, ticker_hist):
     return last_r, next_r
 
 
+def _late_compute(frame: pd.DataFrame, params: ScanParams, group: str,
+                  context: "ScanContext", result: "ScanResult",
+                  cancel_token=None) -> pd.DataFrame:
+    """Fill one late group's columns (and its Display Only flags) for the
+    rows of `frame`, on the scan thread pool. A ticker that raises gets an
+    error entry and blank cells, like a Phase A failure would."""
+    if frame.empty or "symbol" not in frame.columns:
+        return frame
+    end_ts = pd.Timestamp(params.end_date)
+    specs = [s for s in _reg.late_specs(group) if s.is_live(params)]
+    need_full = any("full" in s.needs for s in specs)
+
+    def one(sym):
+        if cancel_token and cancel_token():
+            return {}, {}, None
+        row = {"symbol": sym}
+        try:
+            full = None
+            if need_full:
+                df = load_ohlcv(sym)
+                if df is not None and not df.empty:
+                    if getattr(df.index, "tz", None) is not None:
+                        df = df.copy()
+                        df.index = df.index.tz_localize(None)
+                    full = df.loc[:end_ts]
+            ctx = ComputeContext(symbol=sym, params=params, window=None, full=full,
+                                 end_ts=end_ts, close=None, row=row)
+            _reg.compute_late(group, ctx)
+            fails: dict = {}
+            for s in specs:
+                _reg.family_flags(s.key, params, row, fails)
+        except Exception as exc:
+            log.debug("Late compute %s failed for %s: %s", group, sym, exc)
+            return {}, {}, {"symbol": sym, "error": f"{group}: {exc}",
+                            "traceback": traceback.format_exc()}
+        row.pop("symbol", None)
+        return row, fails, None
+
+    symbols = frame["symbol"].tolist()
+    workers = max(1, int(config.SCAN_MAX_WORKERS))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="late") as pool:
+        done = list(pool.map(one, symbols))
+    out = frame.copy()
+    new = pd.DataFrame([r for r, _f, _e in done], index=frame.index)
+    for col in new.columns:
+        out[col] = new[col]
+    result.errors.extend(e for _r, _f, e in done if e)
+    if any(f for _r, f, _e in done):
+        prev = (out["_display_only_fails"] if "_display_only_fails" in out.columns
+                else pd.Series([None] * len(out), index=out.index))
+        merged = []
+        for old, (_r, f, _e) in zip(prev, done):
+            d = dict(old) if isinstance(old, dict) else {}
+            d.update(f)
+            merged.append(d or np.nan)
+        out["_display_only_fails"] = pd.Series(merged, index=out.index, dtype=object)
+    log.info("  %s: filled for %d ticker(s)", group, len(symbols))
+    return out
+
+
 def _compute_display_only_fails(
     params: "ScanParams", row: dict,
 ) -> dict[str, bool]:
@@ -1439,8 +1499,18 @@ def run_scan(
     # ── Phase B: Funnel filter stages ──
     stages = _build_filter_stages(params)
 
+    # v9.0.0 (Phase 5): late groups (the estimate revisions) are filled for
+    # the rows still alive right before their first stage — or, Display Only,
+    # after the funnel — instead of for every ticker in Phase A.
+    late_pending = {g: _reg.late_stage_names(g, params)
+                    for g in _reg.late_groups_live(params)}
+
     current = computed.copy()
     for stage_name, filter_fn in stages:
+        for g in [g for g, names in late_pending.items() if stage_name in names]:
+            current = _late_compute(current, params, g, context, result,
+                                    cancel_token)
+            del late_pending[g]
         before = len(current)
         try:
             mask = filter_fn(current)
@@ -1482,6 +1552,10 @@ def run_scan(
             )
             log.info("  Top %.0f%% Gain (cutoff=%.1f%%): %d -> %d",
                      params.top_pct_cutoff, cutoff_value, before, len(current))
+
+    for g in list(late_pending):
+        current = _late_compute(current, params, g, context, result, cancel_token)
+        del late_pending[g]
 
     # ── Period notes ──
     # Counted over `computed` (every ticker the scan evaluated) rather than

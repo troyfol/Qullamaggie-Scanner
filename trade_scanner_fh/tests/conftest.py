@@ -68,6 +68,12 @@ def _isolate_main_window(monkeypatch, tmp_path_factory):
     # redirected it here, so every suite run wrote ~24 of them into the
     # package's dev scanner_data/logs/ (found 2026-11-14; 284 that day).
     monkeypatch.setattr(_cfg, "LOG_DIR", state_dir / "logs")
+    # v9.0.0 (Phase 5): every `ty=ea` fetch merges the page's revision history
+    # into config.ESTIMATE_REVISIONS_DIR. A test that drives the finviz fill
+    # or client without a data-dir fixture would otherwise write into the dev
+    # store; the data-dir fixtures re-point it under their own tmp_path.
+    monkeypatch.setattr(_cfg, "ESTIMATE_REVISIONS_DIR",
+                        state_dir / "estimate_revisions")
     monkeypatch.setattr(_de, "_suspect_sessions_path",
                         lambda: state_dir / "ohlcv_suspect_sessions.json")
     try:

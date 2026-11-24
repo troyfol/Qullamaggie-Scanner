@@ -107,6 +107,7 @@ DATA_DIR_PATHS: dict[str, str] = {
     "FINVIZ_SNAPSHOT_PARQUET": "finviz_snapshot.parquet",
     "FINVIZ_SNAPSHOT_BULK_CHECKPOINT": ".finviz_snapshot_checkpoint.json",
     "FINVIZ_SNAPSHOT_BLACKLIST_FILE": "finviz_snapshot_blacklist.txt",
+    "ESTIMATE_REVISIONS_DIR": "estimate_revisions",
 }
 
 
@@ -1288,6 +1289,23 @@ FINVIZ_SNAPSHOT_BULK_CHECKPOINT = DATA_DIR / ".finviz_snapshot_checkpoint.json"
 # nothing about whether the snapshot grid exists -- an ETF has no earnings tab
 # but does have Beta, Volatility and performance figures worth pulling.
 FINVIZ_SNAPSHOT_BLACKLIST_FILE = DATA_DIR / "finviz_snapshot_blacklist.txt"
+
+# -- Analyst estimate revisions (v9.0.0, Phase 5) --------------------------
+# Finviz's consensus history (`earningsRevisionsData` on the `ty=ea` page):
+# one parquet per ticker, like the OHLCV cache, because a single file would be
+# rewritten in full (0.2-0.5 GB) on every flush. Written by every `ty=ea`
+# fetch (the earnings fills, the revisions sweep, the per-run passer refresh);
+# read lazily by the scan only when a revision family is live.
+# `revisions_store.py` holds the schema and the merge rules.
+ESTIMATE_REVISIONS_DIR = DATA_DIR / "estimate_revisions"
+# The sweep (`Data -> Refresh Estimate Revisions...`) refetches a ticker whose
+# newest fetch is older than this; a week matches the launch prompt's cadence.
+# No checkpoint file: the sweep orders by each file's age, so a stopped run
+# resumes with whatever is still stalest.
+ESTIMATE_REVISIONS_STALE_DAYS = 7
+# Per-run "Refresh revisions for passers": ask before fetching more than this
+# many tickers (~4 s each at the shared finviz pacing).
+ESTIMATE_REVISIONS_PASSER_CAP = 300
 
 # -- Hotkey target-window guard (audit 2026-08-12, SEC-10) ----------------
 # `pyautogui` types BLIND: whatever holds focus at t+delay_ms receives the

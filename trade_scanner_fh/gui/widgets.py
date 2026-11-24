@@ -1767,6 +1767,9 @@ def cell_tooltip(key: str, row_data):
     tip = _earnings_metric_tooltip(key, row_data)
     if tip is not None:
         return tip
+    tip = _revisions_tooltip(key, row_data)
+    if tip is not None:
+        return tip
     if key == "rs_line_high":
         bench = row_data.get("_rs_line_bench")
         return f"RS line vs {bench}" if bench else None
@@ -1820,6 +1823,59 @@ def _earnings_metric_tooltip(key: str, row_data):
         return (f"{int(n)} of the last {int(m)} fiscal quarters beat by more "
                 f"than {float(thr):g}%")
     return None
+
+
+_REV_PREFIXES = ("rev_eps_fy", "rev_eps_nq", "rev_sales_fy", "rev_sales_nq")
+_REV_TYPE_WORD = {"E": "adjusted EPS", "R": "GAAP EPS", "S": "sales"}
+_REV_NA = {
+    "no revision history": "no finviz estimate history stored for this ticker",
+    "no current period in the history": "no current period in the stored history",
+    "no record old enough": "no record on or before End - Window",
+    "stale fetch": "the last fetch is older than Max fetch age",
+    "record too old": "finviz's newest record is older than Max record age",
+    "mean below base": "the consensus then is below the row's Base",
+    "split": "a split near the window - finviz restates per-share history only "
+             "partly, so values across it are not comparable",
+    "mean not positive": "the consensus EPS is not positive",
+    "no price": "no close on the record's date",
+    "history too short": "no consensus as far back as the Lookback",
+}
+
+
+def _revisions_tooltip(key: str, row_data):
+    """v9.0.0 (Phase 5): which period, records and fetch an estimate-revision
+    or forward P/E cell used — or why it is N/A. None for any other key."""
+    if key in ("fwd_pe", "fwd_pe_ratio"):
+        basis = row_data.get("_fwd_pe_compress_basis")
+        if not isinstance(basis, (tuple, list)) or len(basis) != 5:
+            return None
+        period, now, period_then, then, reason = basis
+        head = f"FY {period} consensus as of {now}" if period and now else None
+        if reason:
+            why = _REV_NA.get(reason, reason)
+            if key == "fwd_pe" and reason in ("history too short",):
+                return head
+            return f"N/A: {why}" + (f" · {head}" if head else "")
+        if key == "fwd_pe":
+            return head
+        return (f"{head} against FY {period_then} as of {then}"
+                if head and then else head)
+    prefix = next((p for p in _REV_PREFIXES
+                   if key == p or key.startswith(p + "_")), None)
+    if prefix is None:
+        return None
+    basis = row_data.get(f"_{prefix}_basis")
+    if not isinstance(basis, (tuple, list)) or len(basis) != 7:
+        return None
+    period, typ, window, then, now, fetched, reason = basis
+    what = f"{period} {_REV_TYPE_WORD.get(typ, typ)} consensus" if period else None
+    tail = f" · fetched {fetched}" if fetched else ""
+    if reason and key == prefix:
+        return f"N/A: {_REV_NA.get(reason, reason)}" + (
+            f" · {what}" if what else "") + tail
+    if key == prefix:
+        return f"{what}: {then} → {now} ({window}-day window){tail}"
+    return f"{what} as of {now}{tail}" if what and now else None
 
 
 def _er_reaction_tooltip(row_data):

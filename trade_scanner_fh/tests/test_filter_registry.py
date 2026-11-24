@@ -157,8 +157,14 @@ def test_compute_order_covers_every_computing_family_once():
     order = [k for k in R.compute_order() if not k.startswith("@")]
     computing = [s.key for s in R.STANDARD_SPECS if s.compute is not None]
     assert sorted(order) == sorted(computing)
-    grouped = {s.compute_group for s in R.STANDARD_SPECS if s.compute_group}
-    assert {"@" + g for g in grouped} <= set(R.compute_order())
+    grouped = {"@" + s.compute_group for s in R.STANDARD_SPECS if s.compute_group}
+    # v9.0.0 Phase 5: a LATE group runs in the funnel, not the per-ticker loop.
+    late = set(R.LATE_COMPUTE)
+    assert grouped - late <= set(R.compute_order())
+    assert not late & set(R.compute_order())
+    assert late <= grouped
+    for g in late:
+        assert {s.compute_group for s in R.late_specs(g)} == {g[1:]}
     assert set(R.GROUP_COMPUTE) == {k for k in R.compute_order() if k.startswith("@")}
 
 
@@ -300,7 +306,12 @@ def test_v820_panel_rows_and_sections_keep_their_order(_qapp):
     titles = [it[2].lstrip("▸ ").strip() for it in V820_LAYOUT["panel_layout"]
               if it[0] in ("label", "collapsible")]
     got = [it[1] for it in R.panel_layout() if it[0] in ("section", "collapsible")]
-    assert [t for t in titles if t not in ("Filter", "Display")] == got
+    # v9.0.0 Phase 5 added one collapsible sub-section (inside Earnings
+    # Filters); every v8.2.0 caption keeps its order around it.
+    v9_titles = {"Analyst Estimate Revisions"}
+    assert [t for t in titles if t not in ("Filter", "Display")] == [
+        t for t in got if t not in v9_titles]
+    assert v9_titles <= set(got)
 
 
 def test_funnel_order_matches_v820_with_every_family_filtering():
@@ -329,6 +340,9 @@ def test_funnel_order_matches_v820_with_every_family_filtering():
         "U/D Vol (", "RS Line within", "ER Reaction (",
         "EPS-Price Div (", "Rev-Price Div (", "SUE EPS (", "SUE Rev (",
         "EPS Beats >=", "Rev Beats >=",
+        # v9.0.0 Phase 5
+        "EPS Rev FY (", "EPS Rev NQ (", "Sales Rev FY (", "Sales Rev NQ (",
+        "Fwd P/E ratio (",
     ]
     assert len(names) == len(expect_prefixes), names
     for got, want in zip(names, expect_prefixes):

@@ -21,8 +21,8 @@ from typing import Optional
 
 from . import (
     earnings_block, earnings_current, earnings_dates, earnings_metrics,
-    earnings_reaction, finviz, gaps, quarter_series, relative_strength, trend,
-    volatility, volume,
+    earnings_reaction, finviz, gaps, quarter_series, relative_strength,
+    revisions, trend, volatility, volume,
 )
 from .formatting import _fmt_date
 from .spec import BuildContext, Column, ComputeContext, ExtraField, FilterSpec
@@ -33,7 +33,7 @@ from .spec import BuildContext, Column, ComputeContext, ExtraField, FilterSpec
 
 _GROUP_MODULES = (trend, gaps, volatility, volume, relative_strength,
                   earnings_dates, earnings_current, quarter_series,
-                  earnings_reaction, earnings_metrics)
+                  earnings_reaction, earnings_metrics, revisions)
 
 STANDARD_SPECS: tuple = tuple(s for m in _GROUP_MODULES for s in m.SPECS)
 FINVIZ_SPECS: tuple = finviz.field_specs()
@@ -107,6 +107,13 @@ FIELD_LAYOUT: tuple = (
 
 GROUP_EARNINGS_DATES = "@earnings_dates"
 GROUP_EARNINGS_HISTORY = "@earnings_history"
+# v9.0.0 (Phase 5): the estimate-revision families share one lazy per-ticker
+# load, and it runs LATE: not in the per-ticker loop, but in the funnel, for
+# the rows still alive when the first revision stage is reached (or for the
+# final rows when the families are Display Only). Loading every covered
+# ticker's history in the loop measured +15% on a breakout 3M scan; late it
+# costs what the survivors cost (see `LATE_COMPUTE`).
+GROUP_REVISIONS = "@revisions"
 
 COMPUTE_ORDER: tuple = (
     "sma1", "sma2", "sti", "dist_high", "consec_gaps", "consec_gaps_down",
@@ -256,6 +263,34 @@ GROUP_COMPUTE: dict = {
 def compute_group(name: str, ctx: ComputeContext) -> None:
     """Run a shared compute step (one block that serves several families)."""
     GROUP_COMPUTE[name](ctx)
+
+
+# Shared groups computed after the per-ticker loop, on the funnel's survivors:
+# name -> (hook, the families it fills). `scanner.run_scan` runs a live one
+# right before the first of its stages, or after the last stage when its
+# families are Display Only.
+LATE_COMPUTE: dict = {
+    GROUP_REVISIONS: (revisions.compute_group, revisions.SPECS),
+}
+
+
+def late_groups_live(params) -> list:
+    return [name for name, (_hook, specs) in LATE_COMPUTE.items()
+            if any(s.is_live(params) for s in specs)]
+
+
+def late_specs(name: str) -> tuple:
+    return LATE_COMPUTE[name][1]
+
+
+def compute_late(name: str, ctx: ComputeContext) -> None:
+    LATE_COMPUTE[name][0](ctx)
+
+
+def late_stage_names(name: str, params) -> set:
+    """The funnel stage names a late group's filtering families add."""
+    bctx = BuildContext()
+    return {n for s in late_specs(name) for n, _f in family_stages(s.key, params, bctx)}
 
 
 @lru_cache(maxsize=1)

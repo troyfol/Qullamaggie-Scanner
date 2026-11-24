@@ -52,6 +52,7 @@ from ..ticker_universe import load_universe
 from ..tradestation import BridgeConfig
 from .blacklists import BlacklistManager, normalize_ticker
 from . import source_fills
+from . import revisions_refresh
 from . import earnings_diagnostics
 from .. import earnings_sources
 from .columns import ColumnManager
@@ -614,6 +615,10 @@ class MainWindow(QMainWindow):
         self._finviz_snapshot_blacklist: set[str] = set()
         # Handle for the paced finviz attribute sweep (v7.0.0).
         self._fv_sweep_worker = None
+        # v9.0.0 (Phase 5): the estimate-revisions refresh (sweep or passer
+        # refresh) and, while a passer refresh runs, its context.
+        self._rev_worker = None
+        self._rev_passers = None
         # Counter populated by `_on_zacks_failures` so `_on_zacks_done`
         # can report "added X new to skip list" cleanly. Reset every run.
         self._auto_added_zacks_skips: int = 0
@@ -883,6 +888,31 @@ class MainWindow(QMainWindow):
             self._show_finviz_snapshot_skip_list_editor
         )
         data_menu.addAction(act_fv_skip_list)
+
+        # -- Estimate revisions (v9.0.0, Phase 5) --------------------------
+        data_menu.addSeparator()
+        act_rev_sweep = QAction("Refresh Estimate Revisions...", self)
+        act_rev_sweep.setToolTip(
+            "Refetch finviz's analyst-estimate history (consensus, revisions, "
+            "analyst counts) for every finviz-covered ticker not fetched in "
+            "the last %d days, stalest first. One earnings-page request each "
+            "at the shared finviz pacing - hours for a full run. Not part of "
+            "the market-open update; refuses to start while another finviz "
+            "job runs." % config.ESTIMATE_REVISIONS_STALE_DAYS)
+        act_rev_sweep.triggered.connect(self._refresh_estimate_revisions)
+        data_menu.addAction(act_rev_sweep)
+        act_rev_stop = QAction("Stop Estimate Revisions Refresh", self)
+        act_rev_stop.setToolTip(
+            "Cancel a running revisions refresh. Everything already fetched "
+            "is kept; the next run resumes with whatever is still stalest.")
+        act_rev_stop.triggered.connect(self._stop_estimate_revisions)
+        data_menu.addAction(act_rev_stop)
+        act_rev_status = QAction("Estimate Revisions Coverage...", self)
+        act_rev_status.setToolTip(
+            "How many covered tickers have estimate revisions and how fresh "
+            "they are. Fetches nothing.")
+        act_rev_status.triggered.connect(self._estimate_revisions_status)
+        data_menu.addAction(act_rev_status)
 
         act_prune_orphans = QAction("Prune Orphaned Data...", self)
         act_prune_orphans.setToolTip(
@@ -1569,6 +1599,20 @@ class MainWindow(QMainWindow):
         )
         session_bar.addWidget(self.chk_omit_intra_run)
 
+        # v9.0.0 (Phase 5): two-pass scan for the estimate-revision families.
+        self.chk_refresh_revisions = QCheckBox("Refresh revisions for passers")
+        self.chk_refresh_revisions.setStyleSheet("color: #e0e0e0; font-size: 12px;")
+        self.chk_refresh_revisions.setToolTip(
+            "With an Estimate Revision or Forward P/E row on and End at the "
+            "latest data date: run the funnel without those rows first, "
+            "refetch the passers whose revisions are older than the rows' Max "
+            "fetch age (asks above %d; ~%gs each), then finish the scan. A "
+            "lookup refreshes its typed tickers. Stop during the refresh "
+            "finishes the scan on the data as it stood. Skipped for a "
+            "backdated End." % (config.ESTIMATE_REVISIONS_PASSER_CAP,
+                                config.FINVIZ_MIN_INTERVAL_SEC))
+        session_bar.addWidget(self.chk_refresh_revisions)
+
         btn_reset_session = QPushButton("Reset Session")
         btn_reset_session.setStyleSheet(
             "QPushButton { background: #555; color: white; font-size: 11px; "
@@ -1814,6 +1858,9 @@ class MainWindow(QMainWindow):
         try:
             from PyQt6.QtCore import QTimer
             QTimer.singleShot(10_000, self._maybe_prompt_finviz_sweep)
+            # v9.0.0 (Phase 5): the weekly estimate-revisions offer, after the
+            # attribute one so the two dialogs never stack.
+            QTimer.singleShot(25_000, self._maybe_prompt_revisions_sweep)
         except Exception as exc:
             log.debug("Could not schedule the finviz sweep due-check: %s", exc)
         # Audit 2026-08-12 (SEC-2): main() logs the rejected data-dir override
@@ -3649,6 +3696,20 @@ class MainWindow(QMainWindow):
                     "is still missing.")
         except Exception as exc:
             log.debug("could not write sweep summary line: %s", exc)
+
+    # -- Estimate revisions (v9.0.0, Phase 5): gui/revisions_refresh.py ---
+
+    def _refresh_estimate_revisions(self):
+        revisions_refresh.refresh_menu(self)
+
+    def _stop_estimate_revisions(self):
+        revisions_refresh.stop_menu(self)
+
+    def _estimate_revisions_status(self):
+        revisions_refresh.status_report(self)
+
+    def _maybe_prompt_revisions_sweep(self):
+        revisions_refresh.maybe_prompt_sweep(self)
 
     def _finviz_attribute_status(self):
         """Menu: coverage report. Fetches nothing."""
@@ -6043,16 +6104,28 @@ class MainWindow(QMainWindow):
         self.btn_excel.setEnabled(False)
         self.summary_label.setText("")
         self.status.showMessage("Scanning...")
+        omit_intra = self.chk_omit_intra_run.isChecked()
 
-        self._worker = self._start_worker(
-            ScanWorker(
-                filtered, params_list,
-                sequenced=sequenced,
-                omit_intra_run=self.chk_omit_intra_run.isChecked(),
-            ),
-            progress=self._on_scan_progress,
-            finished=self._on_scan_done,
-        )
+        def _full_scan(_notes=()):
+            self.status.showMessage("Scanning...")
+            self._worker = self._start_worker(
+                ScanWorker(
+                    filtered, params_list,
+                    sequenced=sequenced,
+                    omit_intra_run=omit_intra,
+                ),
+                progress=self._on_scan_progress,
+                finished=self._on_scan_done,
+            )
+
+        # v9.0.0 (Phase 5): "Refresh revisions for passers" - pass 1 without
+        # the revision families, refresh the stale passers, then this scan.
+        if revisions_refresh.wanted(self, params_list, labeled_tfs, sequenced):
+            revisions_refresh.start_scan_prepass(
+                self, filtered, params_list, sequenced=sequenced,
+                omit_intra=omit_intra, run_full=_full_scan)
+            return
+        _full_scan()
 
     def _scan_timeframes(self):
         """``(labeled_tfs, sequenced)`` from the timeframe controls, or None
@@ -6338,12 +6411,24 @@ class MainWindow(QMainWindow):
         self.btn_excel.setEnabled(False)
         self.summary_label.setText("")
         self.status.showMessage("Looking up...")
-        self._worker = self._start_worker(
-            ScanWorker(symbols, params_list, sequenced=sequenced,
-                       omit_intra_run=omit_intra, lookup=True),
-            progress=self._on_scan_progress,
-            finished=self._on_scan_done,
-        )
+
+        def _go(_notes=()):
+            self.status.showMessage("Looking up...")
+            self._worker = self._start_worker(
+                ScanWorker(symbols, params_list, sequenced=sequenced,
+                           omit_intra_run=omit_intra, lookup=True),
+                progress=self._on_scan_progress,
+                finished=self._on_scan_done,
+            )
+
+        # v9.0.0 (Phase 5): a lookup's typed list is its universe, so its
+        # stale tickers are refreshed directly (no pre-pass).
+        if revisions_refresh.wanted(self, params_list, labeled_tfs, sequenced,
+                                    what="Lookup"):
+            revisions_refresh.refresh_then_run(self, symbols, params_list,
+                                               what="Lookup", run=_go)
+            return True
+        _go()
         return True
 
     def _lookup_view_split(self) -> dict:
@@ -6405,6 +6490,9 @@ class MainWindow(QMainWindow):
         if self._worker:
             self._worker.request_stop()
             self.log_panel.write_line("Stop requested...")
+        # v9.0.0 (Phase 5): Stop during a passer refresh stops the refresh;
+        # the scan then runs on the data as it stood.
+        revisions_refresh.on_stop(self)
         ctx = self._lookup_refresh
         if ctx is not None and not ctx["cancelled"]:
             # Stop during a pre-lookup refresh cancels the whole lookup; the
@@ -8144,6 +8232,8 @@ class MainWindow(QMainWindow):
             # is restored; the per-launch seen set starts empty as usual.
             "omit_previously_scanned": self.chk_omit_seen.isChecked(),
             "omit_earlier_period_hits": self.chk_omit_intra_run.isChecked(),
+            # v9.0.0 (Phase 5). Missing on load = off.
+            "refresh_revisions_passers": self.chk_refresh_revisions.isChecked(),
         }
 
         path = _presets_dir() / f"{name.strip()}.json"
@@ -8367,6 +8457,8 @@ class MainWindow(QMainWindow):
             self.chk_omit_intra_run.setChecked(
                 bool(data["omit_earlier_period_hits"])
             )
+        self.chk_refresh_revisions.setChecked(
+            bool(data.get("refresh_revisions_passers", False)))
 
         # If a scan is already on screen (only possible for old presets
         # since v5+ wipe above), re-apply the freshly-loaded view
@@ -8544,6 +8636,8 @@ class MainWindow(QMainWindow):
             getattr(self, "_finnhub_worker", None),
             getattr(self, "_finviz_worker", None),
             getattr(self, "_bridge_worker", None),
+            # v9.0.0 (Phase 5): an estimate-revisions refresh mid-write.
+            getattr(self, "_rev_worker", None),
             # Firefox cookie-wait worker: it polls cookies.sqlite on up to a
             # 6-hour loop and is request_stop()-able. Without it here, closing
             # the app mid cookie-refresh destroys a still-running QThread

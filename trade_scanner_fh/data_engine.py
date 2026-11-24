@@ -2426,6 +2426,36 @@ def load_split_anchors() -> dict[str, pd.Timestamp]:
     return out
 
 
+def split_event_dates(symbol: str, *, share_splits_only: bool = False) -> tuple:
+    """Every corporate-action date in the ticker's cached OHLCV `Stock Splits`
+    column, oldest first (no file / no column / none: empty).
+
+    v9.0.0 (Phase 5): the estimate-revision split guard takes EVERY event
+    (`share_splits_only=False`) — 3-for-2 splits and distributions included,
+    which `is_share_split` deliberately rejects for the momentum anchor.
+    Finviz restates per-share estimates for any split it recognises, so the
+    guard must err toward N/A, the opposite of the anchor's safe direction.
+    Reads only that one column.
+    """
+    p = _parquet_path(symbol)
+    if not p.exists():
+        return ()
+    try:
+        df = pd.read_parquet(p, columns=["Stock Splits"])
+    except Exception:
+        return ()
+    if df.empty:
+        return ()
+    idx = pd.DatetimeIndex(df.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    splits = pd.to_numeric(df["Stock Splits"], errors="coerce").fillna(0.0).to_numpy()
+    keep = (lambda r: is_share_split(r)) if share_splits_only else (
+        lambda r: np.isfinite(r) and r > 0.0 and r != 1.0)
+    return tuple(sorted(pd.Timestamp(ts).normalize()
+                        for ts, r in zip(idx, splits) if keep(float(r))))
+
+
 def rebuild_split_artifacts(
     symbols: Optional[list[str]] = None,
 ) -> dict:

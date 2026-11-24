@@ -357,8 +357,10 @@ def test_panel_has_a_row_for_every_filterable_field(qapp):
 def test_panel_sections_all_start_collapsed(qapp):
     """80 rows laid out flat is unusable. v8.0.0 added the Info section."""
     panel = W.IndicatorPanel()
-    assert len(panel._collapsible_sections) == len(fs.FINVIZ_GROUPS) + 1
+    # + Info (v8.0.0) + Analyst Estimate Revisions (v9.0.0 Phase 5).
+    assert len(panel._collapsible_sections) == len(fs.FINVIZ_GROUPS) + 2
     assert "Info" in panel._collapsible_sections
+    assert "Analyst Estimate Revisions" in panel._collapsible_sections
     for title, (_btn, body) in panel._collapsible_sections.items():
         assert body.isVisibleTo(panel) is False, title
 

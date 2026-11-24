@@ -118,6 +118,13 @@ a = Analysis(
         'trade_scanner_fh.filters.finviz', 'trade_scanner_fh.filters.earnings_block',
         'trade_scanner_fh.filters.earnings_reaction',
         'trade_scanner_fh.filters.earnings_metrics',
+        # v9.0.0 Phase 5: estimate revisions (the store is imported lazily
+        # by finviz_fill and the sweep, so it is named too).
+        'trade_scanner_fh.filters.revisions',
+        'trade_scanner_fh.revisions_metrics',
+        'trade_scanner_fh.revisions_store',
+        'trade_scanner_fh.revisions_sweep',
+        'trade_scanner_fh.gui.revisions_refresh',
         'trade_scanner_fh.earnings_reconcile',
         # (EDGAR earnings modules removed 2026-05-31.)
         # Finviz earnings source (top-priority adjusted) — scraped via

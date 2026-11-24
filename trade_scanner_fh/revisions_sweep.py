@@ -1,0 +1,190 @@
+"""Estimate-revisions refresh (v9.0.0, Phase 5) — Qt-free engine.
+
+One loop serves both producers that exist only for this store:
+
+* the paced SWEEP (`Data -> Refresh Estimate Revisions...`), staleness-ordered
+  over the finviz-covered tickers, offered weekly at launch;
+* the per-run PASSER REFRESH, which refetches the tickers a scan's
+  non-revision funnel kept, when their revisions are older than the row's
+  Max fetch age.
+
+Every fetch is the `ty=ea` page through `finviz_client.fetch_earnings`, so it
+shares the process-wide finviz limiter (and pacing) with the earnings fill;
+the plain quote page carries no estimate arrays (v9 Phase 0 probe), so there
+is no lighter page to use. Only the revision history is stored —
+`earnings_history.parquet` and the snapshot store are not written here.
+
+Resumable by construction: each ticker's file is (re)written as it is
+fetched, and the sweep orders by file age, so a stopped or aborted run picks
+up with whatever is still stalest. Blocks pause, back off and finally abort,
+like the attribute sweep, so a throttle never escalates.
+"""
+from __future__ import annotations
+
+import logging
+import time
+from typing import Callable, Iterable, Optional
+
+from . import config, finviz_client, revisions_store as rs
+
+log = logging.getLogger("scanner.revisions_sweep")
+
+OK = "ok"
+NO_HISTORY = "no_history"        # page fine, no earningsRevisionsData
+NOT_COVERED = "not_covered"      # finviz has no earnings page for it
+BLOCKED = "blocked"
+ERROR = "error"
+
+_BLOCK_KINDS = {
+    finviz_client.FAIL_RATE_LIMITED, finviz_client.FAIL_BLOCKED,
+    finviz_client.FAIL_FORBIDDEN, finviz_client.FAIL_SERVER,
+}
+
+
+class _Stopped(Exception):
+    pass
+
+
+def covered_symbols() -> set:
+    """Tickers finviz covers for earnings: any finviz row in the history
+    store (source, or a merged EPS / revenue source), plus every ticker that
+    already has a revisions file."""
+    out = set(rs.last_fetch_times())
+    try:
+        from . import earnings_history as eh
+        df = eh.load_earnings_history()
+    except Exception as exc:
+        log.warning("covered_symbols: earnings history unreadable: %s", exc)
+        return out
+    if df is None or df.empty:
+        return out
+    mask = None
+    for col in ("source", "eps_source", "rev_source"):
+        if col in df.columns:
+            m = df[col].astype(str) == "finviz"
+            mask = m if mask is None else (mask | m)
+    if mask is not None:
+        out |= {str(t).upper() for t in df.loc[mask, "ticker"].unique()}
+    return out
+
+
+def fetch_ages_days(symbols: Iterable[str], *, now: Optional[float] = None) -> dict:
+    """{TICKER: days since its last revisions fetch, or None if never}."""
+    now = time.time() if now is None else now
+    times = rs.last_fetch_times()
+    out = {}
+    for s in symbols:
+        t = times.get(str(s).upper())
+        out[str(s).upper()] = None if t is None else (now - t) / 86400.0
+    return out
+
+
+def stale_symbols(symbols: Iterable[str], *, max_age_days: float,
+                  skip: Optional[set] = None, now: Optional[float] = None) -> list:
+    """`symbols` whose revisions were never fetched or are older than
+    `max_age_days`, stalest first (never-fetched first, then by age)."""
+    skip = {str(s).upper() for s in (skip or ())}
+    ages = fetch_ages_days([s for s in symbols if str(s).upper() not in skip], now=now)
+    stale = [(s, a) for s, a in ages.items() if a is None or a > max_age_days]
+    stale.sort(key=lambda sa: (sa[1] is not None, -(sa[1] or 0.0), sa[0]))
+    return [s for s, _a in stale]
+
+
+def fetch_one(symbol: str) -> str:
+    """Fetch one ticker's page and merge its revision history. Returns an
+    outcome code; never raises."""
+    from . import finviz_fill
+    sym = (symbol or "").upper().strip()
+    try:
+        data = finviz_client.fetch_earnings(sym)
+    except Exception as exc:
+        log.debug("revisions fetch %s raised: %s", sym, exc)
+        return ERROR
+    if data is None:
+        kind = finviz_client.last_failure_kind()
+        if kind == finviz_client.FAIL_EMPTY:
+            rs.save(sym, None)          # mark the attempt (staleness order)
+            return NOT_COVERED
+        return BLOCKED if kind in _BLOCK_KINDS else ERROR
+    n = finviz_fill.store_page_revisions(sym, data)
+    if n is None:
+        if finviz_client.last_revisions() is None:
+            rs.save(sym, None)
+            return NO_HISTORY
+        return ERROR
+    return OK
+
+
+def run_refresh(
+    symbols: list,
+    *,
+    progress: Optional[Callable] = None,
+    should_stop: Optional[Callable] = None,
+    max_consecutive_blocks: Optional[int] = None,
+    sleep: Callable = time.sleep,
+) -> dict:
+    """Refresh `symbols` in order. `progress(done, total, summary)` every 25
+    tickers and at the end; `should_stop()` is polled before every fetch and
+    during a block pause. Returns the summary dict."""
+    if max_consecutive_blocks is None:
+        max_consecutive_blocks = config.FINVIZ_CONSEC_BLOCK_LIMIT
+    todo = []
+    seen = set()
+    for s in symbols or ():
+        s = str(s).upper().strip()
+        if s and s not in seen:
+            seen.add(s)
+            todo.append(s)
+    summary = {"requested": len(todo), "done": 0, OK: 0, NO_HISTORY: 0,
+               NOT_COVERED: 0, BLOCKED: 0, ERROR: 0, "stopped": False,
+               "aborted": False}
+    if not todo:
+        return summary
+    consecutive = 0
+    block_events = 0
+    pause = config.FINVIZ_INITIAL_BLOCK_PAUSE_SEC
+    try:
+        for i, sym in enumerate(todo, 1):
+            if should_stop is not None and should_stop():
+                summary["stopped"] = True
+                break
+            outcome = fetch_one(sym)
+            summary[outcome] += 1
+            summary["done"] = i
+            if outcome == BLOCKED:
+                consecutive += 1
+                if consecutive >= max_consecutive_blocks:
+                    block_events += 1
+                    if block_events > config.FINVIZ_MAX_BLOCKS_PER_RUN:
+                        log.warning("revisions refresh: %d block events — aborting",
+                                    block_events)
+                        summary["aborted"] = True
+                        raise _Stopped
+                    log.warning("revisions refresh: %d consecutive blocks — pausing "
+                                "%ds (block event %d/%d)", consecutive, pause,
+                                block_events, config.FINVIZ_MAX_BLOCKS_PER_RUN)
+                    slept = 0.0
+                    while slept < pause:
+                        if should_stop is not None and should_stop():
+                            summary["stopped"] = True
+                            raise _Stopped
+                        step = min(2.0, pause - slept)
+                        sleep(step)
+                        slept += step
+                    consecutive = 0
+                    pause = min(pause * 2, config.FINVIZ_MAX_BLOCK_PAUSE_SEC)
+            else:
+                consecutive = 0
+            if progress is not None and (i % 25 == 0 or i == len(todo)):
+                try:
+                    progress(i, len(todo), dict(summary))
+                except Exception:
+                    pass
+    except _Stopped:
+        pass
+    return summary
+
+
+def eta_hours(n: int) -> float:
+    """Rough wall time for `n` fetches at the shared finviz pacing."""
+    return n * config.FINVIZ_MIN_INTERVAL_SEC / 3600.0

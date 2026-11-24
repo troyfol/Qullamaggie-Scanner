@@ -190,30 +190,73 @@ def _extract_top_level_earnings_date(html: str) -> Optional[str]:
     return value if isinstance(value, str) and value.strip() else None
 
 
-def _extract_earnings_data(html: str) -> Optional[list]:
-    """Pull the ``earningsData`` JSON array out of the page HTML.
-    Returns the parsed list (possibly empty) on success, or None when
-    the key isn't present at all.
+def _extract_named_array(html: str, name: str) -> Optional[list]:
+    """Pull the JSON array stored under ``"<name>":`` out of the page HTML.
+    Returns the parsed list (possibly empty) on success, or None when the
+    key isn't present at all.
 
-    Uses ``json.JSONDecoder().raw_decode`` starting at the array's
-    opening bracket — a real JSON scanner that correctly handles
-    brackets / escapes inside string values (naive bracket-counting
-    would miscount a ``]`` embedded in a string). Raises ``ValueError``
-    (caught by the caller → FAIL_PARSE) when the array can't be parsed.
+    Uses ``json.JSONDecoder().raw_decode`` starting at the array's opening
+    bracket — a real JSON scanner that correctly handles brackets / escapes
+    inside string values (naive bracket-counting would miscount a ``]``
+    embedded in a string). Raises ``ValueError`` when the array can't be
+    parsed.
+
+    v9.0.0: generalized from the earningsData-only extractor; the `ty=ea`
+    page's route-init-data object carries `earningsData`,
+    `earningsAnnualData`, `earningsRevisionsData` and `priceReactionData`
+    side by side, and `raw_decode` reads any of them.
     """
-    i = html.find(_KEY)
+    i = html.find(f'"{name}":')
     if i == -1:
         return None
     start = html.find("[", i)
     if start == -1:
-        raise ValueError("earningsData key without an opening bracket")
+        raise ValueError(f"{name} key without an opening bracket")
     try:
         parsed, _end = json.JSONDecoder().raw_decode(html, start)
     except json.JSONDecodeError as exc:
-        raise ValueError(f"earningsData not parseable: {exc}")
+        raise ValueError(f"{name} not parseable: {exc}")
     if not isinstance(parsed, list):
-        raise ValueError("earningsData is not a list")
+        raise ValueError(f"{name} is not a list")
     return parsed
+
+
+def _extract_earnings_data(html: str) -> Optional[list]:
+    """The ``earningsData`` array (see `_extract_named_array`). Raises
+    ``ValueError`` (caught by the caller → FAIL_PARSE) when unparseable."""
+    return _extract_named_array(html, "earningsData")
+
+
+# v9.0.0 (Phase 5): the consensus history and the annual rows ride on the same
+# page. Captured per fetch, in the module-state idiom of the snapshot and the
+# top-level date, so `fetch_earnings` keeps its signature. Never a failure:
+# a page without them (or with an unreadable one) leaves None, and the
+# earnings result is unaffected.
+REVISIONS_KEY = "earningsRevisionsData"
+ANNUAL_KEY = "earningsAnnualData"
+_last_revisions: Optional[list] = None
+_last_annual: Optional[list] = None
+
+
+def last_revisions() -> Optional[list]:
+    """`earningsRevisionsData` of the most recent successful earnings page
+    (verbatim finviz dicts), or None when that page had none. Valid only
+    until the next `fetch_earnings` call."""
+    return _last_revisions
+
+
+def last_annual_data() -> Optional[list]:
+    """`earningsAnnualData` of the most recent successful earnings page, or
+    None. Carries the fiscal-year rows' `fiscalEndDate`."""
+    return _last_annual
+
+
+def _extract_optional_array(html: str, name: str) -> Optional[list]:
+    try:
+        return _extract_named_array(html, name)
+    except ValueError as exc:
+        log.debug("finviz: %s unreadable (%s) — ignored", name, exc)
+        return None
 
 
 def fetch_earnings(symbol: str, *, timeout: float = 25.0) -> Optional[list[dict]]:
@@ -236,9 +279,11 @@ def fetch_earnings(symbol: str, *, timeout: float = 25.0) -> Optional[list[dict]
     # fill takes a hand-typed symbol that never passed through the universe
     # filter at all. quote() then encodes whatever the allowlist permits
     # (`$` and `^` are legal in a query value but must not be raw).
-    global _last_earnings_date
+    global _last_earnings_date, _last_revisions, _last_annual
     _set_snapshot(None)
     _last_earnings_date = None
+    _last_revisions = None
+    _last_annual = None
     sym = config.url_safe_ticker(symbol)
     if not sym:
         log.warning("finviz: refusing implausible symbol %r", symbol)
@@ -306,6 +351,8 @@ def fetch_earnings(symbol: str, *, timeout: float = 25.0) -> Optional[list[dict]
         return None
     if data is not None:
         _last_earnings_date = _extract_top_level_earnings_date(body)
+        _last_revisions = _extract_optional_array(body, REVISIONS_KEY)
+        _last_annual = _extract_optional_array(body, ANNUAL_KEY)
 
     if data is None:
         # No earningsData key. Three-way classification (B2 resilience):

@@ -236,6 +236,10 @@ class _FetchResult:
     # page or a 404). Independent of `rows` — an ETF yields a snapshot and no
     # earnings.
     snapshot: Optional[dict] = None
+    # v9.0.0 (Phase 5): rows in the ticker's estimate-revisions file after
+    # this fetch's history was merged in; None when the page carried no
+    # `earningsRevisionsData` (not a failure) or the write did not happen.
+    revisions_rows: Optional[int] = None
 
 
 def _fetch_one_ticker(
@@ -276,6 +280,12 @@ def _fetch_one_ticker(
             _fvs.queue_row(_snap)
     except Exception as exc:
         log.debug("finviz snapshot harvest failed for %s: %s", sym, exc)
+
+    # v9.0.0 (Phase 5): the consensus history rides on the same page. Stored
+    # per ticker by every `ty=ea` fetch; isolated exactly like the snapshot —
+    # it can never change what the earnings fill reports.
+    if data is not None:
+        out.revisions_rows = store_page_revisions(sym, data)
 
     if data is None:
         kind = finviz_client.last_failure_kind()
@@ -336,6 +346,27 @@ def _fetch_one_ticker(
         out.next_date = _next_date_from_top_level(
             finviz_client.last_earnings_date(), today)
     return out
+
+
+def store_page_revisions(sym: str, earnings_data) -> Optional[int]:
+    """Merge the last page's `earningsRevisionsData` into the ticker's
+    revisions file (`revisions_store`). Returns the file's row count, or None
+    when the page had no such array or the write failed. Never raises.
+
+    Read from `finviz_client`'s per-fetch state, so call it right after
+    `fetch_earnings` and before the next one."""
+    try:
+        rv = finviz_client.last_revisions()
+        if rv is None:
+            return None
+        from . import revisions_store as rs
+        records = rs.normalize_page(rv, earnings_data,
+                                    finviz_client.last_annual_data())
+        n = rs.save(sym, records)
+        return n if n >= 0 else None
+    except Exception as exc:
+        log.warning("finviz revisions store failed for %s: %s", sym, exc)
+        return None
 
 
 def _next_date_from_top_level(value, today: pd.Timestamp) -> Optional[pd.Timestamp]:

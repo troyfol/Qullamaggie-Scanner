@@ -240,6 +240,9 @@ def test_display_only_checkbox_added_to_filter_rows(panel):
         # v9.0.0 Phase 4: earnings-derived metrics.
         "eps_price_div", "rev_price_div", "sue_eps", "sue_rev",
         "beats_nm_eps", "beats_nm_rev",
+        # v9.0.0 Phase 5: estimate revisions + forward P/E compression.
+        "rev_eps_fy", "rev_eps_nq", "rev_sales_fy", "rev_sales_nq",
+        "fwd_pe_compress",
     }
     actual_supported = {
         k for k, row in panel.rows.items() if row.display_only is not None

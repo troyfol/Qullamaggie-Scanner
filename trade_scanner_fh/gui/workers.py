@@ -1806,3 +1806,44 @@ class FinvizSnapshotSweepWorker(QThread):
             log.exception("finviz snapshot sweep failed")
             summary = {"error": str(exc)}
         self.finished_sweep.emit(summary)
+
+
+class RevisionsRefreshWorker(QThread):
+    """Background refresh of the estimate-revisions store (v9.0.0, Phase 5):
+    the paced sweep (`kind="sweep"`) and the per-run passer refresh
+    (`kind="passers"`). One `ty=ea` request per ticker through the shared
+    finviz limiter; only the revision history is written."""
+
+    progress = pyqtSignal(int, int, dict)     # done, total, running summary
+    finished_refresh = pyqtSignal(dict)       # final summary
+
+    def __init__(self, symbols, kind="sweep", parent=None):
+        super().__init__(parent)
+        self._symbols = list(symbols or [])
+        self.kind = kind
+        self._stop = False
+
+    def stop(self):
+        """Cooperative cancel: finishes the current ticker; everything
+        already fetched is kept."""
+        self._stop = True
+
+    # The window's closeEvent stops workers through this name.
+    request_stop = stop
+
+    def run(self):
+        summary = {}
+        try:
+            from .. import revisions_sweep as rsw
+            summary = rsw.run_refresh(
+                self._symbols,
+                progress=lambda d, t, s: self.progress.emit(d, t, s),
+                should_stop=lambda: self._stop,
+            )
+        except Exception as exc:
+            # An uncaught exception in QThread.run() can abort the process
+            # under PyInstaller windowed mode, so it is reported as a result.
+            log.exception("estimate revisions refresh failed")
+            summary = {"error": str(exc)}
+        summary["kind"] = self.kind
+        self.finished_refresh.emit(summary)
