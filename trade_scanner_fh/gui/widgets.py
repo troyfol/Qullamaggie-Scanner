@@ -683,6 +683,13 @@ class IndicatorPanel(QScrollArea):
             "Info fields are shown, never filtered — use Display Only "
             "(the red box) to add this column to the results.")
 
+    def _quality_proxy_row(self, key: str):
+        """v9.0.0 (Phase 6): the FCF/NI proxy row explains itself on hover —
+        what it measures and that its values are current, not point-in-time
+        (the row's label says the latter too)."""
+        from ..filters import quality as _q
+        self.rows[key].setToolTip(_q.ROW_TIP)
+
     def _wire_backward_only_fields(self, key: str):
         """Grey out a series row's `Series` selector while `Backward Only`
         is checked. Shared by all eight series rows (beats, growth, accel).
@@ -1691,6 +1698,16 @@ def header_tooltip(key: str):
     return HEADER_TOOLTIPS.get(key)
 
 
+#: Export header overrides, by column key (v9.0.0: the FCF/NI proxy's
+#: export header says "current values, not point-in-time").
+EXPORT_HEADERS: dict[str, str] = _reg.export_headers()
+
+
+def export_header(header: str, key) -> str:
+    """The header an export writes for column `key` (shown as `header`)."""
+    return EXPORT_HEADERS.get(key, header) if key else header
+
+
 def _tip_date(value, fmt: str = "%Y-%m-%d"):
     if value is None:
         return None
@@ -1770,6 +1787,8 @@ def cell_tooltip(key: str, row_data):
     tip = _revisions_tooltip(key, row_data)
     if tip is not None:
         return tip
+    if key == "fcf_ni_proxy":
+        return _quality_tooltip(row_data)
     if key == "rs_line_high":
         bench = row_data.get("_rs_line_bench")
         return f"RS line vs {bench}" if bench else None
@@ -1876,6 +1895,34 @@ def _revisions_tooltip(key: str, row_data):
     if key == prefix:
         return f"{what}: {then} → {now} ({window}-day window){tail}"
     return f"{what} as of {now}{tail}" if what and now else None
+
+
+_QUALITY_NA = {
+    "no snapshot store": "no finviz snapshot store",
+    "no snapshot row": "no finviz snapshot for this ticker",
+    "no P/E": "finviz prints no P/E (a loss, or no data)",
+    "no P/FCF": "finviz prints no P/FCF (negative free cash flow, or no data)",
+    "P/E not positive": "P/E is not positive",
+    "P/FCF not positive": "P/FCF is not positive",
+}
+
+
+def _quality_tooltip(row_data):
+    """v9.0.0 (Phase 6): the FCF/NI proxy's inputs and snapshot date, or why
+    it is N/A — always with "current values, not point-in-time"."""
+    basis = row_data.get("_fcf_ni_proxy_basis")
+    if not isinstance(basis, (tuple, list)) or len(basis) != 4:
+        return None
+    pe, pfcf, fetched, reason = basis
+    tail = (f" · finviz snapshot of {fetched}" if fetched else "") + \
+        " · current values, not point-in-time"
+    if reason:
+        return f"N/A: {_QUALITY_NA.get(reason, reason)}" + tail
+    value = row_data.get("fcf_ni_proxy")
+    try:
+        return f"P/E {pe:.2f} ÷ P/FCF {pfcf:.2f} = {float(value):.2f}" + tail
+    except (TypeError, ValueError):
+        return None
 
 
 def _er_reaction_tooltip(row_data):

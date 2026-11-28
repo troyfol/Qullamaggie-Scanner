@@ -188,7 +188,17 @@ def test_describe_lists_every_entry_and_is_json():
     json.dumps(d)
     fv = [e for e in d if e["kind"] == "finviz"]
     assert fv and all(e["point_in_time"] is False for e in fv)
-    assert all(e["point_in_time"] for e in d if e["kind"] == "standard")
+    # v9.0.0 Phase 6: a family is NOT point-in-time exactly when it reads the
+    # finviz snapshot (no history kept) — a future snapshot-backed family
+    # cannot slip in flagged point-in-time, and no other family is flagged
+    # current-only. Phases 8 and 9 rely on the flag.
+    from trade_scanner_fh.filters.spec import NEEDS_SNAPSHOT
+    for e in d:
+        assert (e["point_in_time"] is False) == (NEEDS_SNAPSHOT in e["needs"]), e["key"]
+    assert [e["key"] for e in d if e["kind"] == "standard"
+            and not e["point_in_time"]] == ["fcf_ni_proxy"]
+    assert set(R.non_point_in_time_keys()) == {
+        e["key"] for e in d if not e["point_in_time"]}
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -343,6 +353,8 @@ def test_funnel_order_matches_v820_with_every_family_filtering():
         # v9.0.0 Phase 5
         "EPS Rev FY (", "EPS Rev NQ (", "Sales Rev FY (", "Sales Rev NQ (",
         "Fwd P/E ratio (",
+        # v9.0.0 Phase 6
+        "FCF/NI Proxy (current) >=",
     ]
     assert len(names) == len(expect_prefixes), names
     for got, want in zip(names, expect_prefixes):

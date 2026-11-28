@@ -21,8 +21,8 @@ from typing import Optional
 
 from . import (
     earnings_block, earnings_current, earnings_dates, earnings_metrics,
-    earnings_reaction, finviz, gaps, quarter_series, relative_strength,
-    revisions, trend, volatility, volume,
+    earnings_reaction, finviz, gaps, quality, quarter_series,
+    relative_strength, revisions, trend, volatility, volume,
 )
 from .formatting import _fmt_date
 from .spec import BuildContext, Column, ComputeContext, ExtraField, FilterSpec
@@ -33,7 +33,7 @@ from .spec import BuildContext, Column, ComputeContext, ExtraField, FilterSpec
 
 _GROUP_MODULES = (trend, gaps, volatility, volume, relative_strength,
                   earnings_dates, earnings_current, quarter_series,
-                  earnings_reaction, earnings_metrics, revisions)
+                  earnings_reaction, earnings_metrics, revisions, quality)
 
 STANDARD_SPECS: tuple = tuple(s for m in _GROUP_MODULES for s in m.SPECS)
 FINVIZ_SPECS: tuple = finviz.field_specs()
@@ -114,6 +114,10 @@ GROUP_EARNINGS_HISTORY = "@earnings_history"
 # ticker's history in the loop measured +15% on a breakout 3M scan; late it
 # costs what the survivors cost (see `LATE_COMPUTE`).
 GROUP_REVISIONS = "@revisions"
+# v9.0.0 (Phase 6): the FCF/NI proxy reads two finviz snapshot fields the
+# finviz join does not carry unless their rows are on; late for the same
+# reason (only the survivors are looked up).
+GROUP_QUALITY = "@quality"
 
 COMPUTE_ORDER: tuple = (
     "sma1", "sma2", "sti", "dist_high", "consec_gaps", "consec_gaps_down",
@@ -271,6 +275,7 @@ def compute_group(name: str, ctx: ComputeContext) -> None:
 # families are Display Only.
 LATE_COMPUTE: dict = {
     GROUP_REVISIONS: (revisions.compute_group, revisions.SPECS),
+    GROUP_QUALITY: (quality.compute_group, quality.SPECS),
 }
 
 
@@ -386,6 +391,19 @@ def result_columns() -> list:
 
 def header_tooltips() -> dict:
     return {c.key: c.tooltip for c in declared_columns().values() if c.tooltip}
+
+
+def export_headers() -> dict:
+    """`{column key: export header}` for the columns whose export header
+    differs from the table's (v9.0.0)."""
+    return {c.key: c.export_header for c in declared_columns().values()
+            if c.export_header}
+
+
+def non_point_in_time_keys() -> list:
+    """The families whose values are current, not as of the scan End (every
+    snapshot-backed one). Phases 8 and 9 read this flag."""
+    return [s.key for s in ALL_SPECS if not s.point_in_time]
 
 
 def family_of_column(key: str) -> Optional[str]:

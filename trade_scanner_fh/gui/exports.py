@@ -39,7 +39,7 @@ from PyQt6.QtWidgets import QDialog, QFileDialog, QMessageBox
 
 from .. import config
 from .dialogs import ExcelExportDialog
-from .widgets import _fmt_date, RESULT_COLUMNS
+from .widgets import _fmt_date, RESULT_COLUMNS, export_header
 
 # Same logger channel as main_window so the extracted log lines keep
 # their historical "scanner.gui" tag in the panel / subsystem files.
@@ -188,7 +188,9 @@ class ExportsController:
             entry = by_key.get(key)
             if entry is None:
                 continue
-            data_cols.append((entry[0], key))
+            # v9.0.0: a column may export under a longer header (the FCF/NI
+            # proxy's "current values, not point-in-time").
+            data_cols.append((export_header(entry[0], key), key))
         # Unique headers BEFORE the frame is built — it is keyed by header.
         out_cols: list[tuple[str, Optional[str]]] = []
         for header, key in _unique_export_headers(data_cols):
@@ -543,7 +545,7 @@ class ExportsController:
             active = []
         layout = active if active else list(RESULT_COLUMNS)
         by_key = {k: (h, f) for h, k, f in layout}
-        data = [(by_key[k][0], k) for k in keys if k in by_key]
+        data = [(export_header(by_key[k][0], k), k) for k in keys if k in by_key]
         out: list[tuple[str, "str | None", bool]] = []
         # Same header de-duplication as `_build_export_df`, so the two lists
         # agree cell for cell — see `_unique_export_headers`.
@@ -625,7 +627,7 @@ class ExportsController:
                     active = list(win.results_table.active_columns)
                 except (AttributeError, RuntimeError):
                     active = list(RESULT_COLUMNS)
-                headers = [h for (h, _key, _fmt) in active][:cols]
+                headers = [export_header(h, key) for (h, key, _fmt) in active][:cols]
                 with open(path, "w", encoding="utf-8", newline="") as f:
                     w = csv.writer(f, quoting=csv.QUOTE_MINIMAL)
                     w.writerow(headers)

@@ -196,7 +196,7 @@ def test_every_v_column_has_a_header_tooltip_and_nothing_else_does():
                           "eps_price_div", "rev_price_div", "sue_eps", "sue_rev",
                           "beats_nm_eps", "beats_nm_rev",
                           "rev_eps_fy", "rev_eps_nq", "rev_sales_fy",
-                          "rev_sales_nq", "fwd_pe_compress")
+                          "rev_sales_nq", "fwd_pe_compress", "fcf_ni_proxy")
           for c in R.get(k).columns}
     assert v_keys | v9 == set(W.HEADER_TOOLTIPS)
     tip = W.header_tooltip("accel_rev_surp_vals")

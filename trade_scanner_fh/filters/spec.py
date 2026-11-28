@@ -121,6 +121,9 @@ class Column:
     header: str
     fmt: Callable
     tooltip: Optional[str] = None
+    # v9.0.0: the header an export writes when it must say more than the
+    # table can (the FCF/NI proxy's "current values, not point-in-time").
+    export_header: Optional[str] = None
 
 
 # ─────────────────────────────────────────────────────────────────────────

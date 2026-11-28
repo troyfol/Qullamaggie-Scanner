@@ -243,6 +243,9 @@ def test_display_only_checkbox_added_to_filter_rows(panel):
         # v9.0.0 Phase 5: estimate revisions + forward P/E compression.
         "rev_eps_fy", "rev_eps_nq", "rev_sales_fy", "rev_sales_nq",
         "fwd_pe_compress",
+        # v9.0.0 Phase 6: the earnings-quality proxy (a standard row placed
+        # in Finviz Additional -> Valuation).
+        "fcf_ni_proxy",
     }
     actual_supported = {
         k for k, row in panel.rows.items() if row.display_only is not None

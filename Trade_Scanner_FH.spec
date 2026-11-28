@@ -125,6 +125,8 @@ a = Analysis(
         'trade_scanner_fh.revisions_store',
         'trade_scanner_fh.revisions_sweep',
         'trade_scanner_fh.gui.revisions_refresh',
+        # v9.0.0 Phase 6: the FCF/NI proxy.
+        'trade_scanner_fh.filters.quality',
         'trade_scanner_fh.earnings_reconcile',
         # (EDGAR earnings modules removed 2026-05-31.)
         # Finviz earnings source (top-priority adjusted) — scraped via
