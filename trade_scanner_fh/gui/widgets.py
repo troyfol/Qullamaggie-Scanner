@@ -33,6 +33,7 @@ from PyQt6.QtWidgets import (
 )
 
 from .. import config
+from .. import scoring as _scoring
 from ..filters import registry as _reg
 from ..filters.formatting import (  # noqa: F401 (re-exported: identity matters)
     _fmt_date, _fmt_fv_bool, _fmt_fv_num, _fmt_period_pct,
@@ -980,7 +981,8 @@ class IndicatorPanel(QScrollArea):
     def build_scan_params(self, start: date, end: date,
                           earnings_dates_only: bool = False,
                           earnings_data_only: bool = False,
-                          match_color_tolerance_days: int = 1):
+                          match_color_tolerance_days: int = 1,
+                          score_config: dict | None = None):
         """Read all controls and build a ScanParams.
 
         Both `earnings_dates_only` and `earnings_data_only` come from
@@ -994,13 +996,18 @@ class IndicatorPanel(QScrollArea):
         matching an indicator date against an earnings report date in
         the ResultsTable color-pairing. Default 1 — covers timing
         offsets like after-hours report vs next-day price reaction.
-        Persisted via QSettings; passed through from MainWindow."""
+        Persisted via QSettings; passed through from MainWindow.
+
+        `score_config` (v9.0.0) is the composite score's settings as JSON
+        (`scoring.ScoreConfig.to_json`); MainWindow owns them, like the
+        colour rules. None = scoring off."""
         return self._ScanParams(
             start_date=start,
             end_date=end,
             earnings_dates_only=earnings_dates_only,
             earnings_data_only=earnings_data_only,
             match_color_tolerance_days=int(match_color_tolerance_days),
+            score_config=dict(score_config or {}),
             # Every family's toggles and parameters, read off its row the
             # way its registry entry declares (`Param.read`), plus the
             # finviz_filters dict.
@@ -1171,6 +1178,9 @@ class IndicatorPanel(QScrollArea):
 # so a scraped static value is never mistaken for a per-period one.
 RESULT_COLUMNS = _reg.result_columns()
 _finviz_result_columns = _reg.finviz.result_columns
+# Header / formatter by key (the score tooltip names and formats factors).
+_RESULT_HEADERS: dict = {k: h for h, k, _f in RESULT_COLUMNS}
+_RESULT_FORMATS: dict = {k: f for _h, k, f in RESULT_COLUMNS}
 
 # The four accelerating filters' column prefixes, in RESULT_COLUMNS
 # order. Used by the match-colour anchoring below.
@@ -1789,6 +1799,8 @@ def cell_tooltip(key: str, row_data):
         return tip
     if key == "fcf_ni_proxy":
         return _quality_tooltip(row_data)
+    if key in (_scoring.SCORE_COL, _scoring.RANK_COL):
+        return _score_tooltip(key, row_data)
     if key == "rs_line_high":
         bench = row_data.get("_rs_line_bench")
         return f"RS line vs {bench}" if bench else None
@@ -1923,6 +1935,77 @@ def _quality_tooltip(row_data):
         return f"P/E {pe:.2f} ÷ P/FCF {pfcf:.2f} = {float(value):.2f}" + tail
     except (TypeError, ValueError):
         return None
+
+
+def score_factor_label(column: str) -> str:
+    """A score factor's display name: its results-table header, a Q-k
+    column's type label with its quarter, or the key itself."""
+    hit = _RESULT_HEADERS.get(column)
+    if hit:
+        return hit
+    m = _Q_COL_RE.match(column or "")
+    if m is not None:
+        label = EARNINGS_COLUMN_TYPE_LABELS.get(f"q_{m.group(2)}")
+        if label:
+            return label.replace("Q-X", f"Q-{m.group(1)}")
+    return str(column)
+
+
+def _score_value_text(column: str, value) -> str:
+    fmt = _RESULT_FORMATS.get(column)
+    try:
+        if fmt is not None:
+            return str(fmt(value))
+        return f"{float(value):g}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _score_tooltip(key: str, row_data):
+    """v9.0.0 (Phase 7): how a row's Score was made — every active factor's
+    value and points — or why it has none."""
+    basis = row_data.get(_scoring.BASIS_COL)
+    if isinstance(basis, (tuple, list)) and tuple(basis) == _scoring.LOOKUP_BASIS:
+        return ("N/A in a lookup — the score ranks a ticker against the "
+                "scan's survivors, which a lookup does not run")
+    if not isinstance(basis, (tuple, list)) or len(basis) != 5:
+        return None
+    method, need, factors, inactive, n_scored = basis
+    score = row_data.get(_scoring.SCORE_COL)
+    has_score = score is not None and not pd.isna(score)
+    if key == _scoring.RANK_COL:
+        rank = row_data.get(_scoring.RANK_COL)
+        if not has_score or rank is None or pd.isna(rank):
+            return None
+        return f"Rank {int(rank)} of {n_scored} scored row(s) in this period"
+    vol = row_data.get(_scoring.VOLUME_COL)
+    if not has_score and vol is not None and not pd.isna(vol) and float(vol) <= 0:
+        return ("No score: the ticker did not trade in the scan window "
+                "(zero volume), so it is left out of the scoring")
+    neutral = _scoring.NEUTRAL.get(method, 0.0)
+    lines = [f"{_scoring.METHOD_LABELS.get(method, method)} over "
+             f"{len(factors)} factor(s)"]
+    for col, direction, weight in factors:
+        value = row_data.get(col)
+        pts = row_data.get(_scoring.pts_col(col))
+        word = "higher" if direction == _scoring.HIGHER else "lower"
+        w = f", ×{float(weight):g}" if float(weight) != 1.0 else ""
+        label = score_factor_label(col)
+        if pts is None or pd.isna(pts):
+            lines.append(f"{label}: no value → {neutral:g} (neutral)")
+        else:
+            lines.append(f"{label} {_score_value_text(col, value)} → "
+                         f"{float(pts):.1f} ({word} is better{w})")
+    n = row_data.get(_scoring.COUNT_COL)
+    if not has_score:
+        got = 0 if n is None or pd.isna(n) else int(n)
+        lines.append(f"No score: {got} factor value(s), needs {need}")
+    else:
+        lines.append(f"Score {float(score):.2f}")
+    if inactive:
+        lines.append("Inactive (not in this scan): "
+                     + ", ".join(score_factor_label(c) for c in inactive))
+    return "\n".join(lines)
 
 
 def _er_reaction_tooltip(row_data):

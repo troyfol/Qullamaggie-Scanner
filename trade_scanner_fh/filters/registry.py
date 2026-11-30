@@ -79,6 +79,9 @@ FINVIZ_FILTERS = ExtraField("finviz_filters", dict, default_factory=dict)
 EARNINGS_DATES_ONLY = ExtraField("earnings_dates_only", bool, False)
 EARNINGS_DATA_ONLY = ExtraField("earnings_data_only", bool, False)
 MATCH_TOLERANCE = ExtraField("match_color_tolerance_days", int, 1)
+# v9.0.0 (Phase 7): the composite score's settings (`scoring.ScoreConfig`
+# as JSON). Empty = scoring off, so every v8.2.0 preset scans unchanged.
+SCORE_CONFIG = ExtraField("score_config", dict, default_factory=dict)
 
 _DEFERRED = object()     # FIELD_LAYOUT marker: every family's deferred tail
 
@@ -103,6 +106,7 @@ FIELD_LAYOUT: tuple = (
     "consec_rev_growth", "accel_eps_surp", "accel_rev_surp", "accel_eps_yoy",
     "accel_rev_yoy",
     _DEFERRED,
+    SCORE_CONFIG,
 )
 
 GROUP_EARNINGS_DATES = "@earnings_dates"
@@ -148,7 +152,12 @@ STAGE_ORDER: tuple = (
 )
 
 COLUMN_ORDER: tuple = (
-    "symbol", "chg", "close", "pct_gain", "gain_start_date",
+    "symbol",
+    # v9.0.0 (Phase 7): Rank and Score straight after Ticker (owner
+    # decision). Only a scored scan has them, so the v8.2.0 order is
+    # unchanged.
+    "score_rank", "score",
+    "chg", "close", "pct_gain", "gain_start_date",
     "pct_gain_post_split", "post_split_start_date", "sti", "dist_high_pct",
     "adr_pct", "adr_dollar", "adr_stop", "atr", "atr_stop", "bbw", "atr_ratio",
     "hv", "yz_vol", "atr_pct", "hv_rank", "hv_pct", "price_zscore", "beta_calc",
@@ -368,7 +377,10 @@ def display_only_fails(params, row: dict) -> dict:
 # ─────────────────────────────────────────────────────────────────────────
 
 def declared_columns() -> dict:
+    from .. import scoring       # lazy: scoring imports filters.spec
     cols = {c.key: c for c in CORE_COLUMNS}
+    for c in scoring.COLUMNS:
+        cols[c.key] = c
     cols[earnings_current.LAST_REPORT_COLUMN.key] = earnings_current.LAST_REPORT_COLUMN
     for c in earnings_current.ESTIMATE_COLUMNS:
         cols[c.key] = c

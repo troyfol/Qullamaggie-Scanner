@@ -769,7 +769,8 @@ def test_hidden_fv_types_round_trip_through_a_preset(window, tmp_parquets):
     window._save_preset()
     data = json.loads((tmp_parquets / "presets" / "fvp.json")
                       .read_text(encoding="utf-8"))
-    assert data["_preset_version"] == 7
+    # v9.0.0 (Phase 7) bumped the schema to 8 (`score_config`).
+    assert data["_preset_version"] == 8
     assert data["hidden_fv_col_types"] == ["fv_info", "fv_valuation"]
 
     window._hidden_fv_col_types = set()

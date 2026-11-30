@@ -138,9 +138,12 @@ def test_compute_ticker_all_disabled_produces_always_on_keys_only(tmp_path, monk
     # split-anchor work: RESULT_COLUMNS only renders a key that is present in
     # the frame, so gating them behind a toggle would hide them on exactly the
     # filterless scan where comparing the two measurements is most useful.
+    #
+    # v9.0.0 (Phase 7): the hidden `_window_volume` (the window's total
+    # volume) — the composite score leaves a ticker that did not trade out.
     assert set(row.keys()) == {
         "symbol", "close", "price", "pct_gain", "gain_start_date",
-        "pct_gain_post_split", "post_split_start_date",
+        "pct_gain_post_split", "post_split_start_date", "_window_volume",
     }
 
 

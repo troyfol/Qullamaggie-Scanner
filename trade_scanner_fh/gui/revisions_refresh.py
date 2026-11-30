@@ -306,11 +306,15 @@ def live_specs(params_list) -> list:
 
 
 def without_revisions(p):
-    """`p` with every revision family off (the pre-pass funnel)."""
+    """`p` with every revision family off (the pre-pass funnel) — and the
+    composite score off (v9.0.0, Phase 7): Keep top N on the pre-pass would
+    rank without the revision factors and cut passers before their
+    revisions were refreshed."""
     off = {}
     for s in frev.SPECS:
         off[s.enabled_attr] = False
         off[s.display_attr] = False
+    off["score_config"] = {}
     return dataclasses.replace(p, **off)
 
 

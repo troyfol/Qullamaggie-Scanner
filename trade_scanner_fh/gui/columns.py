@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 
+from ..scoring import LEAD_COLUMNS
 from .dialogs import ColumnsManagerDialog
 from .widgets import _Q_COL_RE, RESULT_COLUMNS
 
@@ -384,6 +385,16 @@ def merge_new_columns_right(base: list, canonical: list) -> list:
     out = [k for k in base if k in in_scan]
     placed = set(out)
     sides_shown = {s for s in map(_q_block_side, out) if s}
+    # v9.0.0 (Phase 7, owner decision): new Rank / Score columns go straight
+    # after Ticker, not to the right edge. With no Ticker in `base` (an empty
+    # base: the first scan) the canonical order below already has them
+    # there.
+    if "symbol" in out:
+        at = out.index("symbol") + 1
+        for key in [k for k in canonical if k in LEAD_COLUMNS and k not in placed]:
+            out.insert(at, key)
+            placed.add(key)
+            at += 1
     for i, key in enumerate(canonical):
         if key in placed:
             continue

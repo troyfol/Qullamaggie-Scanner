@@ -127,6 +127,8 @@ a = Analysis(
         'trade_scanner_fh.gui.revisions_refresh',
         # v9.0.0 Phase 6: the FCF/NI proxy.
         'trade_scanner_fh.filters.quality',
+        # v9.0.0 Phase 7: the composite score (the dialog is imported lazily).
+        'trade_scanner_fh.scoring', 'trade_scanner_fh.gui.score_dialog',
         'trade_scanner_fh.earnings_reconcile',
         # (EDGAR earnings modules removed 2026-05-31.)
         # Finviz earnings source (top-priority adjusted) — scraped via

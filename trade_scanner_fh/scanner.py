@@ -22,7 +22,7 @@ from typing import Callable, Literal, Optional
 import numpy as np
 import pandas as pd
 
-from . import config, indicators
+from . import config, indicators, scoring
 from .data_engine import load_ohlcv
 from .filters import registry as _reg
 from .filters.spec import NEEDS_BENCHMARKS, NEEDS_DATES, NEEDS_SECTOR, ComputeContext
@@ -219,6 +219,10 @@ class ScanResult:
     # per-ticker report can say why a ticker is missing instead of leaving a
     # silent gap. Empty for ordinary scans.
     outcomes: dict = field(default_factory=dict)
+    # v9.0.0 (Phase 7): the scored survivors BEFORE "Score: keep top N" cut
+    # them (None when nothing was cut), so the Score… dialog can re-score
+    # on screen and bring cut rows back without re-scanning.
+    score_pool: Optional[pd.DataFrame] = None
 
     def funnel_summary(self) -> str:
         parts = []
@@ -272,6 +276,13 @@ def lookup_params(params: ScanParams, *, display_only: bool):
         notes.append(
             f"Top {p.top_pct_cutoff:g}% Gain not applied — it ranks a ticker "
             f"against the whole scan, which a lookup does not run.")
+    # v9.0.0 (Phase 7): the same for the composite score. The settings stay
+    # on (run_scan then shows Score and Rank as N/A rather than leaving the
+    # columns out).
+    if scoring.config_of(p).enabled:
+        notes.append(
+            "Score and Rank not computed (shown N/A) — the score ranks a "
+            "ticker against the scan's survivors, which a lookup does not run.")
     if not display_only:
         return p, notes
     if p.min_price_enabled:
@@ -365,6 +376,13 @@ def _compute_ticker(
     ps_pct, ps_start = indicators.pct_gain_post_split(window, split_anchor)
     row["pct_gain_post_split"] = ps_pct
     row["post_split_start_date"] = ps_start
+    # v9.0.0 (Phase 7): the window's total volume, hidden. A ticker that did
+    # not trade at all in the window gets no composite score (owner decision:
+    # its flat, unchanged price reads as the "quietest" stock on every
+    # volatility factor). Always present, so a re-score on screen of an
+    # unscored scan drops the same rows a scored scan would.
+    vol = window["Volume"].to_numpy() if "Volume" in window.columns else None
+    row[scoring.VOLUME_COL] = float(np.nansum(vol)) if vol is not None else np.nan
 
     # Phase 3 I2 + Phase 8 §8.5: every indicator below is gated on
     # `_enabled OR _display_only`. Display-only computes the value
@@ -872,6 +890,39 @@ def _resolve_report_dates_as_of(last_e, next_e, end_ts, ticker_hist):
 
     next_r = min(future_dates) if future_dates else None
     return last_r, next_r
+
+
+def _score_stage(current: pd.DataFrame, cfg, result, lookup: bool) -> pd.DataFrame:
+    """v9.0.0 (Phase 7): score the period's survivors and, with Keep top N,
+    cut them as a funnel stage. A lookup is never scored (Score / Rank N/A,
+    see `lookup_params`). A failure here must not cost the scan its rows."""
+    if lookup:
+        return scoring.mark_lookup(current)
+    try:
+        scored, info = scoring.score_frame(current, cfg)
+    except Exception as exc:
+        log.warning("Score skipped: %s", exc, exc_info=True)
+        return current
+    log.info("  %s", info.log_line())
+    if not cfg.keep_top_n:
+        return scored
+    if not info.active:
+        result.notes.append(
+            f"Score: keep top {cfg.keep_top_n} skipped — none of the score's "
+            f"factors is in this scan, so no row has a score.")
+        return scored
+    before = len(scored)
+    kept = scoring.keep_top(scored, cfg.keep_top_n)
+    if len(kept) < before:
+        result.score_pool = scored.reset_index(drop=True)
+    result.funnel.append(FunnelStage(f"Score: keep top {cfg.keep_top_n}",
+                                     len(kept), before))
+    log.info("  Score: keep top %d: %d -> %d", cfg.keep_top_n, before, len(kept))
+    tie = scoring.cut_ties(scored, kept)
+    if tie is not None:
+        log.info("  Score: %d rows tied at rank %d, %d kept (by %% Gain, then "
+                 "ticker)", tie[1], tie[0], tie[2])
+    return kept
 
 
 def _late_compute(frame: pd.DataFrame, params: ScanParams, group: str,
@@ -1556,6 +1607,13 @@ def run_scan(
     for g in list(late_pending):
         current = _late_compute(current, params, g, context, result, cancel_token)
         del late_pending[g]
+
+    # ── v9.0.0 (Phase 7): composite score ──
+    # Over this period's survivors, after every stage, Top X% and the late
+    # columns (a Display Only revision factor is filled just above).
+    score_cfg = scoring.config_of(params)
+    if score_cfg.enabled:
+        current = _score_stage(current, score_cfg, result, lookup)
 
     # ── Period notes ──
     # Counted over `computed` (every ticker the scan evaluated) rather than

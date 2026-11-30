@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from .. import config
+from .. import config, scoring
 from ..data_engine import (
     _last_cached_date, cached_spans, clear_ohlcv_cache, download_many,
     download_one, find_interior_gaps, load_suspect_sessions, median_dollar_volume,
@@ -47,6 +47,10 @@ class WorkerScanResult:
     # happened to each requested ticker (`ScanResult.outcomes`).
     lookup: bool = False
     period_outcomes: dict = field(default_factory=dict)
+    # v9.0.0 (Phase 7): per period, the scored survivors before "Score: keep
+    # top N" (only for periods where the cut removed rows). The Score…
+    # dialog re-scores from these without re-scanning.
+    period_pools: dict = field(default_factory=dict)
 
     def total_unique_symbols(self) -> set[str]:
         """Union of `symbol` across every period's DataFrame."""
@@ -122,6 +126,7 @@ class ScanWorker(QThread):
         period_results: dict[str, pd.DataFrame] = {}
         period_order: list[str] = []
         period_outcomes: dict[str, dict] = {}
+        period_pools: dict[str, pd.DataFrame] = {}
         all_errors: list = []
         total_elapsed = 0.0
         n = len(self.params_list)
@@ -194,9 +199,14 @@ class ScanWorker(QThread):
                 if df is None:
                     df = pd.DataFrame()
                 # Sort each period's results by pct_gain descending so the
-                # table view is immediately useful when the user picks a period
+                # table view is immediately useful when the user picks a
+                # period — and, when the period is scored (v9.0.0), by Rank
+                # (ties stay in % Gain order). Unscored: exactly as before.
                 if not df.empty and "pct_gain" in df.columns:
-                    df = df.sort_values("pct_gain", ascending=False).reset_index(drop=True)
+                    df = scoring.sort_results(df)
+                pool = getattr(result, "score_pool", None)
+                if pool is not None:
+                    period_pools[label] = scoring.sort_results(pool)
 
                 period_results[label] = df
                 period_order.append(label)
@@ -227,6 +237,7 @@ class ScanWorker(QThread):
             sequenced=self.sequenced,
             lookup=self.lookup,
             period_outcomes=period_outcomes,
+            period_pools=period_pools,
         )
         # Emit `finished` even after a crash — the slot needs to know
         # the scan ended so it can re-enable the Scan button.

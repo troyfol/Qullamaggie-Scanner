@@ -39,6 +39,7 @@ from PyQt6.QtWidgets import (
 
 from .. import __version__, config, finnhub_client, scan_history
 from .. import hotkey as hotkey_mod
+from .. import scoring
 from ..data_engine import (
     cached_symbols, check_schema_version, describe_suspect_session,
     load_ohlcv, load_suspect_sessions, rebuild_ticker, reference_sessions,
@@ -147,7 +148,10 @@ _DataDirPath = config.DataDirPath
 # tells the loader a preset's finviz bounds were written against the OLD
 # ranges and need `finviz_snapshot.migrate_v7_bounds` so an open bound stays
 # open — the reason this bump is load-bearing, not cosmetic.
-PRESET_SCHEMA_VERSION = 7
+#
+# v8 (v9.0.0): `score_config`, the composite score (`scoring.ScoreConfig`).
+# A preset without it loads with scoring off (invariant 80).
+PRESET_SCHEMA_VERSION = 8
 
 # ============================================================================
 # Main window
@@ -1329,6 +1333,20 @@ class MainWindow(QMainWindow):
         self.btn_color_rules.clicked.connect(self._open_color_rules_dialog)
         type_row.addWidget(self.btn_color_rules)
 
+        # ── Same row: the composite score (v9.0.0, Phase 7) ───────────
+        type_row.group()
+        self.btn_score = QPushButton("Score…")
+        self.btn_score.setToolTip(
+            "Rank the tickers that passed the filters with a composite "
+            "score: pick factor columns, which way is better and their "
+            "weights. Adds Rank and Score columns and can keep only the top "
+            "N. Saved with the preset.")
+        self.btn_score.clicked.connect(self._open_score_dialog)
+        type_row.addWidget(self.btn_score)
+        self.lbl_score_state = QLabel("")
+        self.lbl_score_state.setStyleSheet("color: #888;")
+        type_row.addWidget(self.lbl_score_state)
+
         # ── Same row: what is hidden, and a way back (v8.0.0) ─────────
         # Rows and columns hidden with the right-click menus / Delete key.
         # The caption keeps a persistent hide visible — a ticker hidden
@@ -1442,6 +1460,12 @@ class MainWindow(QMainWindow):
         from . import coloring as _coloring
         self._color_rules: list = _coloring.default_rules()
         self._color_rules_dialog = None
+        # Composite score (v9.0.0, Phase 7) — saved with a preset as
+        # `score_config`, like the colour rules. Off until a preset or the
+        # Score… dialog turns it on.
+        self._score_config = scoring.ScoreConfig()
+        self._score_dialog = None
+        self._update_score_caption()
         # Per-row HOTKEY: intercept the configured cue.
         #   - Mouse cues (right-click, shift+left, ctrl+left, middle):
         #     filter on the viewport — that's where Qt routes mouse
@@ -6217,6 +6241,7 @@ class MainWindow(QMainWindow):
                 earnings_dates_only=earnings_dates_only,
                 earnings_data_only=earnings_data_only,
                 match_color_tolerance_days=self._match_color_tolerance,
+                score_config=self._score_config_json(),
             ))
             for label, s, e in labeled_tfs
         ]
@@ -6579,6 +6604,10 @@ class MainWindow(QMainWindow):
         # Cache per-period results — used by the dropdown + Excel export
         self._period_results = dict(getattr(result, "period_results", {}))
         self._period_order = list(getattr(result, "period_order", []))
+        # v9.0.0 (Phase 7): what the Score… dialog re-scores from — the
+        # survivors before Keep top N cut them (only for periods it cut).
+        self._period_pools = dict(getattr(result, "period_pools", {}) or {})
+        self._results_lookup = bool(getattr(result, "lookup", False))
         # Fresh scan invalidates any pending cut/paste clipboard from
         # the prior result set — those symbols may not exist in the
         # new results.
@@ -6638,6 +6667,7 @@ class MainWindow(QMainWindow):
                 self._apply_watchlist_diff()
             except Exception as exc:
                 log.error("watchlist diff after scan failed: %s", exc)
+            self._carry_chg_into_pools()
 
         # Reconcile the column order against the new scan's columns: what
         # was on screen keeps its place, columns whose filter was switched
@@ -6711,6 +6741,8 @@ class MainWindow(QMainWindow):
             self._hide_mgr.after_scan()
         except Exception as exc:
             log.debug("hidden-rows post-scan report failed: %s", exc)
+        # An open Score… dialog shows statuses for the new results.
+        self._refresh_score_dialog()
 
         n_pass = len(df) if df is not None else 0
         n_err = len(getattr(result, "errors", []))
@@ -7529,6 +7561,190 @@ class MainWindow(QMainWindow):
         log.info("Colour rules applied: %d rule(s), %d enabled",
                  len(self._color_rules), n_on)
 
+    # ── Composite score (v9.0.0, Phase 7) ─────────────────────────
+    # The engine is scoring.py (run_scan runs it per period); the editor is
+    # gui/score_dialog.py. The session's settings live in `_score_config`
+    # and go into every ScanParams as `score_config`. Apply in the dialog
+    # re-scores the results on screen from each period's survivors —
+    # `_period_pools` holds the ones Keep top N cut — without re-scanning.
+
+    # Class defaults: bypass-init test shells need the attributes.
+    _score_config = None
+    _score_dialog = None
+    _period_pools: dict = {}
+    _results_lookup = False
+
+    def _score_cfg(self) -> "scoring.ScoreConfig":
+        cfg = self.__dict__.get("_score_config")
+        return cfg if cfg is not None else scoring.ScoreConfig()
+
+    def _score_config_json(self) -> dict:
+        return self._score_cfg().to_json()
+
+    def _update_score_caption(self) -> None:
+        lbl = self.__dict__.get("lbl_score_state")
+        if lbl is None:
+            return
+        cfg = self._score_cfg()
+        try:
+            lbl.setText(cfg.summary())
+            lbl.setStyleSheet("color: #4caf50;" if cfg.enabled
+                              else "color: #888;")
+        except RuntimeError:
+            pass
+
+    def _score_column_choices(self) -> list:
+        """[(label, key)] — every numeric column a factor can read: the scan
+        on screen's (hidden ones included), then every other known one."""
+        out = []
+        for label, key, kind in self._color_rule_column_choices():
+            if kind != "num" or "{k}" in key or key in scoring.LEAD_COLUMNS:
+                continue
+            out.append((label, key))
+        return out
+
+    def _score_status(self, cfg) -> dict:
+        """What the dialog shows per factor for the period on screen:
+        `{"period", "rows", "lookup", "omit_note", "factors": {column:
+        {"present", "n", "needs", "current"}}}` (`period` None without a
+        scan)."""
+        from ..filters import registry as _reg
+        label = self.__dict__.get("_active_period")
+        frame = None
+        if label:
+            frame = self._period_pools.get(label)
+            if frame is None:
+                frame = self._period_results.get(label)
+        if frame is None:
+            label = None
+        non_pit = set(_reg.non_point_in_time_keys())
+        out = {"period": label, "rows": 0 if frame is None else len(frame),
+               "lookup": bool(self._results_lookup), "omit_note": False,
+               "factors": {}}
+        try:
+            out["omit_note"] = bool(
+                self.chk_omit_intra_run.isChecked()
+                and len(self._period_order) > 1)
+        except (AttributeError, RuntimeError):
+            pass
+        for f in cfg.factors:
+            fam = _reg.family_of_column(f.column)
+            info = {"present": False, "n": 0, "needs": None,
+                    "current": fam in non_pit}
+            if frame is not None and f.column in frame.columns:
+                info["present"] = True
+                info["n"] = int(scoring.factor_values(frame[f.column]).notna().sum())
+            elif fam is not None:
+                info["needs"] = _reg.get(fam).label
+            out["factors"][f.column] = info
+        return out
+
+    def _open_score_dialog(self):
+        from .score_dialog import ScoreDialog
+        dlg = self._score_dialog
+        if dlg is None:
+            dlg = ScoreDialog(self._score_cfg(), self._score_column_choices(),
+                              status_fn=self._score_status, parent=self)
+            dlg.config_applied.connect(self._on_score_applied)
+            dlg.finished.connect(self._score_dialog_closed)
+            self._score_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _score_dialog_closed(self, *_):
+        # Rebuilt on next open, so its column list reflects the scan then.
+        dlg = self._score_dialog
+        self._score_dialog = None
+        if dlg is not None:
+            dlg.deleteLater()
+
+    def _refresh_score_dialog(self) -> None:
+        dlg = self.__dict__.get("_score_dialog")
+        if dlg is None:
+            return
+        try:
+            dlg.set_columns(self._score_column_choices())
+            dlg.refresh_status()
+        except (AttributeError, RuntimeError) as exc:
+            log.debug("score dialog refresh failed: %s", exc)
+
+    def _on_score_applied(self, cfg) -> None:
+        self._apply_score_config(cfg, rescore=True)
+
+    def _apply_score_config(self, cfg, *, rescore: bool = True) -> None:
+        """Make `cfg` the session's score settings; with `rescore`, re-score
+        the results on screen (no re-scan)."""
+        self._score_config = cfg.copy()
+        self._update_score_caption()
+        if rescore:
+            try:
+                self._rescore_periods()
+            except Exception as exc:     # never cost the user the results
+                log.error("re-score on screen failed: %s", exc, exc_info=True)
+
+    def _rescore_periods(self) -> None:
+        """Re-score every period of the run on screen from its survivors.
+        A lookup is never scored; nothing on screen is a no-op."""
+        order = list(self.__dict__.get("_period_order") or [])
+        if not order or self._results_lookup:
+            return
+        cfg = self._score_cfg()
+        pools = dict(self._period_pools)
+        for label in order:
+            pool = pools.get(label)
+            if pool is None:
+                pool = self._period_results.get(label)
+            if pool is None or pool.empty:
+                continue
+            # The uncut survivors stay the pool for every later re-score.
+            pools[label] = pool
+            new, info = scoring.rescore(pool, cfg)
+            self._period_results[label] = new
+            if info is None:
+                line = f"Score off: {label} shows all {len(new)} survivors"
+            else:
+                line = (f"Re-scored {label} on screen: {info.scored} of "
+                        f"{info.rows} scored on {len(info.active)} factor(s)")
+                if info.untraded:
+                    line += f" ({info.untraded} not traded in the window)"
+                if cfg.keep_top_n and info.active:
+                    line += f", kept top {cfg.keep_top_n} → {len(new)} row(s)"
+            self.log_panel.write_line(line)
+        self._period_pools = pools
+        if cfg.enabled and len(order) > 1 and self.chk_omit_intra_run.isChecked():
+            self.log_panel.write_line(
+                "Note: Omit earlier-period hits is on — later periods were "
+                "scanned without the tickers earlier periods kept at scan "
+                "time. Re-scan for exact results.")
+        try:
+            from .widgets import _build_dynamic_columns
+            ref = next((d for d in (self._period_results.get(lbl)
+                                    for lbl in order)
+                        if d is not None and not d.empty), None)
+            if ref is not None:
+                cols, _, _ = _build_dynamic_columns(
+                    ref, interleave_quarters=self.results_table.interleave_quarters)
+                self._reconcile_column_order_for_scan([k for _h, k, _f in cols])
+        except Exception as exc:
+            log.debug("column-order reconcile after re-score failed: %s", exc)
+        self._hide_mgr.refresh_timeframe_labels()
+        self._reapply_view_filters_for_active_period()
+        self._sync_columns_dialog()
+
+    def _carry_chg_into_pools(self) -> None:
+        """Give each separate score pool the period's Chg ("NEW") marks, so
+        a row a re-score brings back shows them too."""
+        for label, pool in list(self._period_pools.items()):
+            df = self._period_results.get(label)
+            if (pool is None or df is None or "chg" not in df.columns
+                    or "symbol" not in pool.columns or pool is df):
+                continue
+            marks = dict(zip(df["symbol"].astype(str), df["chg"]))
+            pool = pool.copy()
+            pool["chg"] = pool["symbol"].astype(str).map(marks).fillna("")
+            self._period_pools[label] = pool
+
     @pyqtSlot(list, str)
     def _on_rows_paste_requested(self, cut_symbols: list, target_symbol: str):
         """User pasted previously-cut rows after `target_symbol`.
@@ -8208,6 +8424,8 @@ class MainWindow(QMainWindow):
             "row_hidden": sorted(self._hidden_row_symbols),
             # v7 (v8.0.0): the colour rules, saved per preset.
             "color_rules": self._color_rules_json(),
+            # v8 (v9.0.0): the composite score, saved per preset.
+            "score_config": self._score_config_json(),
             # v6: earnings column TYPES hidden via Hide Q Columns. Kept
             # apart from `column_hidden` — that is a per-column set the
             # scan resets, this is a type-level view choice that persists.
@@ -8395,6 +8613,7 @@ class MainWindow(QMainWindow):
         if col_order is not None or col_hidden is not None:
             self._period_results = {}
             self._period_order = []
+            self._period_pools = {}
             self._active_period = None
             self._last_results_df = None
             try:
@@ -8445,6 +8664,15 @@ class MainWindow(QMainWindow):
         self._apply_color_rules(rules, rerender=False)
         if self._color_rules_dialog is not None:
             self._color_rules_dialog.set_rules(self._color_rules)
+
+        # The composite score (v9.0.0) follows the same rule. A preset
+        # without `score_config` — every preset before v8 — loads with
+        # scoring off (invariant 80), so it scans as it always did.
+        self._apply_score_config(
+            scoring.ScoreConfig.from_json(data.get("score_config")),
+            rescore=False)
+        if self._score_dialog is not None:
+            self._score_dialog.set_config(self._score_config)
 
         # v6: session-bar omission toggles. No signal connections live
         # on these checkboxes (they're polled in `_run_scan` /
