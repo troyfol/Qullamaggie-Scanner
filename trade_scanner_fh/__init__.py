@@ -12,3 +12,12 @@ The GUI lives in `gui/`; user data lives in `scanner_data/` beside the exe
 """
 __version__ = "8.2.0"
 __title__ = "trade_scanner_fh"
+
+
+def __getattr__(name):
+    """`from trade_scanner_fh import run_spec` (v9.0.0, Phase 8): the run-spec
+    API, imported on first use so the GUI's start-up does not pay for it."""
+    if name == "run_spec":
+        from .runspec import run_spec
+        return run_spec
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

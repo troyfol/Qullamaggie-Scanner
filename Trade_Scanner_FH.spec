@@ -64,6 +64,13 @@ for plugin_dir in ["platforms", "styles"]:
 for icu_dll in CONDA_BIN.glob("icu*.dll"):
     binaries.append((str(icu_dll), "."))
 
+# Modules never bundled (see the note at `excludes=` below).
+a_excludes = ['matplotlib', 'tkinter', 'test', 'unittest',
+              'PySide6', 'shiboken6', 'scipy',
+              'numba', 'llvmlite', 'sklearn', 'scikit-learn',
+              'jedi', 'IPython', 'torch', 'whisper',
+              'pyannote', 'neurokit2', 'financetoolkit']
+
 a = Analysis(
     ['launch_scanner.py'],
     pathex=[],
@@ -129,6 +136,13 @@ a = Analysis(
         'trade_scanner_fh.filters.quality',
         # v9.0.0 Phase 7: the composite score (the dialog is imported lazily).
         'trade_scanner_fh.scoring', 'trade_scanner_fh.gui.score_dialog',
+        # v9.0.0 Phase 8: run specs. The Qt-free scan path (shared with the
+        # CLI below) and the Scans-menu actions (imported lazily).
+        'trade_scanner_fh.runspec', 'trade_scanner_fh.periods',
+        'trade_scanner_fh.panel_state', 'trade_scanner_fh.tickers',
+        'trade_scanner_fh.lookup_core', 'trade_scanner_fh.skiplists',
+        'trade_scanner_fh.export_safety', 'trade_scanner_fh.cli',
+        'trade_scanner_fh.gui.run_spec_actions',
         'trade_scanner_fh.earnings_reconcile',
         # (EDGAR earnings modules removed 2026-05-31.)
         # Finviz earnings source (top-priority adjusted) — scraped via
@@ -214,16 +228,52 @@ a = Analysis(
     # indicator functions executed against real OHLCV — with ZERO blocked
     # imports intercepted. `engine="numba"` appears nowhere in the source, so
     # pandas' optional numba path is never taken.
-    excludes=['matplotlib', 'tkinter', 'test', 'unittest',
-              'PySide6', 'shiboken6', 'scipy',
-              'numba', 'llvmlite', 'sklearn', 'scikit-learn',
-              'jedi', 'IPython', 'torch', 'whisper',
-              'pyannote', 'neurokit2', 'financetoolkit'],
+    excludes=a_excludes,
     noarchive=False,
     optimize=0,
 )
 
 pyz = PYZ(a.pure)
+
+# --- v9.0.0 (Phase 8): Trade_Scanner_CLI.exe -------------------------------
+# The headless command line (trade_scanner_fh/cli.py): a CONSOLE exe in the
+# same --onedir folder, sharing _internal/ with the GUI exe and reading the
+# same scanner_data/ beside it. Its own Analysis so it carries only what it
+# imports — and Qt and the gui package are EXCLUDED, which turns "the CLI
+# needs no QApplication" into a build-time fact: an import of either would
+# fail the frozen CLI's smoke test rather than quietly load Qt.
+CLI_DLLS = [b for b in binaries
+            if not b[0].lower().endswith(tuple(n.lower() for n in QT6_DLLS))
+            and "qt6" not in b[1].lower() and "icu" not in Path(b[0]).name.lower()]
+b = Analysis(
+    ['launch_cli.py'],
+    pathex=[],
+    binaries=CLI_DLLS,
+    datas=[],
+    hiddenimports=[
+        'pyarrow', 'openpyxl', 'openpyxl.workbook', 'openpyxl.styles',
+        'lxml', 'lxml.etree', 'lxml.html', 'curl_cffi', 'curl_cffi.requests',
+        'trade_scanner_fh', 'trade_scanner_fh.cli', 'trade_scanner_fh.runspec',
+        'trade_scanner_fh.periods', 'trade_scanner_fh.panel_state',
+        'trade_scanner_fh.tickers', 'trade_scanner_fh.lookup_core',
+        'trade_scanner_fh.skiplists', 'trade_scanner_fh.export_safety',
+        'trade_scanner_fh.scanner', 'trade_scanner_fh.scoring',
+        'trade_scanner_fh.data_engine', 'trade_scanner_fh.ticker_universe',
+        'trade_scanner_fh.revisions_sweep', 'trade_scanner_fh.revisions_store',
+        'trade_scanner_fh.revisions_metrics', 'trade_scanner_fh.finviz_fill',
+        'trade_scanner_fh.finviz_client', 'trade_scanner_fh.earnings_sources',
+        'trade_scanner_fh.filters', 'trade_scanner_fh.filters.registry',
+    ],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=a_excludes + ['PyQt6', 'PyQt6.sip', 'trade_scanner_fh.gui',
+                           'pyautogui', 'win32gui', 'win32process'],
+    noarchive=False,
+    optimize=0,
+)
+pyz_cli = PYZ(b.pure)
+
 
 # --onedir (2026-08-13). The build was --onefile, which meant the bootloader
 # unpacked the WHOLE payload to %TEMP%\_MEIxxxxxx on every single launch before
@@ -273,10 +323,32 @@ exe = EXE(
     version='version_info.txt',
 )
 
+exe_cli = EXE(
+    pyz_cli,
+    b.scripts,
+    [],
+    exclude_binaries=True,
+    name='Trade_Scanner_CLI',
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=True,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    icon='barchart_zacks.ico',
+    version='version_info_cli.txt',
+)
+
 coll = COLLECT(
     exe,
+    exe_cli,
     a.binaries,
     a.datas,
+    b.binaries,
+    b.datas,
     strip=False,
     upx=False,
     upx_exclude=[],

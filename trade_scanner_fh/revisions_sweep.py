@@ -21,6 +21,7 @@ like the attribute sweep, so a throttle never escalates.
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
 import time
 from typing import Callable, Iterable, Optional
@@ -188,3 +189,39 @@ def run_refresh(
 def eta_hours(n: int) -> float:
     """Rough wall time for `n` fetches at the shared finviz pacing."""
     return n * config.FINVIZ_MIN_INTERVAL_SEC / 3600.0
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# The per-run passer refresh's scan-side helpers (v9.0.0, Phase 8: moved
+# from gui/revisions_refresh so the headless run spec / CLI share them)
+# ─────────────────────────────────────────────────────────────────────────
+
+def _frev():
+    from .filters import revisions as frev
+    return frev
+
+
+def live_specs(params_list) -> list:
+    return [s for s in _frev().SPECS
+            if any(s.is_live(p) for _lbl, p in params_list)]
+
+
+def without_revisions(p):
+    """`p` with every revision family off (the pre-pass funnel) — and the
+    composite score off (v9.0.0, Phase 7): Keep top N on the pre-pass would
+    rank without the revision factors and cut passers before their
+    revisions were refreshed."""
+    off = {}
+    for s in _frev().SPECS:
+        off[s.enabled_attr] = False
+        off[s.display_attr] = False
+    off["score_config"] = {}
+    return dataclasses.replace(p, **off)
+
+
+def max_fetch_age(params_list) -> int:
+    """The strictest Max fetch age across the live revision families."""
+    ages = [int(getattr(p, f"{s.prefix}_max_fetch_age"))
+            for s in live_specs(params_list) for _lbl, p in params_list
+            if s.is_live(p)]
+    return min(ages) if ages else config.ESTIMATE_REVISIONS_STALE_DAYS

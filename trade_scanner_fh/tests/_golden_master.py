@@ -349,15 +349,18 @@ def _layout_for(win, df):
 
 def _run_worker(win, symbols, params_list, sequenced, omit_intra, lookup):
     from trade_scanner_fh.gui import workers
+    # v9.0.0 Phase 8: ScanWorker's per-period loop moved to the Qt-free
+    # `periods.run_periods` (shared with the CLI); it calls `run_scan` there.
+    from trade_scanner_fh import periods as loop
     captured = []
-    real = workers.run_scan
+    real = loop.run_scan
 
     def recording(*a, **k):
         r = real(*a, **k)
         captured.append((id(a[1] if len(a) > 1 else k["params"]), r))
         return r
 
-    workers.run_scan = recording
+    loop.run_scan = recording
     holder = []
     try:
         w = workers.ScanWorker(symbols, params_list, sequenced=sequenced,
@@ -365,7 +368,7 @@ def _run_worker(win, symbols, params_list, sequenced, omit_intra, lookup):
         w.finished.connect(lambda res: holder.append(res))
         w.run()
     finally:
-        workers.run_scan = real
+        loop.run_scan = real
     if not holder:
         raise RuntimeError("ScanWorker emitted no result")
     return holder[0], captured

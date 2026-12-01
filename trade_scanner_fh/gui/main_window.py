@@ -39,7 +39,7 @@ from PyQt6.QtWidgets import (
 
 from .. import __version__, config, finnhub_client, scan_history
 from .. import hotkey as hotkey_mod
-from .. import scoring
+from .. import periods, scoring
 from ..data_engine import (
     cached_symbols, check_schema_version, describe_suspect_session,
     load_ohlcv, load_suspect_sessions, rebuild_ticker, reference_sessions,
@@ -109,6 +109,13 @@ def _primary_mouse_button_down() -> bool:
 PRESETS_DIR: Optional[Path] = None
 
 
+def _spec_actions():
+    """gui/run_spec_actions (v9.0.0), imported on first use so start-up
+    does not load the run-spec resolver."""
+    from . import run_spec_actions
+    return run_spec_actions
+
+
 def _presets_dir() -> Path:
     return PRESETS_DIR if PRESETS_DIR is not None else config.DATA_DIR / "presets"
 
@@ -151,7 +158,11 @@ _DataDirPath = config.DataDirPath
 #
 # v8 (v9.0.0): `score_config`, the composite score (`scoring.ScoreConfig`).
 # A preset without it loads with scoring off (invariant 80).
-PRESET_SCHEMA_VERSION = 8
+#
+# The number itself lives in the Qt-free `panel_state` (v9.0.0, Phase 8):
+# the run spec stamps the preset data it hands the GUI with it, and must
+# agree with this loader on which migrations an entry has had.
+from ..panel_state import PRESET_SCHEMA_VERSION  # noqa: E402
 
 # ============================================================================
 # Main window
@@ -1072,6 +1083,26 @@ class MainWindow(QMainWindow):
         )
         self.act_schedule_scans.triggered.connect(self._open_schedule_dialog)
         scans_menu.addAction(self.act_schedule_scans)
+
+        # v9.0.0 (Phase 8): run specs — the same JSON the command line
+        # (Trade_Scanner_CLI.exe) runs; see gui/run_spec_actions.py.
+        scans_menu.addSeparator()
+        self.act_run_from_spec = QAction("Run From Spec…", self)
+        self.act_run_from_spec.setToolTip(
+            "Load a run spec (JSON), apply it to the panel, timeframes and "
+            "score so you can see what it sets, and run it. The same file "
+            "runs headless with Trade_Scanner_CLI.exe.")
+        self.act_run_from_spec.triggered.connect(
+            lambda _checked=False: _spec_actions().run_from_spec(self))
+        scans_menu.addAction(self.act_run_from_spec)
+        self.act_save_run_spec = QAction("Save Run Spec…", self)
+        self.act_save_run_spec.setToolTip(
+            "Write the current panel, timeframes, universe and score settings "
+            "as a run spec (only the filters that differ from their defaults "
+            "are listed).")
+        self.act_save_run_spec.triggered.connect(
+            lambda _checked=False: _spec_actions().save_run_spec(self))
+        scans_menu.addAction(self.act_save_run_spec)
 
         # v8.0.1: the current filters over a typed list of tickers.
         self.act_lookup = QAction("Lookup…", self)
@@ -5913,49 +5944,18 @@ class MainWindow(QMainWindow):
     def _filtered_symbols(self) -> list[str]:
         """Apply universe pre-filters (ETF, ADR, IPO, greylist) to
         self._symbols. Greylist is a scan-only filter — it does NOT affect
-        OHLCV/sector/earnings refresh, only what reaches the scan pipeline."""
-        ref_set = set(config.REFERENCE_TICKERS)
-        syms = [s for s in self._symbols if s not in ref_set]
-
-        # Greylist filter (scan-only)
-        if self._greylist:
-            before = len(syms)
-            syms = [s for s in syms if s not in self._greylist]
-            removed = before - len(syms)
-            if removed:
-                log.info("Greylist filter: omitted %d tickers from this scan",
-                         removed)
-
-        if self._universe_df is not None:
-            df = self._universe_df
-
-            # ETF filter
-            if not self.chk_include_etf.isChecked():
-                etf_syms = set(
-                    df.loc[df["etf"].fillna(False).astype(bool), "symbol"]
-                )
-                syms = [s for s in syms if s not in etf_syms]
-
-            # ADR filter
-            if not self.chk_include_adr.isChecked():
-                adr_syms = set(
-                    df.loc[df["adr"].fillna(False).astype(bool), "symbol"]
-                )
-                syms = [s for s in syms if s not in adr_syms]
-
-        # IPO mode: only keep tickers with <= N days of data.
-        # Phase 3 I5: cache row counts keyed by mtime so only newly-updated
-        # parquets trigger a metadata re-read on repeat IPO-mode scans.
-        if self.chk_ipo_mode.isChecked():
-            max_days = self.spin_ipo_days.value()
-            ipo_syms = []
-            for s in syms:
-                rc = self._get_row_count_cached(s)
-                if rc is not None and rc <= max_days:
-                    ipo_syms.append(s)
-            syms = ipo_syms
-
-        return syms
+        OHLCV/sector/earnings refresh, only what reaches the scan pipeline.
+        The rules are `periods.filtered_symbols` (v9.0.0), shared with the
+        run spec / CLI."""
+        return periods.filtered_symbols(
+            self._symbols, self._universe_df,
+            greylist=self._greylist,
+            include_etf=self.chk_include_etf.isChecked(),
+            include_adr=self.chk_include_adr.isChecked(),
+            ipo_max_days=(self.spin_ipo_days.value()
+                          if self.chk_ipo_mode.isChecked() else None),
+            row_count=self._get_row_count_cached,
+        )
 
     def _get_row_count_cached(self, symbol: str) -> Optional[int]:
         """Return the row count of a ticker's parquet file, using an
@@ -5982,50 +5982,23 @@ class MainWindow(QMainWindow):
         """Most-recent available OHLCV bar date across the cache — the
         'latest trading day' the quick-range buttons + launch default
         anchor End to, so '1D' means the last trading day rather than a
-        stale End field. Sampled (all actively-traded tickers share the
-        trading calendar, so the max over a small strided sample is the
-        latest available date) and cached; falls back to the market
-        calendar when no OHLCV is cached yet. Cache is cleared after each
-        OHLCV update (see _on_update_done)."""
+        stale End field. Sampled and cached (`periods.latest_data_date`,
+        shared with the run spec / CLI); falls back to the market calendar
+        when no OHLCV is cached yet. Cache is cleared after each OHLCV
+        update (see _on_update_done)."""
         cached = getattr(self, "_latest_data_date_cache", None)
         if cached is not None:
             return cached
-        best = None
-        syms = getattr(self, "_symbols", None) or []
-        if syms:
-            # Strided sample so we hit liquid names (reliably up to date),
-            # not just the alphabetically-first thin/delisted tickers.
-            step = max(1, len(syms) // 30)
-            for s in syms[::step][:30]:
-                try:
-                    df = load_ohlcv(s)
-                except Exception:
-                    continue
-                if df is not None and len(df):
-                    try:
-                        d = pd.Timestamp(df.index.max()).date()
-                    except Exception:
-                        continue
-                    if best is None or d > best:
-                        best = d
-        if best is None:
-            try:
-                best = config.last_market_close().date()
-            except Exception:
-                best = date.today()
+        best = periods.latest_data_date(getattr(self, "_symbols", None) or [],
+                                        load_ohlcv=load_ohlcv)
         self._latest_data_date_cache = best
         return best
 
     def _window_start(self, end: date, days: int) -> date:
         """Start date for a `days`-calendar-day lookback ending on `end`,
-        floored to the most recent trading session. A raw calendar-day start
-        collapses to a single-bar window for short lookbacks on a Monday or
-        post-holiday End (e.g. 1D: End=Mon → Sun 06-07; Fri 06-05 is excluded),
-        which scanner's `len(window) < 2` guard rejects for EVERY ticker — an
-        empty scan. Flooring to a real trading day (weekend- AND holiday-aware)
-        guarantees the window spans >= 2 trading bars. No-op for 1W+ unless the
-        start itself lands on a non-trading day."""
-        return config.most_recent_trading_day(end - timedelta(days=days))
+        floored to the most recent trading session (see
+        `periods.window_start` for why)."""
+        return periods.window_start(end, days)
 
     def _set_quick_range(self, days: int):
         """Anchor the window to the latest available trading day: set End
@@ -6157,29 +6130,18 @@ class MainWindow(QMainWindow):
 
         Shared by Scan and Lookup (v8.0.1) so a lookup always reads exactly
         the periods — or the Sequenced Run chunks — a scan would."""
-        # Build labeled timeframe list — Sequenced Run takes priority and
-        # produces backward-walking chunks; otherwise normal multi-timeframe
-        # checkbox behavior applies. Each entry is (label, start, end).
+        # Sequenced Run takes priority and produces backward-walking chunks;
+        # otherwise the ticked windows, a Custom range and the date pickers.
+        # The rules are `periods.labeled_timeframes` (v9.0.0), shared with
+        # the run spec / CLI. Each entry is (label, start, end).
         sequenced = (
             self.chk_sequenced_run.isChecked()
             and self._sequenced_cfg is not None
         )
-        labeled_tfs: list[tuple[str, date, date]] = []
-        if sequenced:
-            seq_start, seq_end, chunk_n, unit = self._sequenced_cfg
-            chunks = chunk_periods(seq_start, seq_end, chunk_n, unit)
-            if not chunks:
-                self._notify_scan_blocked(
-                    "Sequenced Run",
-                    "Sequenced Run produced no chunks. Check the date "
-                    "range and chunk size, then try again.")
-                return None
-            for s, e in chunks:
-                labeled_tfs.append((f"{s.isoformat()} → {e.isoformat()}", s, e))
-        else:
-            qd_end = self.date_end.date()
-            end = date(qd_end.year(), qd_end.month(), qd_end.day())
-
+        qd_start, qd_end = self.date_start.date(), self.date_end.date()
+        start = date(qd_start.year(), qd_start.month(), qd_start.day())
+        end = date(qd_end.year(), qd_end.month(), qd_end.day())
+        if not sequenced:
             # Safety net: warn when the End date is behind the latest
             # available data. The scanner shows earnings AS-OF End
             # (report_date <= end_ts), so a stale End silently hides
@@ -6201,31 +6163,17 @@ class MainWindow(QMainWindow):
                     "stale End-date pre-scan check failed "
                     "(warning skipped; scan proceeds): %s", exc,
                 )
-
-            # Force smallest→longest ordering so the most proximal
-            # timeframe always runs (and displays) first. Sorting
-            # explicitly guards against any future reordering of
-            # tf_checks insertion. Custom range is always appended
-            # last so its hits don't pre-empt the standard periods
-            # when the intra-run omit filter is active.
-            day_to_label = {1: "1D", 7: "1W", 30: "1M", 90: "3M", 180: "6M"}
-            checked_days = sorted(
-                days for days, chk in self.tf_checks.items() if chk.isChecked()
+        try:
+            labeled_tfs = periods.labeled_timeframes(
+                start=start, end=end,
+                timeframe_days=[d for d, chk in self.tf_checks.items()
+                                if chk.isChecked()],
+                custom_range=self.chk_custom_range.isChecked(),
+                sequenced_cfg=self._sequenced_cfg if sequenced else None,
             )
-            for days in checked_days:
-                s = self._window_start(end, days)
-                labeled_tfs.append((day_to_label.get(days, f"{days}D"), s, end))
-            if self.chk_custom_range.isChecked():
-                qd_start = self.date_start.date()
-                s = date(qd_start.year(), qd_start.month(), qd_start.day())
-                labeled_tfs.append((f"Custom {s} → {end}", s, end))
-
-            # No checkboxes → single scan using date pickers (backward compatible)
-            if not labeled_tfs:
-                qd_start = self.date_start.date()
-                s = date(qd_start.year(), qd_start.month(), qd_start.day())
-                labeled_tfs.append((f"{s} → {end}", s, end))
-
+        except periods.NoPeriods as exc:
+            self._notify_scan_blocked("Sequenced Run", str(exc))
+            return None
         return labeled_tfs, sequenced
 
     def _scan_params_list(self, labeled_tfs) -> list:
@@ -8500,6 +8448,15 @@ class MainWindow(QMainWindow):
                 f"up to v{PRESET_SCHEMA_VERSION} — some fields may be ignored."
             )
 
+        self._apply_preset_data(data)
+        self.log_panel.write_line(f"Preset loaded: {name}")
+        return True
+
+    def _apply_preset_data(self, data: dict) -> None:
+        """Restore a preset's settings onto the window (the body of
+        `_load_preset`, split out in v9.0.0 so Scans -> Run From Spec...
+        applies a resolved run spec through exactly this path)."""
+        stamped = data.get("_preset_version")
         if "indicators" in data:
             # An unstamped preset predates schema versioning entirely (and
             # therefore finviz rows); 0 routes it through the same legacy
@@ -8743,8 +8700,6 @@ class MainWindow(QMainWindow):
             if "custom_range" in data:
                 self.chk_custom_range.setChecked(bool(data["custom_range"]))
 
-        self.log_panel.write_line(f"Preset loaded: {name}")
-        return True
 
     def _delete_preset(self):
         name = self.preset_combo.currentText()

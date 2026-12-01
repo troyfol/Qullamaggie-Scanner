@@ -1,0 +1,40 @@
+# UTF-8
+#
+# Windows VERSIONINFO resource for Trade_Scanner_CLI.exe (v9.0.0), the
+# headless command line beside Trade_Scanner_FH.exe. Bump with
+# version_info.txt (a test keeps the two versions equal).
+# Numeric versions derive from trade_scanner_fh.__version__
+# ("6.1.2" -> 6.1.2.0); the string fields carry the full tag.
+# Intentionally no personal/company identifiers.
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(8, 2, 0, 0),
+    prodvers=(8, 2, 0, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo(
+      [
+        StringTable(
+          '040904B0',
+          [
+            StringStruct('CompanyName', ''),
+            StringStruct('FileDescription', 'Trading Scanner — command line (run specs)'),
+            StringStruct('FileVersion', '8.2.0'),
+            StringStruct('InternalName', 'Trade_Scanner_CLI'),
+            StringStruct('LegalCopyright', ''),
+            StringStruct('OriginalFilename', 'Trade_Scanner_CLI.exe'),
+            StringStruct('ProductName', 'Trading Scanner'),
+            StringStruct('ProductVersion', '8.2.0')
+          ]
+        )
+      ]
+    ),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)

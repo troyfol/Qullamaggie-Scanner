@@ -1,0 +1,309 @@
+# Run specs and the command line
+
+A **run spec** is a JSON file that says how to run a scan: which filters,
+which timeframes, which universe, how to score, and where to write the
+results. The same file runs three ways:
+
+- headless, with `Trade_Scanner_CLI.exe` (no window, no clicks);
+- from Python, with `run_spec()`;
+- in the app, with **Scans → Run From Spec…**.
+
+A spec can express everything a saved preset can that changes a scan's
+results. It cannot hold view-only settings (column layout, hidden rows and
+columns, colour rules, the view toggles), and it has no "Omit previously
+scanned" — that needs an app session.
+
+## How a spec is resolved
+
+Settings are taken in this order, and only keys that are present override:
+
+1. **Built-in defaults** — the app as it opens: every filter at its default,
+   no timeframe ticked (so the scan covers *Start → End*), Start 2025-01-01,
+   End the latest data date, ETFs excluded, ADRs included.
+2. **The base preset**, if `base.preset` names one — restored exactly as the
+   app's preset loader restores it, including its migrations. As in the app,
+   a preset that is not a Sequenced Run is re-anchored to the latest data
+   date, keeping its saved window length.
+3. **The spec's own keys.**
+
+Validation is strict: an unknown key, a wrong type, an out-of-range number
+or an unknown choice is an error that names the key and lists what is
+valid. Nothing is silently ignored or clamped.
+
+## The command line
+
+`Trade_Scanner_CLI.exe` sits beside `Trade_Scanner_FH.exe` and reads the same
+`scanner_data/` folder. From source, run `python -m trade_scanner_fh.cli` with
+the environment variable `TRADE_SCANNER_FH_DATA_DIR` pointing at a
+`scanner_data/` folder.
+
+```text
+Trade_Scanner_CLI scan --spec FILE [--out PATH] [--allow-writes] [--quiet]
+Trade_Scanner_CLI validate --spec FILE
+Trade_Scanner_CLI describe [--out FILE]
+```
+
+| Command | What it does |
+|---|---|
+| `scan` | Runs the spec. Writes the results and a run report, and prints the report (JSON) to stdout. Progress goes to stderr. |
+| `validate` | Resolves and checks the spec without scanning, and prints the periods it would scan and the resolved settings. |
+| `describe` | Prints every filter family, setting, range, default and output column as JSON. This is how a program (or an LLM) finds out what it can set. |
+
+**Where results go.** `--out PATH` wins; otherwise `output.path` in the spec;
+otherwise `<spec name>_results.csv` next to the spec. A relative path in the
+spec is relative to the spec file's folder. The report goes to
+`<results name>.report.json` unless `output.report` says otherwise. Results
+are never written inside `scanner_data/`.
+
+**Read-only.** A scan never writes the store: no launch migrations, no
+`eps_flag` pass, no scan history, and it does not count as a session scan.
+The one exception is `refresh.revisions: "passers"`, which fetches estimate
+revisions from finviz and merges them into the revisions store; the CLI
+refuses it unless you pass `--allow-writes`.
+
+Avoid running a scan while the app is updating data (an OHLCV update or a
+fill): on Windows a file being read cannot be replaced, so the app's write of
+that one file would fail and be retried on its next update.
+
+**Exit codes**
+
+| Code | Meaning |
+|---|---|
+| 0 | Success (also when nothing passes) |
+| 1 | Unexpected error, or the scan crashed (finished periods are still written) |
+| 2 | The spec is invalid (stdout lists every problem) |
+| 3 | Writes refused — pass `--allow-writes` |
+| 4 | The store cannot serve the run: no universe, no cached OHLCV, no tickers left after the universe filters, or none of a lookup's tickers cached |
+
+A ticker whose data cannot be read is listed in the report's `errors`; it
+does not fail the run.
+
+## The schema
+
+```json
+{
+  "spec_version": 1,
+  "description": "free text",
+  "base": {"preset": "name as the Preset box shows it"},
+  "window": {
+    "timeframes": ["1M", "3M"],
+    "start": "2025-01-01",
+    "end": "latest",
+    "custom_range": false,
+    "sequenced": null,
+    "omit_earlier_period_hits": false
+  },
+  "universe": {
+    "include_etf": false,
+    "include_adr": true,
+    "ipo_max_days": null,
+    "tickers": null,
+    "lookup_display_only": false
+  },
+  "earnings": {"dates_only": false, "data_only": false, "match_tolerance_days": 1},
+  "indicators": {"hv_pct": {"mode": "display", "max_pct": 25}},
+  "score": {"enabled": true, "method": "rank_avg", "keep_top_n": 30,
+            "factors": [{"column": "hv_pct", "direction": "lower"}]},
+  "refresh": {"revisions": "none", "over_cap": "cap"},
+  "output": {"path": "results.csv", "format": "csv", "headers": "keys"}
+}
+```
+
+Only `spec_version` is required.
+
+### window
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `timeframes` | list of `1D` `1W` `1M` `3M` `6M` | `[]` | Each ends on End; run smallest first. |
+| `start` | date | `2025-01-01` | The Custom range's start, and the single window's start when no timeframe is ticked. |
+| `end` | date or `"latest"` | `"latest"` | The latest date in the OHLCV cache. |
+| `custom_range` | bool | `false` | Adds a *Start → End* period after the timeframes. |
+| `sequenced` | object or `null` | `null` | `{"start", "end", "n", "unit"}` — a Sequenced Run: chunks of `n` `days`/`weeks`/`months` walking back from `end`. Replaces timeframes and the custom range; cannot run with a Consecutive Beats filter on (the app locks it too). |
+| `omit_earlier_period_hits` | bool | `false` | A ticker that passes an earlier period is not scanned in later ones. |
+
+### universe
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `include_etf` | bool | `false` | |
+| `include_adr` | bool | `true` | |
+| `ipo_max_days` | 1–252 or `null` | `null` | IPO mode: only tickers with at most this many bars. |
+| `tickers` | list, text, or `null` | `null` | Set → a **lookup** over these tickers instead of the universe. The universe filters do not apply. `BRK.B` matches `BRK-B`; finviz tags like `(HB)` are ignored. |
+| `lookup_display_only` | bool | `false` | A lookup with every filter turned into Display Only, so every ticker is shown. |
+
+The greylist (`greylist.txt`) applies to scans, as in the app.
+
+### earnings
+
+`dates_only` and `data_only` are the app's **Earnings Dates** and **Earnings
+Data** toolbar toggles (require actual data instead of letting missing data
+pass). `match_tolerance_days` (0–7) is the colour-match tolerance from
+Settings.
+
+### indicators
+
+`{family key: {"mode": ..., setting: value, ...}}`. Run `describe` for every
+family's key, settings, ranges and defaults.
+
+- `mode` is `"off"`, `"filter"` or `"display"` (Display Only: computed and
+  shown, failing values flagged, nothing removed).
+- Some families have no Display Only (`min_price`, `top_pct`, …); finviz
+  **Info** fields are display only.
+- Two families have a setting that is itself called "mode" — Surge Detection's
+  method and Earnings Reaction's method. In a spec they are `surge_mode` and
+  `er_reaction_mode`, so `mode` always means off / filter / display.
+- A number with more decimals than its control has is rounded the way the
+  control rounds it.
+
+### score
+
+The composite score (see the app's **Score…** dialog): `enabled`, `method`
+(`rank_avg` average of percentile ranks, or `z_sum` average of capped
+z-scores), `winsor` (1.5–5.0, for `z_sum`), `min_factors` (`null` = half the
+active factors, rounded up), `keep_top_n` (0 = off), and `factors`, each
+`{"column", "direction": "higher"|"lower", "weight": 0.1–10, "enabled"}`. A
+factor's direction defaults to the family's own. Keys you give override the
+base preset's score; `factors` replaces its list.
+
+### refresh
+
+`revisions`: `"none"` or `"passers"` — the app's *Refresh revisions for
+passers*: run the funnel without the revision filters, refresh the passers'
+estimate revisions that are older than the families' max fetch age, then run
+the scan. Needs `--allow-writes`. `over_cap` decides what happens when more
+tickers are stale than the refresh cap: `"cap"` refreshes the stalest up to
+the cap, `"all"` refreshes all, `"skip"` refreshes none.
+
+### output
+
+| Key | Default | Notes |
+|---|---|---|
+| `path` | — | `.csv`, `.xlsx`, `.parquet` or `.json` |
+| `format` | from the extension | |
+| `headers` | `"keys"` | Column keys as `describe` lists them (`pct_gain`, `hv_pct`). `"labels"` uses the app's column names. |
+| `report` | `<path name>.report.json` | |
+
+CSV, Parquet and JSON hold one table with a `period` column first; XLSX has
+one sheet per period. Values are raw numbers and dates, not formatted text.
+Hidden helper columns and **Chg** (which depends on the app's scan history)
+are never written. CSV and XLSX cells that a spreadsheet would read as a
+formula are prefixed with `'`, as in the app's exports.
+
+The **report** holds the resolved settings (as a spec that reproduces the
+run), each period's dates, funnel stages and counts, notes and errors, the
+newest OHLCV date, the store's location, the elapsed time, and which live
+families use current (not point-in-time) values.
+
+## In the app
+
+**Scans → Run From Spec…** resolves a spec, applies it to the panel, the
+timeframes and the score — like loading a preset: the table clears, and the
+base preset's columns, colours and hides apply — and then runs it (a lookup
+if the spec lists tickers). Problems are listed instead of running. The
+spec's `output` section is for the command line; in the app, results go to
+the table and you export as usual.
+
+**Scans → Save Run Spec…** writes the window's current settings as a spec:
+the window, universe, earnings, score and refresh sections in full, and only
+the filter families that differ from their defaults.
+
+## From Python
+
+```python
+from trade_scanner_fh import run_spec
+
+out = run_spec("my_scan.json")          # or a dict
+out.frames["1M"]                        # a DataFrame per period
+out.report["periods"][0]["funnel"]
+```
+
+`run_spec` raises `SpecError` (`.errors` lists the problems),
+`WritesRefused`, or `StoreError`; it writes files only when the spec (or
+`out_path=`) gives a path.
+
+## Worked examples
+
+### 1. A saved preset over two timeframes
+
+```json
+{
+  "spec_version": 1,
+  "base": {"preset": "breakout 1d-6m"},
+  "window": {"timeframes": ["1M", "3M"]},
+  "output": {"path": "breakouts.xlsx"}
+}
+```
+
+Everything else comes from the preset. The XLSX has a `1M` and a `3M` sheet;
+`breakouts.report.json` has each period's funnel.
+
+### 2. A ranked screen from scratch
+
+No base: every family starts at its default, then the spec switches on the
+gates as filters and the factors as Display Only, and keeps the 30 best by
+score.
+
+```json
+{
+  "spec_version": 1,
+  "description": "Quiet growers, ranked",
+  "window": {"timeframes": ["3M"]},
+  "universe": {"include_adr": false},
+  "indicators": {
+    "min_price": {"mode": "filter", "floor": 10},
+    "dollar_vol": {"mode": "filter", "lookback": 50, "min_dv": 20000000},
+    "consec_eps_growth": {"mode": "filter", "min_count": 3, "backward_only": true},
+    "days_since_er": {"mode": "filter", "min_days": 15, "max_days": 365},
+    "hv_pct": {"mode": "display", "lookback": 20, "window": 252, "max_pct": 25},
+    "atr_ratio": {"mode": "display", "short": 10, "long": 50},
+    "rs_market": {"mode": "display", "lookback": 126},
+    "ud_vol": {"mode": "display", "lookback": 50}
+  },
+  "score": {
+    "enabled": true,
+    "keep_top_n": 30,
+    "factors": [
+      {"column": "hv_pct", "direction": "lower"},
+      {"column": "atr_ratio", "direction": "lower"},
+      {"column": "rs_market", "direction": "higher"},
+      {"column": "ud_vol", "direction": "higher"}
+    ]
+  },
+  "output": {"path": "ranked.csv"}
+}
+```
+
+`ranked.csv` has `period, symbol, score_rank, score, …` with the rows in Rank
+order. Run `validate` first to see the periods and every resolved setting.
+
+### 3. A lookup of a few tickers
+
+```json
+{
+  "spec_version": 1,
+  "base": {"preset": "breakout 1d-6m"},
+  "window": {"timeframes": ["1M"]},
+  "universe": {"tickers": ["NVDA", "BRK.B", "AGL(HB)"], "lookup_display_only": true},
+  "output": {"path": "lookup.json"}
+}
+```
+
+Every ticker is shown, with failing values flagged; the report's `lookup`
+block says, per period, which tickers passed, which failed and on which
+stage, and which were not in the cache. Score and Rank are not computed in a
+lookup (they rank a ticker against the scan's survivors).
+
+### What an error looks like
+
+```text
+$ Trade_Scanner_CLI validate --spec bad.json
+{
+  "ok": false,
+  "exit_code": 2,
+  "error": "invalid spec",
+  "errors": [
+    "indicators.hv_pct.max: unknown setting (did you mean \"max_pct\"?) — hv_pct takes: mode (off|filter|display); lookback (whole number 2..504, default 20); window (whole number 20..1260, default 252); min_pct (number 0.0..100.0, 2 decimals, default 0.0); max_pct (number 0.0..100.0, 2 decimals, default 100.0)"
+  ]
+}
+```

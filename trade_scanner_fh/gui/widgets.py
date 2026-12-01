@@ -33,6 +33,7 @@ from PyQt6.QtWidgets import (
 )
 
 from .. import config
+from .. import panel_state as _panel_state
 from .. import scoring as _scoring
 from ..filters import registry as _reg
 from ..filters.formatting import (  # noqa: F401 (re-exported: identity matters)
@@ -1057,67 +1058,30 @@ class IndicatorPanel(QScrollArea):
         the migration would have its genuine "Income >= 0" (0.0 is a v7
         limit) turned back into an open bound, the very bug being fixed.
         """
-        if preset_version is not None and preset_version < 7:
-            from .. import finviz_snapshot as _fvs
-            migrated = {}
-            for name in _fvs.FILTERABLE_FIELDS:
-                entry = d.get(f"fv_{name}")
-                if not isinstance(entry, dict):
-                    continue
-                if "fv_min" not in entry and "fv_max" not in entry:
-                    continue
-                lo, hi = _fvs.migrate_v7_bounds(
-                    name, entry.get("fv_min"), entry.get("fv_max"))
-                new_entry = dict(entry)
-                if lo is not None:
-                    new_entry["fv_min"] = lo
-                if hi is not None:
-                    new_entry["fv_max"] = hi
-                migrated[f"fv_{name}"] = new_entry
-            if migrated:
-                d = {**d, **migrated}
-
-        # Rows the preset does not mention are reset to their built-in
-        # defaults (v8.0.0), not left as the session had them.
-        #
-        # `to_dict` writes EVERY row, so a row absent from a saved preset is
-        # a row that did not exist when the preset was saved — and its only
-        # truthful reading is "off". Leaving it in its session state made a
-        # preset's scan depend on whatever was clicked before loading it:
-        # every preset written before v7.0.0 omits the Beta / volatility /
-        # z-score rows and all 80+ finviz rows, so an "Income >= 0" or
-        # "P/E 5..40" switched on for one scan silently rode along into the
-        # next preset's scan and changed its results.
+        # The migrations and default-filling live in `panel_state` (v9.0.0,
+        # Phase 8) so the headless run spec restores a preset exactly as this
+        # panel does. In restore order:
+        #   * v7 finviz bounds (opt-in via `preset_version`, see above);
+        #   * rows the preset does not mention reset to their built-in
+        #     defaults (v8.0.0), not left as the session had them. `to_dict`
+        #     writes EVERY row, so a row absent from a saved preset did not
+        #     exist when it was saved and its only truthful reading is "off";
+        #     leaving it in its session state made a preset's scan depend on
+        #     whatever was clicked before loading it;
+        #   * the surge row's legacy `use_hl` mapped onto `mode`;
+        #   * a row the preset DOES mention may still predate some of its
+        #     settings (Series / Backward Only v6.3.0, Period Avg / Max
+        #     v6.4.0, Beta's Returns v8.0.0; `display_only` itself is missing
+        #     from the oldest files): those fall back to the built-in default,
+        #     defaults first so the preset's own values win and the restore
+        #     order stays the row's declared order.
         defaults = getattr(self, "_row_defaults", None) or {}
-        missing = {k: v for k, v in defaults.items() if k not in d}
-        if missing:
-            d = {**missing, **d}
-        # Surge legacy migration — apply BEFORE the generic loop so the
-        # mode value lands in the combo properly.
-        surge_entry = d.get("surge")
-        if surge_entry is not None and "mode" not in surge_entry:
-            if surge_entry.get("use_hl"):
-                surge_entry = {**surge_entry, "mode": "high_low"}
-            else:
-                # Pre-fork preset: default to "close" (the prior behavior)
-                # so we don't silently switch a saved preset to the new
-                # trend-continuous default.
-                surge_entry = {**surge_entry, "mode": "close"}
-            d = {**d, "surge": surge_entry}
+        d = _panel_state.prepare_entries(d, defaults,
+                                         preset_version=preset_version)
 
         for key, entry in d.items():
             if key not in self.rows:
                 continue
-            # A row the preset DOES mention may still predate some of its
-            # settings (Series / Backward Only arrived in v6.3.0, Period Avg /
-            # Max in v6.4.0, Beta's Returns in v8.0.0; `display_only` itself is
-            # missing from the oldest files). Those settings fall back to the
-            # built-in default, the same rule as a missing row — otherwise
-            # the session's value rode along into the preset's scan. Defaults
-            # first, so the preset's own values always win and the restore
-            # order stays the row's declared order.
-            if isinstance(entry, dict) and key in defaults:
-                entry = {**defaults[key], **entry}
             row = self.rows[key]
             row.set_enabled(entry.get("enabled", True))
             for pname, val in entry.items():

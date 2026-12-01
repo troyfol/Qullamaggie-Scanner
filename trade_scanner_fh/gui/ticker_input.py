@@ -27,44 +27,10 @@ No Qt imports — the module stays importable headless.
 
 from __future__ import annotations
 
-import re
-
-from .blacklists import normalize_ticker
-
-# A parenthesised qualifier anywhere in the text: finviz's (HB) and the like.
-_QUALIFIER = re.compile(r"\([^()]*\)")
-# Commas, semicolons and any whitespace — a TradeStation column is one
-# symbol per line, typed lists use commas, pasted ones use all of them.
-_SPLIT = re.compile(r"[,;\s]+")
-
-# Dialog wording, shared so every ticker box describes the same rules.
-# INPUT_PROMPT heads the Manual Input STW and Lookup boxes; FORMAT_NOTE goes
-# inside the editors' existing explanations.
-INPUT_PROMPT = ("Enter tickers — comma-separated or one per line (a "
-                "TradeStation column pastes as-is). Finviz tags such as (HB) "
-                "are ignored.")
-FORMAT_NOTE = ("comma-separated or one per line; finviz tags such as (HB) "
-               "are ignored")
-
-
-def strip_qualifiers(text: str) -> str:
-    """``text`` with every ``(...)`` group removed. A group becomes a space,
-    so ``AGL(HB)APPS`` still separates into two symbols."""
-    return _QUALIFIER.sub(" ", text or "")
-
-
-def parse_ticker_list(text: str) -> list:
-    """Tickers from free text, in order, without duplicates.
-
-    Accepts commas, semicolons, newlines (a TradeStation column), tabs and
-    spaces as separators, drops parenthesised qualifiers such as finviz's
-    ``(HB)``, upper-cases, folds Unicode dashes to ``-`` and drops a
-    leading ``$``. A stray unmatched parenthesis ends the symbol, so a
-    truncated ``AGL(HB`` still yields ``AGL``."""
-    out, seen = [], set()
-    for tok in _SPLIT.split(strip_qualifiers(text)):
-        t = normalize_ticker(tok.split("(", 1)[0].replace(")", "")).lstrip("$")
-        if t and t not in seen:
-            seen.add(t)
-            out.append(t)
-    return out
+# v9.0.0 (Phase 8): the parser moved to `trade_scanner_fh.tickers` so the
+# headless run spec / CLI use the same rules without importing the gui
+# package (whose __init__ pulls in Qt). Re-exported: identity is preserved.
+from ..tickers import (  # noqa: F401
+    FORMAT_NOTE, INPUT_PROMPT, _QUALIFIER, _SPLIT, normalize_ticker,
+    parse_ticker_list, strip_qualifiers,
+)

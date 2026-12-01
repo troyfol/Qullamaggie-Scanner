@@ -21,7 +21,6 @@ Module functions taking the window, in the style of `source_fills.py`, so
 """
 from __future__ import annotations
 
-import dataclasses
 import logging
 from datetime import datetime
 from typing import Callable, Optional
@@ -30,7 +29,6 @@ from PyQt6.QtWidgets import QMessageBox
 
 from .. import config
 from .. import revisions_sweep as rsw
-from ..filters import revisions as frev
 
 log = logging.getLogger("scanner.gui.revisions")
 
@@ -300,30 +298,12 @@ def status_report(win) -> None:
 # Per-run passer refresh
 # ─────────────────────────────────────────────────────────────────────────
 
-def live_specs(params_list) -> list:
-    return [s for s in frev.SPECS
-            if any(s.is_live(p) for _lbl, p in params_list)]
-
-
-def without_revisions(p):
-    """`p` with every revision family off (the pre-pass funnel) — and the
-    composite score off (v9.0.0, Phase 7): Keep top N on the pre-pass would
-    rank without the revision factors and cut passers before their
-    revisions were refreshed."""
-    off = {}
-    for s in frev.SPECS:
-        off[s.enabled_attr] = False
-        off[s.display_attr] = False
-    off["score_config"] = {}
-    return dataclasses.replace(p, **off)
-
-
-def max_fetch_age(params_list) -> int:
-    """The strictest Max fetch age across the live revision families."""
-    ages = [int(getattr(p, f"{s.prefix}_max_fetch_age"))
-            for s in live_specs(params_list) for _lbl, p in params_list
-            if s.is_live(p)]
-    return min(ages) if ages else config.ESTIMATE_REVISIONS_STALE_DAYS
+# `live_specs`, `without_revisions` and `max_fetch_age` live in the Qt-free
+# `revisions_sweep` (v9.0.0, Phase 8) so the headless run spec / CLI runs the
+# same passer refresh; re-exported here (identity preserved).
+live_specs = rsw.live_specs
+without_revisions = rsw.without_revisions
+max_fetch_age = rsw.max_fetch_age
 
 
 def wanted(win, params_list, labeled_tfs, sequenced, *, what: str = "Scan") -> bool:

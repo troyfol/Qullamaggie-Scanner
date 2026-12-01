@@ -1169,5 +1169,8 @@ def test_the_passer_refresh_option_round_trips_through_a_preset():
     from trade_scanner_fh.gui.main_window import MainWindow
     assert '"refresh_revisions_passers": self.chk_refresh_revisions.isChecked()' in \
         inspect.getsource(MainWindow._save_preset)
+    # v9.0.0 Phase 8: the restore moved into `_apply_preset_data`, which
+    # `_load_preset` calls (Run From Spec applies a spec through it too).
+    assert "self._apply_preset_data(data)" in inspect.getsource(MainWindow._load_preset)
     assert 'data.get("refresh_revisions_passers", False)' in \
-        inspect.getsource(MainWindow._load_preset)
+        inspect.getsource(MainWindow._apply_preset_data)

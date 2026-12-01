@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Optional, Union
 from zoneinfo import ZoneInfo
@@ -23,42 +22,17 @@ from ..data_engine import (
     trading_days_back, update_suspect_sessions, watched_session_days,
     write_anomaly_report,
 )
-from ..scanner import ScanParams, ScanResult, build_scan_context, run_scan
+from ..periods import PeriodsResult, run_periods
+from ..scanner import ScanParams
 from ..ticker_universe import refresh_universe
 from ..tradestation import BridgeConfig, TradeStationBridge
 
 log = logging.getLogger("scanner.gui")
 
 
-@dataclass
-class WorkerScanResult:
-    """Result emitted by ScanWorker when one or more scans finish.
-
-    Per-period DataFrames are kept separately rather than merged/deduped —
-    the GUI's timeframe-selector dropdown picks which one to display, and
-    the Excel export can write each as its own sheet.
-    """
-    period_results: dict[str, pd.DataFrame] = field(default_factory=dict)
-    period_order: list[str] = field(default_factory=list)
-    errors: list = field(default_factory=list)
-    elapsed_sec: float = 0.0
-    sequenced: bool = False
-    # Lookup mode (v8.0.1): this run was a lookup, and per period what
-    # happened to each requested ticker (`ScanResult.outcomes`).
-    lookup: bool = False
-    period_outcomes: dict = field(default_factory=dict)
-    # v9.0.0 (Phase 7): per period, the scored survivors before "Score: keep
-    # top N" (only for periods where the cut removed rows). The Score…
-    # dialog re-scores from these without re-scanning.
-    period_pools: dict = field(default_factory=dict)
-
-    def total_unique_symbols(self) -> set[str]:
-        """Union of `symbol` across every period's DataFrame."""
-        seen: set[str] = set()
-        for df in self.period_results.values():
-            if df is not None and not df.empty and "symbol" in df.columns:
-                seen.update(df["symbol"].tolist())
-        return seen
+# The result a scan emits. v9.0.0 (Phase 8): the dataclass moved to the
+# Qt-free `periods` module with the run loop; the GUI keeps its old name.
+WorkerScanResult = PeriodsResult
 
 
 # ============================================================================
@@ -116,131 +90,28 @@ class ScanWorker(QThread):
         return out
 
     def run(self):
-        # Outer try/except: under PyInstaller windowed mode on Windows,
-        # an uncaught exception in QThread.run() can abort the whole
-        # process via Qt's fatal-error path rather than just killing
-        # the worker. Convert any escaped exception to a logged-and-
-        # finished verdict so the GUI receives a `finished` signal even
-        # when the scan crashed mid-flight; partial period_results from
-        # any earlier completed timeframes still surface.
-        period_results: dict[str, pd.DataFrame] = {}
-        period_order: list[str] = []
-        period_outcomes: dict[str, dict] = {}
-        period_pools: dict[str, pd.DataFrame] = {}
-        all_errors: list = []
-        total_elapsed = 0.0
-        n = len(self.params_list)
-
-        # Mutable working set for the intra-run omit filter. When
-        # omit_intra_run is False, this stays equal to self.symbols and
-        # every period scans the full universe (legacy behavior). When
-        # True, tickers that hit in an earlier period are stripped before
-        # the next period dispatches, so each ticker can only show up in
-        # the earliest period that claimed it.
-        working_symbols: list[str] = list(self.symbols)
-
-        # Audit 2026-08-12 (EFF-3): build the run-wide lookups ONCE. run_scan
-        # used to rebuild the whole earnings setup — a 148k-row parquet read,
-        # dedupe, YoY recompute, sort and a ~6,300-group groupby — per
-        # timeframe. A sequenced run can emit 30 chunks, i.e. 30 identical
-        # rebuilds. Flags are OR-ed across params_list inside the builder, so
-        # one context serves every timeframe. A failure here must not abort
-        # the scan: run_scan falls back to building its own.
-        scan_context = None
+        # The loop itself is `periods.run_periods` (v9.0.0, Phase 8), shared
+        # with the headless run spec / CLI so both run the same code. It
+        # catches a crash inside the loop and returns the periods finished
+        # so far. The outer guard stays: under PyInstaller windowed mode an
+        # exception escaping QThread.run() can abort the whole process, and
+        # the GUI must always receive `finished` to re-enable Scan.
         try:
-            scan_context = build_scan_context(
-                [p for _lbl, p in self.params_list])
-        except Exception as exc:
-            log.warning("Scan context build failed (%s) — each timeframe will "
-                        "build its own", exc)
-
-        try:
-            for idx, (label, params) in enumerate(self.params_list, 1):
-                if self._stop.is_set():
-                    break
-
-                self.log_msg.emit(f"Timeframe [{idx}/{n}] {label}")
-
-                if self.omit_intra_run and idx > 1:
-                    stripped = len(self.symbols) - len(working_symbols)
-                    if stripped > 0:
-                        self.log_msg.emit(
-                            f"  Intra-run filter: scanning "
-                            f"{len(working_symbols)} of {len(self.symbols)} "
-                            f"tickers ({stripped} hit earlier period(s))"
-                        )
-                    if not working_symbols:
-                        self.log_msg.emit(
-                            "  All tickers were claimed by earlier "
-                            "periods — skipping this timeframe."
-                        )
-                        period_results[label] = pd.DataFrame()
-                        period_order.append(label)
-                        period_outcomes[label] = {}
-                        continue
-
-                def cb(done, total, sym, _lbl=label):
-                    self.progress.emit(done, total, f"{_lbl}  {sym}")
-
-                # Phase 4 R2: cancel_token lets run_scan interrupt within its
-                # per-ticker compute loop (not just between timeframes)
-                result = run_scan(
-                    working_symbols, params,
-                    progress_cb=cb,
-                    cancel_token=self._stop.is_set,
-                    context=scan_context,
-                    lookup=self.lookup,
-                )
-                total_elapsed += result.elapsed_sec
-                all_errors.extend(result.errors)
-                period_outcomes[label] = dict(getattr(result, "outcomes", {}) or {})
-
-                df = result.results_df
-                if df is None:
-                    df = pd.DataFrame()
-                # Sort each period's results by pct_gain descending so the
-                # table view is immediately useful when the user picks a
-                # period — and, when the period is scored (v9.0.0), by Rank
-                # (ties stay in % Gain order). Unscored: exactly as before.
-                if not df.empty and "pct_gain" in df.columns:
-                    df = scoring.sort_results(df)
-                pool = getattr(result, "score_pool", None)
-                if pool is not None:
-                    period_pools[label] = scoring.sort_results(pool)
-
-                period_results[label] = df
-                period_order.append(label)
-
-                # Intra-run omission: strip this period's hits from the
-                # working set so they cannot reappear in any later period.
-                if (self.omit_intra_run and not df.empty
-                        and "symbol" in df.columns):
-                    hits = set(df["symbol"].tolist())
-                    if hits:
-                        working_symbols = [
-                            s for s in working_symbols if s not in hits
-                        ]
+            final = run_periods(
+                self.symbols, self.params_list,
+                sequenced=self.sequenced,
+                omit_intra_run=self.omit_intra_run,
+                lookup=self.lookup,
+                progress=self.progress.emit,
+                say=self.log_msg.emit,
+                should_stop=self._stop.is_set,
+            )
         except Exception as exc:
             log.error("ScanWorker crashed: %s", exc, exc_info=True)
-            self.log_msg.emit(f"Scan error: {exc} — partial results may be available.")
-            all_errors.append({
-                "symbol": "<scan>",
-                "error": str(exc),
-                "traceback": __import__("traceback").format_exc(),
-            })
-
-        final = WorkerScanResult(
-            period_results=period_results,
-            period_order=period_order,
-            errors=all_errors,
-            elapsed_sec=total_elapsed,
-            sequenced=self.sequenced,
-            lookup=self.lookup,
-            period_outcomes=period_outcomes,
-            period_pools=period_pools,
-        )
-        # Emit `finished` even after a crash — the slot needs to know
-        # the scan ended so it can re-enable the Scan button.
+            final = WorkerScanResult(
+                sequenced=self.sequenced, lookup=self.lookup,
+                errors=[{"symbol": "<scan>", "error": str(exc),
+                         "traceback": __import__("traceback").format_exc()}])
         try:
             self.finished.emit(final)
         except Exception as exc:
