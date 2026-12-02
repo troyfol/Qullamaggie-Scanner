@@ -214,7 +214,8 @@ def run_periods(symbols, params_list, *, sequenced: bool = False,
                 omit_intra_run: bool = False, lookup: bool = False,
                 progress: Optional[Callable] = None,
                 say: Optional[Callable] = None,
-                should_stop: Optional[Callable] = None) -> PeriodsResult:
+                should_stop: Optional[Callable] = None,
+                context=None) -> PeriodsResult:
     """Run `run_scan` for each ``(label, ScanParams)`` in `params_list`.
 
     `progress(done, total, text)` per ticker, `say(line)` for the log
@@ -222,7 +223,11 @@ def run_periods(symbols, params_list, *, sequenced: bool = False,
     With `omit_intra_run`, tickers that pass an earlier period are dropped
     before the later ones scan (the caller orders `params_list` so the
     "first claim" period is first). A crash mid-run is caught: the periods
-    finished so far are returned with the error recorded."""
+    finished so far are returned with the error recorded.
+
+    `context` (v9.0.0, Phase 9): a `ScanContext` the caller already built
+    for these params — the backtest scans one variant at many dates and
+    builds it once per run. None builds one here, as before."""
     say = say or (lambda _line: None)
     stop = should_stop or (lambda: False)
     symbols = list(symbols)
@@ -234,12 +239,13 @@ def run_periods(symbols, params_list, *, sequenced: bool = False,
     # run can be 30 periods). Flags are OR-ed across params_list inside the
     # builder, so one context serves every period. A failure here must not
     # abort the scan: run_scan falls back to building its own.
-    scan_context = None
-    try:
-        scan_context = build_scan_context([p for _lbl, p in params_list])
-    except Exception as exc:
-        log.warning("Scan context build failed (%s) — each timeframe will "
-                    "build its own", exc)
+    scan_context = context
+    if scan_context is None:
+        try:
+            scan_context = build_scan_context([p for _lbl, p in params_list])
+        except Exception as exc:
+            log.warning("Scan context build failed (%s) — each timeframe will "
+                        "build its own", exc)
 
     try:
         for idx, (label, params) in enumerate(params_list, 1):

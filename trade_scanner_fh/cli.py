@@ -3,6 +3,7 @@
     Trade_Scanner_CLI scan --spec FILE [--out PATH] [--allow-writes] [--quiet]
     Trade_Scanner_CLI validate --spec FILE
     Trade_Scanner_CLI describe [--out FILE]
+    Trade_Scanner_CLI backtest --config FILE [--out DIR] [--quiet]   (v9.0.0, Phase 9)
 
 From source: ``python -m trade_scanner_fh.cli ...`` (with
 TRADE_SCANNER_FH_DATA_DIR pointing at a scanner_data folder). The frozen
@@ -168,6 +169,30 @@ def cmd_describe(args) -> int:
     return 0
 
 
+def cmd_backtest(args) -> int:
+    """v9.0.0 (Phase 9): run a backtest config; writes only its output folder."""
+    from . import backtest, runspec
+    cfg_path = Path(args.config)
+    say = (lambda _l: None) if args.quiet else _err
+    try:
+        res = backtest.run_backtest(cfg_path, out_dir=Path(args.out) if args.out else None,
+                                    say=say)
+    except backtest.ConfigError as exc:
+        return _failure(runspec.EXIT_INVALID, "invalid backtest config", exc.errors)
+    except runspec.StoreError as exc:
+        return _failure(runspec.EXIT_STORE, "store", [str(exc)])
+    except Exception as exc:                      # noqa: BLE001
+        _err(traceback.format_exc())
+        return _failure(runspec.EXIT_ERROR, "error", [f"{type(exc).__name__}: {exc}"])
+    counts = res.signals.groupby("variant").size().to_dict() if len(res.signals) else {}
+    _emit({"ok": True, "exit_code": runspec.EXIT_OK, "version": __version__,
+           "dates": len(res.dates), "signals": counts,
+           "files": {k: str(v) for k, v in res.files.items()},
+           "seconds": res.run.get("seconds"),
+           "peak_memory_mb": res.run.get("peak_memory_mb")})
+    return runspec.EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog=PROG,
@@ -194,13 +219,21 @@ def build_parser() -> argparse.ArgumentParser:
                                         "and column, as JSON")
     d.add_argument("--out", help="write to this file instead of stdout")
     d.set_defaults(func=cmd_describe)
+    b = sub.add_parser("backtest", help="run a backtest config: point-in-time scans "
+                                        "at past dates, then what followed")
+    b.add_argument("--config", required=True, help="the backtest config (JSON)")
+    b.add_argument("--out", help="output folder; overrides the config's output")
+    b.add_argument("--quiet", action="store_true", help="no progress lines")
+    b.set_defaults(func=cmd_backtest)
     return p
 
 
 def main(argv=None) -> int:
     _streams()
     args = build_parser().parse_args(argv)
-    _logging(getattr(args, "quiet", False))
+    # A backtest runs hundreds of scans: their per-scan INFO lines would bury
+    # its own progress, so it logs warnings only.
+    _logging(getattr(args, "quiet", False) or args.command == "backtest")
     t0 = time.time()
     code = args.func(args)
     if not getattr(args, "quiet", False) and args.command == "scan":

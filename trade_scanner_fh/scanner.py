@@ -837,7 +837,10 @@ def _resolve_report_dates_as_of(last_e, next_e, end_ts, ticker_hist):
     announcement dates going back years and so *can* answer "what was the
     last report before this date". finnhub calendar proxies are skipped
     where real rows exist — a proxy is stamped to a quarter end ~30 days
-    off the true announcement, the wrong basis for a day count.
+    off the true announcement, the wrong basis for a day count. For the
+    LAST report, "real rows exist" means real rows known at `end_ts`
+    (v9.0.0, Phase 9): a later real report must not decide a backdated
+    answer.
 
     The two sides use history differently, on purpose, and both choices
     were measured against the live store rather than assumed:
@@ -866,24 +869,33 @@ def _resolve_report_dates_as_of(last_e, next_e, end_ts, ticker_hist):
     future_dates = [d for d in cands if d > end_ts]
 
     hist_dates = None
+    hist_known = None
     if ticker_hist is not None and not getattr(ticker_hist, "empty", True) \
             and "report_date" in ticker_hist:
-        src = ticker_hist
-        if "report_date_proxy" in src.columns:
-            real = src.loc[
-                ~src["report_date_proxy"].fillna(False).astype(bool)
-            ]
-            if not real.empty:
-                src = real
-        rd = pd.to_datetime(src["report_date"], errors="coerce").dropna()
+        rd_all = pd.to_datetime(ticker_hist["report_date"], errors="coerce")
+        if "report_date_proxy" in ticker_hist.columns:
+            real = ~ticker_hist["report_date_proxy"].fillna(False).astype(bool)
+        else:
+            real = pd.Series(True, index=ticker_hist.index)
+        src = rd_all[real] if real.any() else rd_all
+        rd = src.dropna()
         if not rd.empty:
             hist_dates = rd
+        # The LAST side decides "real rows exist" among the rows known at
+        # end_ts only (v9.0.0, Phase 9): a real report AFTER End must not
+        # hide the proxies that were all there was at End — the backtest's
+        # truncation canary found days-since N/A on the full store where the
+        # store cut at End gave a value (BAESY, ORKT). On a current-date scan
+        # no real row lies after End, so nothing changes there.
+        known = rd_all <= end_ts
+        kn = rd_all[known & real] if bool((known & real).any()) else rd_all[known]
+        kn = kn.dropna()
+        if not kn.empty:
+            hist_known = kn
 
+    if hist_known is not None and last_r is None:
+        last_r = hist_known.max()
     if hist_dates is not None:
-        if last_r is None:
-            before = hist_dates.loc[hist_dates <= end_ts]
-            if not before.empty:
-                last_r = before.max()
         after = hist_dates.loc[hist_dates > end_ts]
         if not after.empty:
             future_dates.append(after.min())
@@ -1128,6 +1140,37 @@ def seam_relevance_cutoff(params: ScanParams) -> Optional[pd.Timestamp]:
     return (start - pd.Timedelta(days=int(bars * 1.6))).normalize()
 
 
+YOY_BASIS_COL = "_yoy_prior_report"
+
+
+def _with_yoy_basis(history_df: pd.DataFrame) -> pd.DataFrame:
+    """Each row's PRIOR-YEAR row's report date — the row `compute_yoy_columns`
+    divides by — as `_yoy_prior_report` (v9.0.0, Phase 9).
+
+    YoY is computed once over the whole history, so a quarter's YoY could rest
+    on a prior-year row the store says was reported AFTER a backdated scan's
+    End (a back-filled quarter: GLXY's 2024-03 row carries 2025-11-10, after
+    its 2025-03 report). The point-in-time slice blanks those
+    (`earnings_block`); the backtest's truncation canary found it. Same join
+    as `compute_yoy_columns`: prior period = period - 1 year, last row wins."""
+    if history_df is None or history_df.empty or "period_ending" not in history_df \
+            or "report_date" not in history_df:
+        return history_df
+    period = pd.to_datetime(history_df["period_ending"], errors="coerce")
+    prior = pd.DataFrame({
+        "ticker": history_df["ticker"].to_numpy(),
+        "p": period.to_numpy(),
+        "r": pd.to_datetime(history_df["report_date"], errors="coerce").to_numpy(),
+    }).dropna(subset=["p"]).drop_duplicates(subset=["ticker", "p"], keep="last")
+    cur = pd.DataFrame({"ticker": history_df["ticker"].to_numpy(),
+                        "prior_p": (period - pd.DateOffset(years=1)).to_numpy()})
+    merged = cur.merge(prior, left_on=["ticker", "prior_p"], right_on=["ticker", "p"],
+                       how="left", sort=False)
+    out = history_df.copy()
+    out[YOY_BASIS_COL] = merged["r"].to_numpy()
+    return out
+
+
 def build_scan_context(params_list: list[ScanParams]) -> ScanContext:
     """Build the shared lookups once for a whole multi-timeframe run.
 
@@ -1194,6 +1237,7 @@ def build_scan_context(params_list: list[ScanParams]) -> ScanContext:
         # Recompute YoY on the deduped frame so EPS YoY derives from the
         # reported_eps actually displayed rather than the pre-dedup value.
         history_df = compute_yoy_columns(history_df)
+        history_df = _with_yoy_basis(history_df)
         # Audit M4: report_date DESC so per-ticker slices line up with what
         # compute_consecutive_beats and the table's Q-i ordering both use.
         history_df = history_df.sort_values(

@@ -101,6 +101,16 @@ def compute_group(ctx) -> None:
     # Most-recent quarter where report_date <= end_ts, report_date DESC
     # everywhere (table Q-1 and the streak counter agree).
     past = ticker_hist.loc[ticker_hist["report_date"] <= end_ts]
+    # v9.0.0 (Phase 9): a YoY whose prior-year quarter was reported AFTER End
+    # was not knowable at End — blank it (see `scanner._with_yoy_basis`).
+    basis = S.YOY_BASIS_COL
+    if not past.empty and basis in past.columns:
+        late = pd.to_datetime(past[basis], errors="coerce") > end_ts
+        if late.any():
+            past = past.copy()
+            for col in ("yoy_eps_pct", "yoy_rev_pct"):
+                if col in past.columns:
+                    past.loc[late, col] = np.nan
     if not past.empty:
         past_desc = past.sort_values("report_date", ascending=False)
         # Prefer REAL announcement rows for ALL earnings columns: a finnhub
