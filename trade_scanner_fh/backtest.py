@@ -116,6 +116,11 @@ LIMITS = (
     "contains a split on a quarantined ticker is N/A.",
     "Estimates are the final consensus for reported quarters (surprise and "
     "beat families), not the consensus as it stood on each date.",
+    # v9.0.0 (Phase 9 follow-up, owner 2026-12-02: keep the guard, state it).
+    "EPS estimate revisions and the forward P/E are N/A around a split, "
+    "including a split up to a year after the date (finviz restates per-share "
+    "history only partly), so stocks that later split, often after big gains, "
+    "lose those values on earlier dates.",
     "Prices are back-adjusted for splits and dividends as of each ticker's last "
     "refresh: returns include dividends, and price-level gates (the $ floor, "
     "dollar volume) see today's adjustment basis, not the price that traded.",

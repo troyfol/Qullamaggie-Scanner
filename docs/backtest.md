@@ -168,6 +168,10 @@ changed store never reuses an old scan.
 - Split-seam quarantine applies as in any scan.
 - Estimates are the final consensus for reported quarters (the surprise and
   beat families), not the consensus as it stood on each date.
+- EPS estimate revisions and the forward P/E are N/A around a split,
+  including a split up to a year after the date: finviz restates per-share
+  history only partly, so the guard looks ahead on purpose. Stocks that later
+  split, often after big gains, lose those values on earlier dates.
 - Prices are back-adjusted for splits and dividends as of each ticker's last
   refresh. Returns include dividends, and price-level gates (the $ floor,
   dollar volume) see today's adjustment basis.

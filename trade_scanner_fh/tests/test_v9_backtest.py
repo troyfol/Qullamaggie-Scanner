@@ -989,7 +989,7 @@ def test_the_outputs_and_the_limits_header(run):
         assert Path(files[k]).is_file(), k
     md = Path(files["markdown"]).read_text(encoding="utf-8")
     for frag in ("survivorship", "July 2023", "five years", "Split-seam quarantine",
-                 "final consensus", "back-adjusted"):
+                 "final consensus", "a split up to a year after the date", "back-adjusted"):
         assert frag in md, frag
     assert "NOT POINT-IN-TIME" not in md
     sheets = pd.read_excel(files["summary"], sheet_name=None)
