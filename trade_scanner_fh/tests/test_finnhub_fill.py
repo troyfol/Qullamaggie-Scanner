@@ -857,16 +857,27 @@ def test_5_year_cap_uses_config_constant(tmp_world, fake_clients):
     cfg_orig = cfg.EARNINGS_HISTORY_YEARS
     try:
         cfg.EARNINGS_HISTORY_YEARS = 1
-        # Today is 2026-05-04 in the project; 1y cutoff = 2025-05-04.
+        # spot_fill_finnhub reads the REAL clock (it takes no `today`) and the
+        # canonical save prunes on the day-1 period_ending, so the quarters are
+        # picked relative to today: one 3-6 months back (kept), one ~2 years
+        # back (dropped). The old fixed 2025-12-31 quarter (stored 2025-12-01)
+        # fell outside the 1-year window on 2026-12-02 — clock drift, not a bug.
+        today = pd.Timestamp.today().normalize()
+        kept = (today - pd.DateOffset(months=6)).to_period("Q").end_time.normalize()
+        gone = (today - pd.DateOffset(years=2)).to_period("Q").end_time.normalize()
         history_mock, calendar_mock = fake_clients
         history_mock.return_value = [
-            _hist_record("2025-12-31", year=2025, quarter=4),  # post-cutoff, kept
-            _hist_record("2024-06-30", year=2024, quarter=2),  # pre-cutoff, dropped
+            _hist_record(kept.strftime("%Y-%m-%d"), year=kept.year,
+                         quarter=kept.quarter),               # post-cutoff, kept
+            _hist_record(gone.strftime("%Y-%m-%d"), year=gone.year,
+                         quarter=gone.quarter),               # pre-cutoff, dropped
         ]
         calendar_mock.return_value = []
         count, status = finnhub_fill.spot_fill_finnhub("AAPL", blacklist=set())
         assert status == "ok"
         df = earnings_history.load_earnings_history()
-        assert len(df.loc[df["ticker"] == "AAPL"]) == 1
+        rows = df.loc[df["ticker"] == "AAPL"]
+        assert len(rows) == 1
+        assert pd.Timestamp(rows["period_ending"].iloc[0]) == kept.replace(day=1)
     finally:
         cfg.EARNINGS_HISTORY_YEARS = cfg_orig
