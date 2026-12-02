@@ -3,7 +3,8 @@
 Contains reusable components that the main window composes:
   - QtLogHandler      routes Python logging records to a Qt signal
   - IndicatorRow      one toggle + label + N spinboxes for a single indicator
-  - IndicatorPanel    scrollable column of all indicator rows
+  - IndicatorPanel    scrollable filter rows, one category at a time (v9.0.0
+                      Phase 10: categories, Favorites, stars, go-to-row)
   - NumericSortProxy  QSortFilterProxyModel that sorts numerically by UserRole
   - ResultsTable      sortable scan-results table
   - LogPanel          expandable log panel with persistent disk handle
@@ -21,7 +22,7 @@ from typing import Optional
 import pandas as pd
 
 from PyQt6.QtCore import (
-    QEvent, QSortFilterProxyModel, Qt, pyqtSignal, pyqtSlot,
+    QEvent, QSortFilterProxyModel, Qt, QTimer, pyqtSignal, pyqtSlot,
 )
 from PyQt6.QtGui import (
     QColor, QFont, QStandardItem, QStandardItemModel, QValidator,
@@ -29,7 +30,7 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QHBoxLayout, QHeaderView, QLabel,
     QMenu, QPushButton, QScrollArea, QSpinBox, QTableView, QTextEdit,
-    QToolTip, QVBoxLayout, QWidget,
+    QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
 from .. import config
@@ -201,6 +202,8 @@ class IndicatorRow(QWidget):
     # obvious. Border tone matches the dark theme. Mutex with `toggle`
     # is enforced in __init__ so only one of {Filter, Display Only}
     # can be on at a time per row.
+    # v9.0.0 (Phase 10): applied through the theme as QCheckBox#displayOnly
+    # (gui/theme.py); kept here as the reference the theme rule mirrors.
     _DISPLAY_ONLY_STYLE = """
         QCheckBox { color: #aaa; }
         QCheckBox::indicator {
@@ -276,7 +279,10 @@ class IndicatorRow(QWidget):
         # right after a stretch.
         if display_only_supported:
             self.display_only = QCheckBox()
-            self.display_only.setStyleSheet(self._DISPLAY_ONLY_STYLE)
+            # v9.0.0 (Phase 10): the red Display Only box is styled by the
+            # theme (`QCheckBox#displayOnly`), not a per-widget stylesheet
+            # — ~150 of those were parsed one by one at every start-up.
+            self.display_only.setObjectName("displayOnly")
             self.display_only.setToolTip(
                 "Display Only: compute and display this indicator's "
                 "value in results, but bypass the filter (every ticker "
@@ -317,7 +323,7 @@ class IndicatorRow(QWidget):
             if p["type"] == "checkbox":
                 cb = QCheckBox(p["label"])
                 cb.setChecked(p.get("default", True))
-                cb.setStyleSheet("color: #ccc;")
+                cb.setObjectName("paramCheck")          # theme (Phase 10)
                 self.spinboxes[p["name"]] = cb
                 flow.addWidget(cb)
                 continue
@@ -326,7 +332,7 @@ class IndicatorRow(QWidget):
                 # `choices` is list[(value, display_label)]; the stored
                 # value side is what set_value / value() round-trips.
                 plbl = QLabel(p["label"] + ":")
-                plbl.setStyleSheet("color: #888;")
+                plbl.setObjectName("paramLabel")        # theme (Phase 10)
                 cb = QComboBox()
                 choices = p.get("choices", [])
                 for val, label in choices:
@@ -343,7 +349,7 @@ class IndicatorRow(QWidget):
                 continue
 
             plbl = QLabel(p["label"] + ":")
-            plbl.setStyleSheet("color: #888;")
+            plbl.setObjectName("paramLabel")            # theme (Phase 10)
 
             if p["type"] == "int":
                 sb = QSpinBox()
@@ -518,12 +524,31 @@ _finviz_scan_params = _reg.finviz.scan_params
 
 
 class IndicatorPanel(QScrollArea):
-    """Scrollable panel with all indicator controls."""
+    """Scrollable panel with all indicator controls.
+
+    v9.0.0 (Phase 10): the rows are grouped by CATEGORY (`registry.
+    panel_categories`, from each family's group) and one category shows at a
+    time; the v8.2.0 sections are sub-headers inside it. Every row sits in a
+    slot with a star; starred rows also show in the Favorites view, which
+    lists them across categories in panel order (the same row widgets —
+    shown, not copied — so there is one source of truth for every value).
+    Every row still exists from the start, so presets, `to_dict`,
+    `build_scan_params` and every hook see exactly the v8.2.0 rows.
+    `filters_changed` fires (batched) whenever a row's state changes; the
+    FilterPane's chip strip and category counts listen to it."""
 
     # Phase 7 §7.2: emitted whenever EITHER consecutive-beats checkbox
     # toggles, with the new "any beats checked" state. Main window
     # connects this to disable / re-enable the Sequenced Run controls.
     beats_filter_toggled = pyqtSignal(bool)
+    # v9.0.0 (Phase 10): any row's Filter / Display / setting changed, or a
+    # star moved. Batched: one emit per event-loop pass however many
+    # widgets a preset load touches.
+    filters_changed = pyqtSignal()
+    # v9.0.0 (Phase 10): the shown category changed (its name).
+    category_changed = pyqtSignal(str)
+
+    FAVORITES = _reg.FAVORITES
 
     def minimumSizeHint(self):
         """As wide as the content's own minimum plus the vertical scrollbar
@@ -569,17 +594,18 @@ class IndicatorPanel(QScrollArea):
         # own thin row above the first section header.
         col_header = QWidget()
         col_header_layout = QHBoxLayout(col_header)
-        col_header_layout.setContentsMargins(8, 0, 0, 0)
+        # v9.0.0 (Phase 10): + the star column in front of every row.
+        col_header_layout.setContentsMargins(8 + self._STAR_COLUMN, 0, 0, 0)
         col_header_layout.setSpacing(0)
         small_font = QFont("Segoe UI", 7)
         f_lbl = QLabel("Filter")
         f_lbl.setFont(small_font)
-        f_lbl.setStyleSheet("color: #888;")
+        f_lbl.setObjectName("captionFilter")            # theme (Phase 10)
         f_lbl.setFixedWidth(20)
         f_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         d_lbl = QLabel("Display")
         d_lbl.setFont(small_font)
-        d_lbl.setStyleSheet("color: #c0392b;")
+        d_lbl.setObjectName("captionDisplay")           # theme (Phase 10)
         d_lbl.setFixedWidth(28)
         d_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         col_header_layout.addWidget(f_lbl)
@@ -593,26 +619,66 @@ class IndicatorPanel(QScrollArea):
         # to assert / restore open-closed state.
         self._collapsible_sections: dict = {}
 
-        # Every row comes from its registry entry (`filters/`), in the
-        # v8.2.0 panel order: section headers, rows, and the collapsible
-        # Finviz Additional sub-sections (all CLOSED, so a user who never
-        # touches finviz filters sees a few header lines, not 80 rows).
-        # Each row's starting Filter state, control tooltips and wiring
-        # (greyouts, the beats lock, Info rows' disabled Filter) are part of
-        # its entry — see `_add_spec`.
-        _body = None
-        for _item in _reg.panel_layout():
-            if _item[0] == "section":
-                self._section(_item[1])
-                _body = None
-            elif _item[0] == "collapsible":
-                _body = self._collapsible(_item[1])
-            else:
-                _kind, _spec, _sub = _item
-                self._add_spec(_spec.key, target=_body if _sub else None)
+        # v9.0.0 (Phase 10): category pages. Each page holds its title, its
+        # sub-headers (the v8.2.0 sections), its collapsible finviz
+        # sub-sections and its rows; only the shown category's page is
+        # visible (a hidden page takes no room, so the scroll range is that
+        # category's). The Favorites view shows every page with only its
+        # starred rows.
+        self._slots: dict = {}            # key -> QWidget (star + row)
+        self._stars: dict = {}            # key -> QToolButton
+        self._home: dict = {}             # key -> (category, collapsible|None)
+        self._pages: dict = {}            # category -> page QWidget
+        self._page_titles: dict = {}      # category -> big title QLabel
+        self._fav_headers: dict = {}      # category -> small header (Favorites)
+        self._subheaders: dict = {}       # category -> [QLabel]
+        self._page_collapsibles: dict = {}  # category -> [title]
+        self._category_keys: dict = {}    # category -> [key] (panel order)
+        self._favorites: list = []
+        self._current = None
+
+        self._fav_title = QLabel(f"\u2605  {self.FAVORITES}")
+        self._fav_title.setObjectName("categoryTitle")
+        self._fav_empty = QLabel(
+            "No favorites yet. Star a row (\u2606 at its left) in any category "
+            "to pin it here; stars are shared by every preset.")
+        self._fav_empty.setObjectName("panelHint")
+        self._fav_empty.setWordWrap(True)
+        self.vbox.addWidget(self._fav_title)
+        self.vbox.addWidget(self._fav_empty)
+
+        # Every row comes from its registry entry (`filters/`). Each row's
+        # starting Filter state, control tooltips and wiring (greyouts, the
+        # beats lock, Info rows' disabled Filter) are part of its entry —
+        # see `_add_spec`. The finviz sub-sections start CLOSED, so a user
+        # who never touches finviz filters sees a few header lines.
+        for _cat, _items in _reg.panel_categories():
+            self._build_page(_cat, _items)
+        # `rows` keeps the v8.2.0 panel order whatever the categories show:
+        # presets, `to_dict`, the run spec's defaults and every loop over
+        # the rows read this order, and a saved preset must not reshuffle.
+        _order = [it[1].key for it in _reg.panel_layout() if it[0] == "row"]
+        self.rows = {k: self.rows[k] for k in _order}
 
         self.vbox.addStretch()
         self.setWidget(container)
+
+        # Batched change notice (see `filters_changed`).
+        self._change_timer = QTimer(self)
+        self._change_timer.setSingleShot(True)
+        self._change_timer.setInterval(0)
+        self._change_timer.timeout.connect(self.filters_changed.emit)
+        self._greyout_timer = QTimer(self)
+        self._greyout_timer.setSingleShot(True)
+        self._greyout_timer.setInterval(0)
+        self._greyout_timer.timeout.connect(self.reapply_greyouts)
+        for _row in self.rows.values():
+            self._watch_row(_row)
+
+        from . import filter_favorites as _ff
+        self._set_favorites(_ff.load_favorites(known=self.rows), save=False)
+        self.set_category(self.FAVORITES if self._favorites
+                          else _reg.CATEGORY_ORDER[0])
 
         # Every row's built-in state, captured once the panel is complete.
         # `from_dict` restores it for any row a preset does not mention —
@@ -880,12 +946,6 @@ class IndicatorPanel(QScrollArea):
             if row is not None:
                 self._apply_rs_scan_window(row)
 
-    def _section(self, title: str):
-        lbl = QLabel(f"  {title}")
-        lbl.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
-        lbl.setStyleSheet("color: #4a90d9; margin-top: 8px;")
-        self.vbox.addWidget(lbl)
-
     # Lookback, in periods of the chosen frequency, that a hand-picked
     # frequency resets to: one year of daily returns, two of weekly, five of
     # monthly — the last is finviz's own Beta basis.
@@ -940,9 +1000,29 @@ class IndicatorPanel(QScrollArea):
         row = IndicatorRow(label, params,
                            display_only_supported=display_only_supported)
         self.rows[key] = row
-        (target if target is not None else self.vbox).addWidget(row)
+        # v9.0.0 (Phase 10): the row sits in a slot behind its star.
+        slot = QWidget()
+        slot.setObjectName("rowSlot")
+        slot.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        h = QHBoxLayout(slot)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(self._STAR_SPACING)
+        star = QToolButton()
+        star.setObjectName("starButton")
+        star.setCheckable(True)
+        star.setAutoRaise(True)
+        star.setFixedSize(self._STAR_WIDTH, 22)
+        star.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        star.toggled.connect(lambda on, _k=key: self._on_star_toggled(_k, on))
+        self._paint_star(star, False)
+        h.addWidget(star, 0, Qt.AlignmentFlag.AlignTop)
+        h.addWidget(row, 1)
+        self._slots[key] = slot
+        self._stars[key] = star
+        (target if target is not None else self.vbox).addWidget(slot)
 
-    def _collapsible(self, title: str, *, expanded: bool = False):
+    def _collapsible(self, title: str, *, expanded: bool = False,
+                     parent_layout=None):
         """A collapsing sub-section; returns the layout to add rows into.
 
         The Finviz Additional block carries 80 filter rows. Laid out flat that
@@ -954,30 +1034,283 @@ class IndicatorPanel(QScrollArea):
         an arrow: this panel already styles QPushButton headers elsewhere, and
         a checkable button gives the open/closed state for free.
         """
-        btn = QPushButton(f"  ▸  {title}")
+        # v9.0.0 (Phase 10): "&" doubled — a button reads a lone "&" as a
+        # shortcut marker, so "Growth & Estimates" showed without its "&"
+        # and claimed Alt+Space (the window menu's key).
+        shown = title.replace("&", "&&")
+        btn = QPushButton(f"  ▸  {shown}")
         btn.setCheckable(True)
         btn.setChecked(bool(expanded))
-        btn.setStyleSheet(
-            "QPushButton { text-align: left; border: none; padding: 3px; "
-            "color: #4a90d9; font-weight: bold; } "
-            "QPushButton:hover { color: #6aa9e9; }"
-        )
+        # v9.0.0 (Phase 10): styled by the theme (`collapseHeader`).
+        btn.setObjectName("collapseHeader")
         body = QWidget()
         body_layout = QVBoxLayout(body)
         body_layout.setContentsMargins(10, 0, 0, 0)
         body_layout.setSpacing(2)
         body.setVisible(bool(expanded))
 
-        def _toggle(on: bool, _b=btn, _w=body, _t=title):
+        def _toggle(on: bool, _b=btn, _w=body, _t=shown):
             _w.setVisible(on)
             _b.setText(f"  {'▾' if on else '▸'}  {_t}")
 
         btn.toggled.connect(_toggle)
         _toggle(bool(expanded))
-        self.vbox.addWidget(btn)
-        self.vbox.addWidget(body)
+        target = parent_layout if parent_layout is not None else self.vbox
+        target.addWidget(btn)
+        target.addWidget(body)
         self._collapsible_sections[title] = (btn, body)
         return body_layout
+
+    # ── v9.0.0 (Phase 10): categories, Favorites, stars ─────────────────
+
+    _STAR_WIDTH = 20
+    _STAR_SPACING = 2
+    _STAR_COLUMN = _STAR_WIDTH + _STAR_SPACING
+    _FLASH_MS = 1200
+
+    def _build_page(self, cat: str, items) -> None:
+        page = QWidget()
+        page.setObjectName("categoryPage")
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+        title = QLabel(cat)
+        title.setObjectName("categoryTitle")
+        fav_head = QLabel(cat)
+        fav_head.setObjectName("favoritesGroup")
+        fav_head.setVisible(False)
+        lay.addWidget(title)
+        lay.addWidget(fav_head)
+        self._pages[cat] = page
+        self._page_titles[cat] = title
+        self._fav_headers[cat] = fav_head
+        self._subheaders[cat] = []
+        self._page_collapsibles[cat] = []
+        self._category_keys[cat] = []
+        body = None
+        for it in items:
+            if it[0] == "sub":
+                lbl = QLabel(it[1])
+                lbl.setObjectName("subHeader")
+                lay.addWidget(lbl)
+                self._subheaders[cat].append(lbl)
+                body = None
+            elif it[0] == "collapsible":
+                body = self._collapsible(it[1], parent_layout=lay)
+                self._page_collapsibles[cat].append(it[1])
+            else:
+                _kind, spec, sub = it
+                self._add_spec(spec.key, target=body if sub else lay)
+                self._home[spec.key] = (cat, sub)
+                self._category_keys[cat].append(spec.key)
+        page.setVisible(False)
+        self.vbox.addWidget(page)
+
+    def _watch_row(self, row: "IndicatorRow") -> None:
+        """Every control of `row` queues one batched `filters_changed`."""
+        row.toggle.toggled.connect(self._queue_change)
+        if row.display_only is not None:
+            row.display_only.toggled.connect(self._queue_change)
+            # Connected after the row's own slot (made in its __init__), so
+            # this runs after `_apply_display_only_styling` has stripped
+            # the inputs' stylesheets: the greyouts come back.
+            row.display_only.toggled.connect(self._queue_greyouts)
+        for w in row.spinboxes.values():
+            if isinstance(w, QCheckBox):
+                w.toggled.connect(self._queue_change)
+            elif isinstance(w, QComboBox):
+                w.currentIndexChanged.connect(self._queue_change)
+            else:
+                w.valueChanged.connect(self._queue_change)
+
+    def _queue_change(self, *_args) -> None:
+        self._change_timer.start()
+
+    def _queue_greyouts(self, *_args) -> None:
+        self._greyout_timer.start()
+
+    # Favorites ----------------------------------------------------------
+
+    @staticmethod
+    def _paint_star(star: QToolButton, on: bool) -> None:
+        star.setText("\u2605" if on else "\u2606")
+        star.setProperty("starred", bool(on))
+        star.setToolTip(
+            "Starred: this row also shows in Favorites (click to unstar). "
+            "Stars are shared by every preset and never saved in one."
+            if on else
+            "Star this row to pin it to the Favorites category. Stars are "
+            "shared by every preset and never saved in one.")
+        style = star.style()
+        style.unpolish(star)
+        style.polish(star)
+
+    def favorites(self) -> list:
+        """The starred row keys, in panel order."""
+        fav = set(self._favorites)
+        return [k for cat in self._category_keys for k in self._category_keys[cat]
+                if k in fav]
+
+    def _set_favorites(self, keys, *, save: bool = True) -> None:
+        keep = [k for k in keys if k in self.rows]
+        self._favorites = keep
+        fav = set(keep)
+        for key, star in self._stars.items():
+            on = key in fav
+            if star.isChecked() != on:
+                star.blockSignals(True)
+                star.setChecked(on)
+                star.blockSignals(False)
+            self._paint_star(star, on)
+        if save:
+            from . import filter_favorites as _ff
+            _ff.save_favorites(self.favorites())
+        if self._current is not None:
+            self._apply_view()
+        self._queue_change()
+
+    def set_favorite(self, key: str, on: bool) -> None:
+        if key not in self.rows:
+            raise KeyError(key)
+        cur = [k for k in self._favorites if k != key]
+        if on:
+            cur.append(key)
+        self._set_favorites(cur)
+
+    def _on_star_toggled(self, key: str, on: bool) -> None:
+        self.set_favorite(key, on)
+
+    # Categories ---------------------------------------------------------
+
+    def categories(self) -> list:
+        """Favorites first, then every category in panel order."""
+        return [self.FAVORITES] + list(self._pages)
+
+    def current_category(self) -> str:
+        return self._current
+
+    def category_of_row(self, key: str) -> str:
+        return self._home[key][0]
+
+    def category_keys(self, cat: str) -> list:
+        if cat == self.FAVORITES:
+            return self.favorites()
+        return list(self._category_keys[cat])
+
+    def set_category(self, cat: str) -> None:
+        if cat != self.FAVORITES and cat not in self._pages:
+            raise KeyError(cat)
+        changed = cat != self._current
+        self._current = cat
+        self._apply_view()
+        if changed:
+            self.verticalScrollBar().setValue(0)
+            self.category_changed.emit(cat)
+
+    def _apply_view(self) -> None:
+        fav_view = self._current == self.FAVORITES
+        fav = set(self._favorites)
+        self._fav_title.setVisible(fav_view)
+        self._fav_empty.setVisible(fav_view and not fav)
+        for cat, page in self._pages.items():
+            keys = self._category_keys[cat]
+            starred = [k for k in keys if k in fav]
+            if fav_view:
+                page.setVisible(bool(starred))
+                self._page_titles[cat].setVisible(False)
+                self._fav_headers[cat].setVisible(bool(starred))
+                for lbl in self._subheaders[cat]:
+                    lbl.setVisible(False)
+                for title in self._page_collapsibles[cat]:
+                    btn, body = self._collapsible_sections[title]
+                    btn.setVisible(False)
+                    body.setVisible(any(k in fav and self._home[k][1] == title
+                                        for k in keys))
+                for k in keys:
+                    self._slots[k].setVisible(k in fav)
+            else:
+                page.setVisible(cat == self._current)
+                if cat != self._current:
+                    continue
+                self._page_titles[cat].setVisible(True)
+                self._fav_headers[cat].setVisible(False)
+                for lbl in self._subheaders[cat]:
+                    lbl.setVisible(True)
+                for title in self._page_collapsibles[cat]:
+                    btn, body = self._collapsible_sections[title]
+                    btn.setVisible(True)
+                    body.setVisible(btn.isChecked())
+                for k in keys:
+                    self._slots[k].setVisible(True)
+
+    # Active rows, counts, go-to ------------------------------------------
+
+    def row_mode(self, key: str):
+        """"filter", "display" or None for one row."""
+        row = self.rows[key]
+        if row.is_enabled():
+            return "filter"
+        if row.is_display_only():
+            return "display"
+        return None
+
+    def active_rows(self) -> list:
+        """`[(key, "filter" | "display")]` for every live row, in panel
+        order (category by category)."""
+        out = []
+        for cat in self._category_keys:
+            for k in self._category_keys[cat]:
+                mode = self.row_mode(k)
+                if mode:
+                    out.append((k, mode))
+        return out
+
+    def category_counts(self) -> dict:
+        """{category: live rows in it}; Favorites counts its live rows."""
+        live = {k for k, _m in self.active_rows()}
+        out = {self.FAVORITES: sum(1 for k in self._favorites if k in live)}
+        for cat, keys in self._category_keys.items():
+            out[cat] = sum(1 for k in keys if k in live)
+        return out
+
+    def switch_off(self, key: str) -> None:
+        """Filter and Display Only both off for one row (the chip's ×).
+        The greyouts re-apply after the row's own slots have run."""
+        row = self.rows[key]
+        if row.display_only is not None and row.display_only.isChecked():
+            row.display_only.setChecked(False)
+        if row.toggle.isChecked():
+            row.toggle.setChecked(False)
+        self.reapply_greyouts()
+
+    def go_to_row(self, key: str) -> None:
+        """Show `key`'s row: its category (or stay in Favorites when it is
+        starred and Favorites is shown), its finviz sub-section opened,
+        scrolled into view and briefly highlighted."""
+        cat, sub = self._home[key]
+        if not (self._current == self.FAVORITES and key in self._favorites):
+            self.set_category(cat)
+            if sub:
+                btn, _body = self._collapsible_sections[sub]
+                if not btn.isChecked():
+                    btn.setChecked(True)
+        slot = self._slots[key]
+        lay = self.widget().layout()
+        if lay is not None:
+            lay.activate()
+        self.ensureWidgetVisible(slot, 0, 40)
+        self._flash(slot)
+
+    def _flash(self, slot: QWidget) -> None:
+        def _set(on: bool, _s=slot):
+            try:
+                _s.setProperty("flash", on)
+                _s.style().unpolish(_s)
+                _s.style().polish(_s)
+            except RuntimeError:          # the window closed meanwhile
+                pass
+        _set(True)
+        QTimer.singleShot(self._FLASH_MS, lambda: _set(False))
 
     def build_scan_params(self, start: date, end: date,
                           earnings_dates_only: bool = False,
@@ -1088,6 +1421,17 @@ class IndicatorPanel(QScrollArea):
                 if pname == "enabled":
                     continue
                 row.set_value(pname, val)
+        # Every greyout re-applied (v9.0.0 Phase 10: one method, shared with
+        # the chip's × and the Display Only toggle).
+        self.reapply_greyouts()
+
+    def reapply_greyouts(self) -> None:
+        """Re-derive every row greyout from the controls' current values.
+
+        Needed whenever widgets were set without the signal that normally
+        greys them (a preset re-asserting a value emits nothing), and after
+        IndicatorRow's own Display Only slot, which strips per-input
+        stylesheets — the muted look of a greyed input included."""
         # Phase 7 §7.2: reapply grey-out after preset load. set_enabled
         # only fires the `toggled` signal on a state change, so a preset
         # that re-asserts the same beats state needs a manual sync to

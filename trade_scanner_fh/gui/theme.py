@@ -1,6 +1,32 @@
-"""Dark theme stylesheet for the Trading Scanner GUI."""
+"""Dark theme stylesheet for the Trading Scanner GUI.
 
-DARK_STYLESHEET = """
+v9.0.0 (Phase 10): the filter pane — category pills, active-filter chips,
+stars, section headers, the row controls' captions — is styled here by object
+name (`QPushButton#categoryPill`, `QFrame#filterChip[mode="display"]`, ...)
+from one set of colour and size tokens, instead of per-widget stylesheets
+spread through the widgets. Same dark theme.
+"""
+
+# ── Tokens ────────────────────────────────────────────────────────────────
+ACCENT = "#4a90d9"          # headers, focus, selection
+ACCENT_HOVER = "#6aa9e9"
+SUBHEADER = "#7f9fbf"       # sub-headers inside a category
+MUTED = "#8a8a8a"           # setting labels, hints
+TEXT = "#e0e0e0"
+SURFACE = "#262626"         # strip / pill background
+BORDER = "#3a3a3a"
+FILTER_FILL = "#24527a"     # a Filter chip / the selected pill
+FILTER_BORDER = "#2f6a9e"
+FILTER_TEXT = "#e8f1fa"
+DISPLAY = "#c0392b"         # Display Only: box, caption, chip outline
+DISPLAY_BORDER = "#962d22"
+DISPLAY_TEXT = "#eaa3a3"
+STAR = "#e0b84a"
+FLASH = "#33465a"           # a row just jumped to
+PILL_RADIUS = 11
+CHIP_RADIUS = 9
+
+_BASE_STYLESHEET = """
     QMainWindow, QWidget { background: #2b2b2b; color: #e0e0e0; }
     QToolBar { background: #333; border: none; padding: 4px; spacing: 4px; }
     QMenuBar { background: #333; color: #e0e0e0; }
@@ -50,6 +76,75 @@ DARK_STYLESHEET = """
         height: 0;
     }
 """
+
+_PANEL_STYLESHEET = f"""
+    QLabel#categoryTitle {{
+        color: {ACCENT}; font-size: 12pt; font-weight: bold;
+        padding: 2px 0 4px 2px;
+    }}
+    QLabel#subHeader, QLabel#favoritesGroup {{
+        color: {SUBHEADER}; font-size: 8pt; font-weight: bold;
+        padding: 8px 0 2px 2px; border-bottom: 1px solid {BORDER};
+    }}
+    QLabel#panelHint {{ color: {MUTED}; padding: 2px 4px; }}
+    QLabel#paramLabel {{ color: #888; }}
+    QCheckBox#paramCheck {{ color: #ccc; }}
+    QLabel#captionFilter {{ color: #888; }}
+    QLabel#captionDisplay {{ color: {DISPLAY}; }}
+    QCheckBox#displayOnly {{ color: #aaa; }}
+    QCheckBox#displayOnly::indicator {{
+        width: 14px; height: 14px; border: 1px solid #555;
+        border-radius: 2px; background: #3c3c3c;
+    }}
+    QCheckBox#displayOnly::indicator:checked {{
+        background: {DISPLAY}; border: 1px solid {DISPLAY_BORDER};
+    }}
+    QPushButton#collapseHeader {{
+        text-align: left; border: none; background: transparent;
+        padding: 3px; color: {ACCENT}; font-weight: bold;
+    }}
+    QPushButton#collapseHeader:hover {{ color: {ACCENT_HOVER}; background: transparent; }}
+    QToolButton#starButton {{
+        border: none; background: transparent; color: #666;
+        font-size: 11pt; padding: 0;
+    }}
+    QToolButton#starButton:hover {{ color: #bbb; }}
+    QToolButton#starButton[starred="true"] {{ color: {STAR}; }}
+    QWidget#rowSlot[flash="true"] {{ background: {FLASH}; border-radius: 3px; }}
+    QToolButton#sectionToggle {{
+        border: none; background: transparent; color: #9aa4ad;
+        font-weight: bold; padding: 2px 2px;
+    }}
+    QToolButton#sectionToggle:hover {{ color: {TEXT}; }}
+    QFrame#activeStrip {{
+        background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 4px;
+    }}
+    QFrame#filterChip {{ border-radius: {CHIP_RADIUS}px; }}
+    QFrame#filterChip[mode="filter"] {{
+        background: {FILTER_FILL}; border: 1px solid {FILTER_BORDER};
+    }}
+    QFrame#filterChip[mode="display"] {{
+        background: transparent; border: 1px solid {DISPLAY};
+    }}
+    QFrame#filterChip QToolButton {{
+        border: none; background: transparent; padding: 1px 2px; font-size: 9pt;
+    }}
+    QFrame#filterChip[mode="filter"] QToolButton {{ color: {FILTER_TEXT}; }}
+    QFrame#filterChip[mode="display"] QToolButton {{ color: {DISPLAY_TEXT}; }}
+    QFrame#filterChip QToolButton#chipClose {{ font-weight: bold; padding: 0 5px 0 3px; }}
+    QFrame#filterChip QToolButton:hover {{ color: #ffffff; }}
+    QPushButton#categoryPill {{
+        background: #333; border: 1px solid #484848;
+        border-radius: {PILL_RADIUS}px; padding: 3px 10px; color: #c8c8c8;
+    }}
+    QPushButton#categoryPill:hover {{ background: #3d3d3d; }}
+    QPushButton#categoryPill[live="true"] {{ color: #ffffff; }}
+    QPushButton#categoryPill:checked {{
+        background: {FILTER_FILL}; border-color: {FILTER_BORDER}; color: white;
+    }}
+"""
+
+DARK_STYLESHEET = _BASE_STYLESHEET + _PANEL_STYLESHEET
 
 
 # ── Spin-box arrows ─────────────────────────────────────────────────────

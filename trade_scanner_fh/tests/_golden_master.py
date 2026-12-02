@@ -90,6 +90,11 @@ def _boot(store: Path, out: Path):
 
     data_engine._suspect_sessions_path = lambda: state / "ohlcv_suspect_sessions.json"
     cf._favorites_path = lambda: state / "color_rule_favorites.json"
+    try:                                   # v9.0.0 (Phase 10)
+        from trade_scanner_fh.gui import filter_favorites as ff
+        ff._favorites_path = lambda: state / "filter_favorites.json"
+    except ImportError:
+        pass
     mw.MainWindow._startup = lambda self: None
     mw.MainWindow._load_universe_and_update = lambda self, force=False: None
     ecoord.EarningsRefreshCoordinator._kick_off_split_artifacts_rebuild = (

@@ -415,9 +415,11 @@ def test_the_row_says_current_values_not_point_in_time(_qapp):
     assert NOT_PIT in R.get(KEY).label
     assert "not point-in-time" in panel.rows[KEY].toolTip()
     assert "P/E ÷ P/FCF" in panel.rows[KEY].toolTip()
-    # It lives in the (closed) Valuation sub-section's body.
+    # It lives in the (closed) Valuation sub-section's body (Phase 10: in
+    # its starred slot there, in the Quality / Finviz category).
     _btn, body = panel._collapsible_sections["Valuation"]
-    assert panel.rows[KEY].parent() is body
+    assert panel.rows[KEY].parent().parent() is body
+    assert panel.category_of_row(KEY) == "Quality / Finviz"
 
 
 def test_the_header_and_its_tooltip(_qapp):

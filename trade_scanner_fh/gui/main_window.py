@@ -65,6 +65,7 @@ from .earnings_coordinator import EarningsRefreshCoordinator
 from .exports import ExportsController
 from .hiding import HideManager
 from .flow_layout import FlowLayout, WrappingBar
+from .filter_pane import FilterPane
 from .lookup import (
     REFRESH_FINVIZ, REFRESH_SOURCES, LookupDialog, report_lines,
     resolve_tickers,
@@ -456,6 +457,16 @@ class MainWindow(QMainWindow):
         btn_delete_preset = QPushButton("Delete")
         btn_delete_preset.clicked.connect(self._delete_preset)
         toolbar.addWidget(btn_delete_preset)
+
+        # v9.0.0 (Phase 10): run specs sit beside the presets they extend.
+        # The menu holds the Scans menu's own two actions (one QAction, two
+        # places); it is filled once those actions exist (see the menus).
+        self.btn_spec = QPushButton("Spec")      # Qt draws the menu arrow
+        self.btn_spec.setToolTip(
+            "Run specs — the JSON files Trade_Scanner_CLI.exe runs: load one "
+            "and run it, or save the current settings as one. Also in the "
+            "Scans menu.")
+        toolbar.addWidget(self.btn_spec)
 
         toolbar.addSeparator()
 
@@ -1103,6 +1114,10 @@ class MainWindow(QMainWindow):
         self.act_save_run_spec.triggered.connect(
             lambda _checked=False: _spec_actions().save_run_spec(self))
         scans_menu.addAction(self.act_save_run_spec)
+        _spec_menu = QMenu(self.btn_spec)
+        _spec_menu.addAction(self.act_run_from_spec)
+        _spec_menu.addAction(self.act_save_run_spec)
+        self.btn_spec.setMenu(_spec_menu)
 
         # v8.0.1: the current filters over a typed list of tickers.
         self.act_lookup = QAction("Lookup…", self)
@@ -1127,9 +1142,14 @@ class MainWindow(QMainWindow):
         # Top splitter: indicators | (results + log)
         top_splitter = QSplitter(Qt.Orientation.Horizontal)
 
-        # Left: indicator panel
+        # Left: the filter pane (v9.0.0, Phase 10) — active-filter chips and
+        # category pills above the indicator panel, which shows one category
+        # at a time. `indicator_panel` still owns every row and value.
         self.indicator_panel = IndicatorPanel()
-        top_splitter.addWidget(self.indicator_panel)
+        self.filter_pane = FilterPane(self.indicator_panel)
+        top_splitter.addWidget(self.filter_pane)
+        self._restore_filter_category()
+        self.indicator_panel.category_changed.connect(self._remember_filter_category)
 
         # Phase 7 §7.2: when either Consecutive Beats filter is active,
         # Sequenced Run becomes ineligible (single-window scan required
@@ -1522,6 +1542,12 @@ class MainWindow(QMainWindow):
 
         top_splitter.addWidget(right_splitter)
         top_splitter.setSizes([540, 900])
+        # v9.0.0 (Phase 10): a wider window widens the results, not the
+        # filter pane (one category at a time needs no extra width).
+        top_splitter.setStretchFactor(0, 0)
+        top_splitter.setStretchFactor(1, 1)
+        self._top_splitter = top_splitter
+        top_splitter.splitterMoved.connect(self._remember_filter_pane_width)
 
         main_layout.addWidget(top_splitter, 1)
 
@@ -4676,6 +4702,56 @@ class MainWindow(QMainWindow):
     # ──────────────────────────────────────────────────────────────────
     # Cookie-browser monitor preference (Settings menu)
     # ──────────────────────────────────────────────────────────────────
+
+    _FILTER_CATEGORY_KEY = "filter_pane/category"
+    _FILTER_WIDTH_KEY = "filter_pane/width"
+    # The widths the owner picked the layout at (Phase 10 option B).
+    _FILTER_WIDTH_NARROW = 520
+    _FILTER_WIDTH_WIDE = 680
+    _WIDE_WINDOW = 1600
+
+    def _apply_filter_pane_width(self) -> None:
+        """v9.0.0 (Phase 10): once the window has its size, give the filter
+        pane the width dragged to last time, else 680 px on a wide window
+        and 520 on a narrow one — never under its minimum, never leaving the
+        results under 300."""
+        sp = getattr(self, "_top_splitter", None)
+        if sp is None:
+            return
+        total = sum(sp.sizes())
+        if total <= 0:
+            return
+        try:
+            saved = int(self._qsettings().value(self._FILTER_WIDTH_KEY, 0, type=int) or 0)
+        except Exception:                                  # noqa: BLE001
+            saved = 0
+        left = saved or (self._FILTER_WIDTH_WIDE if self.width() >= self._WIDE_WINDOW
+                         else self._FILTER_WIDTH_NARROW)
+        left = min(left, total - 300)
+        left = max(left, self.filter_pane.minimumSizeHint().width())
+        sp.setSizes([left, max(0, total - left)])
+
+    def _remember_filter_pane_width(self, *_args) -> None:
+        try:
+            self._qsettings().setValue(self._FILTER_WIDTH_KEY,
+                                       int(self._top_splitter.sizes()[0]))
+        except Exception:                                  # noqa: BLE001
+            pass
+
+    def _restore_filter_category(self) -> None:
+        """v9.0.0 (Phase 10): reopen the category shown last time."""
+        try:
+            cat = self._qsettings().value(self._FILTER_CATEGORY_KEY, "", type=str)
+        except Exception:                                  # noqa: BLE001
+            return
+        if cat and cat in self.indicator_panel.categories():
+            self.indicator_panel.set_category(cat)
+
+    def _remember_filter_category(self, cat: str) -> None:
+        try:
+            self._qsettings().setValue(self._FILTER_CATEGORY_KEY, cat)
+        except Exception:                                  # noqa: BLE001
+            pass
 
     def _qsettings(self):
         """Return a QSettings handle keyed under the scanner's app id.
@@ -9283,6 +9359,10 @@ def main():
         window._fit_to_screen()
     except Exception as exc:
         log.debug("launch fit-to-screen skipped: %s", exc)
+    try:
+        window._apply_filter_pane_width()          # v9.0.0 (Phase 10)
+    except Exception as exc:                           # noqa: BLE001
+        log.debug("filter pane width skipped: %s", exc)
 
     sys.exit(app.exec())
 

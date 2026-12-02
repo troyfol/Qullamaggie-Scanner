@@ -82,6 +82,14 @@ def _isolate_main_window(monkeypatch, tmp_path_factory):
                             lambda: state_dir / "color_rule_favorites.json")
     except ImportError:
         pass
+    # v9.0.0 (Phase 10): every panel reads the starred rows and a star click
+    # writes them — into the dev store unless pointed at a per-test file.
+    try:
+        from trade_scanner_fh.gui import filter_favorites as _ff
+        monkeypatch.setattr(_ff, "_favorites_path",
+                            lambda: state_dir / "filter_favorites.json")
+    except ImportError:
+        pass
     try:
         from trade_scanner_fh.gui import main_window as _mw
         from trade_scanner_fh.gui import earnings_coordinator as _ec

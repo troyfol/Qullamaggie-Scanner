@@ -199,6 +199,10 @@ a = Analysis(
         # v9.0.0 helpers moved out of MainWindow.
         'trade_scanner_fh.gui.source_fills',
         'trade_scanner_fh.gui.earnings_diagnostics',
+        # v9.0.0 Phase 10: the filter pane, and the favorites file the
+        # panel reads inside its constructor (a lazy import).
+        'trade_scanner_fh.gui.filter_pane',
+        'trade_scanner_fh.gui.filter_favorites',
         # NOTE: Playwright was originally planned per TINYEARNINGS_FORK.md
         # §2 but live testing showed Zacks's Imperva front blocks every
         # browser fingerprint (headless and headful Chromium / Firefox /

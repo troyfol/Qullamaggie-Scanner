@@ -355,18 +355,23 @@ def test_panel_has_a_row_for_every_filterable_field(qapp):
 
 
 def test_panel_sections_all_start_collapsed(qapp):
-    """80 rows laid out flat is unusable. v8.0.0 added the Info section."""
+    """80 rows laid out flat is unusable. v8.0.0 added the Info section.
+    v9.0.0 Phase 10: the revisions are a category of their own, so their
+    Phase 5 sub-section is no longer a collapsible inside Earnings."""
     panel = W.IndicatorPanel()
-    # + Info (v8.0.0) + Analyst Estimate Revisions (v9.0.0 Phase 5).
-    assert len(panel._collapsible_sections) == len(fs.FINVIZ_GROUPS) + 2
+    panel.set_category("Quality / Finviz")
+    # + Info (v8.0.0).
+    assert len(panel._collapsible_sections) == len(fs.FINVIZ_GROUPS) + 1
     assert "Info" in panel._collapsible_sections
-    assert "Analyst Estimate Revisions" in panel._collapsible_sections
-    for title, (_btn, body) in panel._collapsible_sections.items():
+    assert "Analyst Estimate Revisions" not in panel._collapsible_sections
+    for title, (btn, body) in panel._collapsible_sections.items():
+        assert btn.isVisibleTo(panel), title
         assert body.isVisibleTo(panel) is False, title
 
 
 def test_collapsible_toggles_visibility(qapp):
     panel = W.IndicatorPanel()
+    panel.set_category("Quality / Finviz")
     btn, body = panel._collapsible_sections["Valuation"]
     btn.setChecked(True)
     assert body.isVisibleTo(panel) is True

@@ -921,6 +921,11 @@ OHLCV_SUSPECT_RESOLVED_SHARE_PCT = 10.0
 # exe rebuilds keep it.
 COLOR_RULE_FAVORITES_FILE = "color_rule_favorites.json"
 
+# -- Filter favorites (v9.0.0, Phase 10) -----------------------------------
+# The panel rows the user starred: a JSON list of row keys shared by every
+# preset (never saved IN a preset). Lives in DATA_DIR so exe rebuilds keep it.
+FILTER_FAVORITES_FILE = "filter_favorites.json"
+
 # -- Deep refresh (2026-08-29) ---------------------------------------------
 # `Deep OHLCV Refresh` re-pulls the last N MARKET days for every cached ticker,
 # ignoring the per-ticker staleness check that made the incident above

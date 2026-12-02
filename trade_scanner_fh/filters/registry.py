@@ -15,6 +15,8 @@ re-derived them would move things. They are data, kept in one place.
 """
 from __future__ import annotations
 
+import dataclasses
+import logging
 from datetime import date
 from functools import lru_cache
 from typing import Optional
@@ -449,6 +451,161 @@ def panel_layout() -> list:
                     out.append(("collapsible", spec.subsection))
                 open_sub = spec.subsection or None
             out.append(("row", spec, open_sub))
+    return out
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Panel categories (v9.0.0, Phase 10)
+# ─────────────────────────────────────────────────────────────────────────
+#
+# The panel's navigation. A family's category comes from its registry group
+# (a family may name one outright in `FilterSpec.category`); the v8.2.0
+# sections survive as sub-headers inside a category, and the finviz
+# sub-sections stay collapsible. A new family lands in its group's category
+# with no edit here.
+
+log = logging.getLogger("scanner.registry")
+
+FAVORITES = "Favorites"
+CATEGORY_ORDER: tuple = (
+    "Trend", "Gaps", "Range / Volatility", "Volume", "Relative Strength",
+    "Earnings Dates", "Earnings", "Quarter Series", "Revisions",
+    "Quality / Finviz", "Options",
+)
+_GROUP_CATEGORY: dict = {
+    "trend": "Trend", "gaps": "Gaps", "volatility": "Range / Volatility",
+    "volume": "Volume", "relative_strength": "Relative Strength",
+    "earnings_dates": "Earnings Dates", "earnings_reaction": "Earnings",
+    "earnings_metrics": "Earnings", "earnings_current": "Earnings",
+    "quarter_series": "Quarter Series", "revisions": "Revisions",
+    "quality": "Quality / Finviz", finviz.GROUP: "Quality / Finviz",
+}
+# The v8.2.0 "Options" section mixes a computed family (Beta) with finviz
+# rows; it is a category of its own whatever the rows' groups.
+_SECTION_CATEGORY: dict = {finviz.OPTIONS: "Options"}
+_FALLBACK_CATEGORY = "Quality / Finviz"
+
+
+def category_of(spec) -> str:
+    if spec.category:
+        return spec.category
+    if spec.section in _SECTION_CATEGORY:
+        return _SECTION_CATEGORY[spec.section]
+    cat = _GROUP_CATEGORY.get(spec.group)
+    if cat is None:                                       # pragma: no cover
+        log.warning("%s: group %r has no panel category", spec.key, spec.group)
+        return _FALLBACK_CATEGORY
+    return cat
+
+
+@lru_cache(maxsize=1)
+def panel_categories() -> tuple:
+    """`((category, (item, ...)), ...)` in `CATEGORY_ORDER`, items in panel
+    order:
+
+      ("sub", title)                a sub-header: the v8.2.0 section, shown
+                                    when a category spans several (not for a
+                                    section named after the category itself)
+      ("collapsible", title)        a closed-by-default finviz sub-section
+      ("row", spec, collapsible)    a row; `collapsible` is the title of the
+                                    sub-section it sits in, or None
+
+    A sub-section that holds a category's every row (the revisions) is the
+    category itself, so it is neither collapsible nor a header."""
+    by_cat: dict = {}
+    section = None
+    for item in panel_layout():
+        if item[0] == "section":
+            section = item[1]
+        elif item[0] == "row":
+            _kind, spec, sub = item
+            by_cat.setdefault(category_of(spec), []).append((section, sub, spec))
+    out = []
+    for cat in _ordered(CATEGORY_ORDER, list(by_cat)):
+        entries = by_cat.get(cat) or []
+        if not entries:
+            continue
+        sections = []
+        for sec, _sub, _spec in entries:
+            if sec not in sections:
+                sections.append(sec)
+        subs = {sub for _sec, sub, _spec in entries}
+        whole = len(subs) == 1
+        items: list = []
+        last_sec, open_sub = object(), None
+        for sec, sub, spec in entries:
+            if sec != last_sec:
+                last_sec, open_sub = sec, None
+                if len(sections) > 1 and not str(sec).startswith(cat):
+                    items.append(("sub", sec))
+            if sub and not whole:
+                if sub != open_sub:
+                    items.append(("collapsible", sub))
+                    open_sub = sub
+                items.append(("row", spec, sub))
+            else:
+                open_sub = None
+                items.append(("row", spec, None))
+        out.append((cat, tuple(items)))
+    return tuple(out)
+
+
+def category_keys() -> dict:
+    """{category: [row key, ...]} in panel order."""
+    return {cat: [it[1].key for it in items if it[0] == "row"]
+            for cat, items in panel_categories()}
+
+
+# Families with no funnel stage of their own: their chip text.
+_CHIP_FALLBACK: dict = {
+    "top_pct": lambda p: f"Top {p.top_pct_cutoff:g}% Gain",
+}
+
+
+def _live_finviz(params) -> dict:
+    return {name: st for name, st in (params.finviz_filters or {}).items()
+            if st.get("enabled") or st.get("display_only")}
+
+
+def chip_texts(params) -> dict:
+    """{row key: text} for every live row (Filter or Display Only).
+
+    The text is the funnel's own stage label for the row ("ADR% >= 3.0%",
+    "Dollar Vol >= $5,000,000"), so a chip reads exactly like the funnel line
+    the row produces. A Display Only row shows the threshold its cells are
+    coloured against: its label is built as if it were filtering. A row with
+    no stage of its own gets a fallback (Top % Gain) or its label."""
+    out: dict = {}
+    bctx = BuildContext()
+    for spec in STANDARD_SPECS:
+        if not spec.is_live(params):
+            continue
+        kw = {spec.enabled_attr: True}
+        if spec.display_only_supported:
+            kw[spec.display_attr] = False
+        names: list = []
+        try:
+            q = dataclasses.replace(params, **kw)
+            names = [n for n, _fn in family_stages(spec.key, q, bctx)]
+        except Exception as exc:                          # pragma: no cover
+            log.debug("chip text for %s: %s", spec.key, exc)
+        if not names and spec.key in _CHIP_FALLBACK:
+            names = [_CHIP_FALLBACK[spec.key](params)]
+        out[spec.key] = "; ".join(names) if names else spec.label
+    try:
+        from .. import finviz_snapshot as _fvs
+        labels, bools = _fvs.FIELD_LABELS, set(_fvs.BOOL_FIELDS)
+    except Exception:                                     # pragma: no cover
+        labels, bools = {}, set()
+    for name, st in sorted(_live_finviz(params).items()):
+        label = labels.get(name, name)
+        if name in bools and st.get("min") is not None:
+            out[f"fv_{name}"] = f"{label}: {'yes' if st['min'] >= 0.5 else 'no'}"
+            continue
+        forced = dataclasses.replace(
+            params, finviz_filters={name: dict(st, enabled=True, display_only=False)})
+        names = [n for n, _fn in finviz.stages(forced, bctx)]
+        out[f"fv_{name}"] = names[0] if names else label
     return out
 
 

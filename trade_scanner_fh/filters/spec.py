@@ -318,6 +318,7 @@ class FilterSpec:
     score: Optional[str] = NOT_SCORABLE
     point_in_time: bool = True             # False for snapshot-backed values
     group: str = ""                        # registry group (migration unit)
+    category: str = ""                     # panel category; "" = from group
     notes: str = ""
 
     # ── ScanParams helpers ────────────────────────────────────────────
