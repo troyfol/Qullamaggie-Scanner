@@ -186,6 +186,16 @@ def _read_fast(path) -> Optional[TickerRevisions]:
                      num("down_revisions"), num("price"), fetch_days)
 
 
+def known_by(tr: TickerRevisions, d: int) -> bool:
+    """Any record dated on or before day `d` — what a store cut off at `d`
+    still holds. v9.0.0 (Phase 9 follow-up, truncation canary): a ticker
+    whose history starts after a backdated End said "no current period in the
+    history" where the truncated store said "no revision history"; the value
+    was N/A either way, but the reason disclosed history from the future."""
+    return any(len(s.days) and int(s.days[0]) <= d
+               for group in tr.series.values() for s in group)
+
+
 def target(tr: TickerRevisions, typ: str, fy: bool, d: int):
     """`(Series, index)` of the target period as of day `d`, or None."""
     best = None
@@ -228,7 +238,7 @@ def revision(tr: Optional[TickerRevisions], typ: str, fy: bool, end_day: int,
              max_record_age: int, per_share: bool,
              split_days: Optional[np.ndarray] = None) -> Revision:
     out = Revision()
-    if tr is None or tr.empty:
+    if tr is None or tr.empty or not known_by(tr, end_day):
         out.reason = NA_NO_DATA
         return out
     tg = target(tr, typ, fy, end_day)
@@ -332,6 +342,9 @@ def forward_pe(tr: Optional[TickerRevisions], close: Optional[pd.Series], *,
     close_days = (np.asarray(idx.values, dtype="datetime64[D]") - _EPOCH).astype(np.int64)
     closes = np.asarray(close.to_numpy(dtype="float64", na_value=np.nan))
     d1 = int(close_days[-1])
+    if not known_by(tr, d1):
+        out.reason = NA_NO_DATA
+        return out
     pe1, s1, i1, why = _pe_at(tr, d1, close_days, closes, max_record_age)
     if s1 is not None:
         out.period, out.now_day = s1.period, int(s1.days[i1])

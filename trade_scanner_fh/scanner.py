@@ -1414,16 +1414,47 @@ def run_scan(
     # seam is 1,238 bars back — costing candidates while protecting nothing.
     # Ageing out is automatic: as the window rolls forward, each seam leaves
     # the reach on its own with no rebuild and no list edit.
+    #
+    # v9.0.0 (Phase 9 follow-up): the reach has an END as well. A backdated
+    # scan reads nothing after `end_date`, so a seam dated after it cannot
+    # reach an indicator either — and dropping the ticker for it let a later
+    # corporate action decide a past scan (the truncation canary on the swept
+    # store: NCL, seam 2025-10-07, and TJGC, 2026-05-26, vanished from a
+    # 2025-06-13 scan). The file keeps only each ticker's NEWEST seam, so an
+    # older seam may still sit inside the window: such a ticker stays dropped
+    # whenever it has any split ex-date in [cutoff, end_date] — splits known
+    # by End, so the test itself looks at nothing later. A current-date scan
+    # is unchanged (no seam can postdate the newest bar).
     if context.seam_quarantine:
         cutoff = seam_relevance_cutoff(params)
+        try:
+            end = pd.Timestamp(params.end_date).normalize()
+            if end.tzinfo is not None:
+                end = end.tz_localize(None)
+        except (TypeError, ValueError):
+            end = None
         before = len(symbols)
+
+        def _split_in_reach(sym: str) -> bool:
+            from .data_engine import split_event_dates
+            try:
+                events = split_event_dates(sym)
+            except Exception:  # noqa: BLE001 - unreadable: keep the drop
+                return True
+            return any(cutoff <= ev <= end for ev in events)
 
         def _quarantined(sym: str) -> bool:
             when = context.seam_quarantine.get(sym.upper(), "absent")
             if when == "absent":
                 return False
             # Undated entry: no date to compare, so it stays unconditional.
-            return when is None or cutoff is None or when >= cutoff
+            if when is None or cutoff is None:
+                return True
+            if when < cutoff:
+                return False
+            if end is None or when <= end:
+                return True
+            return _split_in_reach(sym)
 
         if lookup:
             for s in symbols:
@@ -1437,9 +1468,11 @@ def run_scan(
         spared = len(context.seam_quarantine) - dropped
         log.info(
             "Split-seam quarantine dropped %d/%d ticker(s); %d listed "
-            "ticker(s) not in reach of this window (seams before %s)",
+            "ticker(s) not in reach of this window (seams before %s or "
+            "after %s)",
             dropped, before, max(0, spared),
             cutoff.date() if cutoff is not None else "n/a",
+            end.date() if end is not None else "n/a",
         )
 
     # ── Phase A: Compute indicators for all tickers ──

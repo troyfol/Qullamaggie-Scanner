@@ -398,8 +398,13 @@ def test_na_without_a_target_or_a_record_old_enough():
     tr = _tr(ROLL)
     assert RM.revision(None, "E", True, _day("2026-11-06"), 60, base=0.05, max_fetch_age=10,
                        max_record_age=45, per_share=True).reason == RM.NA_NO_DATA
+    # Before the first record (08-01) the history is not known yet — the reason
+    # a store cut off at End gives (v9 Phase 9 follow-up; was NA_NO_TARGET).
     assert RM.revision(tr, "E", True, _day("2026-07-30"), 60, base=0.05, max_fetch_age=999,
-                       max_record_age=45, per_share=True).reason == RM.NA_NO_TARGET
+                       max_record_age=45, per_share=True).reason == RM.NA_NO_DATA
+    # History known at End, but none for this estimate type: no target.
+    assert RM.revision(tr, "S", True, _day("2026-11-06"), 60, base=0.05, max_fetch_age=999,
+                       max_record_age=45, per_share=False).reason == RM.NA_NO_TARGET
     late = _tr([_rec("2026FY", "E", "2026-10-01", 1, 2.0)])
     r = RM.revision(late, "E", True, _day("2026-11-06"), 60, base=0.05, max_fetch_age=10,
                     max_record_age=45, per_share=True)
@@ -555,6 +560,25 @@ def test_forward_pe_na_cases():
     f = RM.forward_pe(_tr(FPE, fetched="2026-10-01T00:00:00Z"), close, lookback=2,
                       max_fetch_age=10, max_record_age=45)
     assert f.reason == RM.NA_FETCH_AGE and np.isnan(f.pe)
+
+
+def test_history_that_starts_after_end_reads_as_no_history():
+    """v9 Phase 9 follow-up (truncation canary on the swept store): a
+    backdated End before a ticker's first record gives the reason a store cut
+    off at End gives — "no revision history" — not one that reveals the later
+    history."""
+    tr = _tr(FPE)                                   # first record 2025-10-01
+    assert RM.known_by(tr, _day("2025-10-01"))
+    assert not RM.known_by(tr, _day("2025-09-30"))
+    r = RM.revision(tr, "E", True, _day("2025-09-15"), 60, base=0.05, max_fetch_age=999,
+                    max_record_age=45, per_share=True)
+    assert r.reason == RM.NA_NO_DATA
+    r = RM.revision(tr, "E", True, _day("2025-10-01"), 60, base=0.05, max_fetch_age=999,
+                    max_record_age=45, per_share=True)
+    assert r.reason not in (RM.NA_NO_DATA, None)    # known now; N/A for another reason
+    close = _close([("2025-09-10", 37.0), ("2025-09-15", 37.5)])
+    f = RM.forward_pe(tr, close, lookback=1, max_fetch_age=999, max_record_age=45)
+    assert f.reason == RM.NA_NO_DATA and np.isnan(f.pe)
 
 
 def test_the_fast_reader_matches_the_reference_build(store):

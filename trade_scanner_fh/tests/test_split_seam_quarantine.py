@@ -391,6 +391,66 @@ def test_seam_inside_the_trailing_lookback_is_dropped(monkeypatch):
     assert seen == ["AAA"]
 
 
+def _run_with_seam(monkeypatch, seam, splits, *, end="2025-06-30"):
+    """Which tickers reach compute when "S" has `seam` on the list and these
+    split ex-dates in its OHLCV (a callable raises instead)."""
+    monkeypatch.setattr(data_engine, "reference_sessions", lambda: None)
+
+    def fake_splits(sym, **k):
+        if callable(splits):
+            return splits()
+        return tuple(pd.Timestamp(d) for d in splits) if sym == "S" else ()
+
+    monkeypatch.setattr(data_engine, "split_event_dates", fake_splits)
+    seen = []
+    monkeypatch.setattr(scanner, "_compute_ticker",
+                        lambda sym, *a, **k: seen.append(sym))
+    ctx = scanner.ScanContext(seam_quarantine={"S": pd.Timestamp(seam)})
+    params = scanner.ScanParams(start_date="2025-01-01", end_date=end)
+    res = scanner.run_scan(["AAA", "S"], params, context=ctx)
+    return seen, res
+
+
+def test_seam_after_a_backdated_end_is_not_dropped(monkeypatch):
+    """v9 Phase 9 follow-up (truncation canary, NCL / TJGC): a scan ending
+    before the seam reads no bar after it, so a later split must not decide
+    the past scan."""
+    seen, res = _run_with_seam(monkeypatch, "2025-09-01", ["2025-09-01"])
+    assert seen == ["AAA", "S"]
+    assert not [s for s in res.funnel if s.name == "Split-seam quarantine"]
+
+
+def test_seam_after_end_with_an_older_split_in_reach_is_still_dropped(monkeypatch):
+    """The file keeps only the NEWEST seam; an older split inside the window
+    may be a seam too, so the ticker stays out."""
+    seen, _ = _run_with_seam(monkeypatch, "2025-09-01", ["2025-03-04", "2025-09-01"])
+    assert seen == ["AAA"]
+
+
+def test_split_before_the_reach_does_not_keep_a_later_seam_dropped(monkeypatch):
+    seen, _ = _run_with_seam(monkeypatch, "2025-09-01", ["2019-05-01", "2025-09-01"])
+    assert seen == ["AAA", "S"]
+
+
+def test_seam_on_the_end_date_is_dropped(monkeypatch):
+    """End reads the ex-date's own bar, so the seam is in reach — on the
+    list's date alone, whatever the split column says."""
+    seen, _ = _run_with_seam(monkeypatch, "2025-06-30", [])
+    assert seen == ["AAA"]
+
+
+def test_unreadable_split_dates_keep_a_later_seam_dropped(monkeypatch):
+    def boom():
+        raise OSError("locked")
+    seen, _ = _run_with_seam(monkeypatch, "2025-09-01", boom)
+    assert seen == ["AAA"]
+
+
+def test_current_date_scan_still_drops_a_seam_in_reach(monkeypatch):
+    seen, _ = _run_with_seam(monkeypatch, "2025-05-01", ["2025-05-01"])
+    assert seen == ["AAA"]
+
+
 def test_undated_entry_is_dropped_regardless_of_window(monkeypatch):
     monkeypatch.setattr(data_engine, "reference_sessions", lambda: None)
     ctx = scanner.ScanContext(seam_quarantine={"BAD": None})
