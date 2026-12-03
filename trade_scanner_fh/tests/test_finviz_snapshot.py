@@ -573,6 +573,14 @@ def test_overdue_prompts_but_declining_starts_nothing(win, monkeypatch):
     assert win._fv_sweep_worker is None
 
 
+def _have_sector_rows(*symbols):
+    """v9.0.0 (Phase 11 follow-up): a ticker with no sector / industry row is
+    also due (tests/test_v11_sector_industry.py). These tests are about the
+    snapshot's own staleness, so their tickers get one."""
+    from trade_scanner_fh import sector_industry as SI
+    SI.merge_rows([{"symbol": s, "sector": "Energy"} for s in symbols])
+
+
 def test_due_but_nothing_stale_stamps_instead_of_nagging(win, monkeypatch):
     """The free earnings scavenge can keep everything current between
     sweeps; asking anyway would be noise."""
@@ -582,6 +590,7 @@ def test_due_but_nothing_stale_stamps_instead_of_nagging(win, monkeypatch):
         lambda *a, **k: (asked.append(a), QMessageBox.StandardButton.No)[1]))
     fs.merge_rows([{"symbol": s, "fetched_at": pd.Timestamp.now(tz="UTC")}
                    for s in ("AAA", "BBB", "CCC")])
+    _have_sector_rows("AAA", "BBB", "CCC")
     _stamp(win, 9)
     win._maybe_prompt_finviz_sweep()
     assert not asked
@@ -1017,6 +1026,7 @@ def test_refresh_still_resets_the_weekly_clock(gapwin):
 def test_gap_fill_targets_only_rows_that_do_not_exist(gapwin, store):
     """AAA is ancient but present, BBB is skip-listed, CCC has nothing."""
     fs.merge_rows(_rows("AAA", age_days=400))
+    _have_sector_rows("AAA")
     gapwin._finviz_snapshot_blacklist = {"BBB"}
     gapwin._gap_fill_finviz_attributes()
     assert _FakeWorker.started == [["CCC"]]
@@ -1026,6 +1036,7 @@ def test_gap_fill_targets_only_rows_that_do_not_exist(gapwin, store):
 
 def test_gap_fill_with_no_gaps_starts_nothing(gapwin, store):
     fs.merge_rows(_rows("AAA", "BBB", "CCC"))
+    _have_sector_rows("AAA", "BBB", "CCC")
     gapwin._gap_fill_finviz_attributes()
     assert _FakeWorker.started == []
     assert gapwin._boxes and gapwin._boxes[0][0] == "information"

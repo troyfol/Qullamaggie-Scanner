@@ -286,7 +286,7 @@ def _fetch_one_ticker(
     # the snapshot store); isolated like the snapshot.
     try:
         _cats = finviz_client.last_categories()
-        if _cats:
+        if _cats is not None:                  # {} records a checked marker
             from . import sector_industry as _si
             _si.queue(sym, _cats)
     except Exception as exc:

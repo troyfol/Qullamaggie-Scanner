@@ -105,7 +105,9 @@ _last_categories: "dict | None" = None
 
 
 def last_categories() -> "dict | None":
-    """{"sector", "industry"} from the last fetch's page header, or None."""
+    """{"sector", "industry"} from the last fetch's page header; ``{}`` when
+    the page was served but names neither (a fund); None when no page was
+    fetched."""
     return _last_categories
 
 
@@ -361,7 +363,7 @@ def fetch_earnings(symbol: str, *, timeout: float = 25.0) -> Optional[list[dict]
         _set_snapshot(None)
     try:                                   # v9.0.0 Phase 11: sector / industry
         from . import sector_industry as _si
-        _set_categories(_si.parse_categories(body) or None)
+        _set_categories(_si.parse_categories(body))   # {} = page, none listed
     except Exception as exc:
         log.debug("finviz category scavenge failed for %s: %s", sym, exc)
         _set_categories(None)

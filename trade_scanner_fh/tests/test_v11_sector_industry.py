@@ -95,10 +95,11 @@ def test_the_store_merges_newest_wins(store):
     assert SI.merge_rows([{"symbol": "AAPL", "sector": "Technology",
                            "industry": "Consumer Electronics"},
                           {"symbol": "", "sector": "Energy"},
-                          {"symbol": "NONE", "sector": None, "industry": None}]) == 1
+                          {"symbol": "NONE", "sector": None, "industry": None}]) == 2
     df = SI.load_store().set_index("symbol")
-    assert list(df.index) == ["AAPL", "CELH"]                  # merged, not replaced
+    assert list(df.index) == ["AAPL", "CELH", "NONE"]          # merged, not replaced
     assert df.loc["AAPL", "industry"] == "Consumer Electronics"
+    assert pd.isna(df.loc["NONE", "sector"]) and pd.isna(df.loc["NONE", "industry"])
     assert list(SI.load_store().columns) == list(SI.COLUMNS)
 
 
@@ -114,10 +115,12 @@ def test_the_queue_flushes_every_50_and_with_the_snapshot(store):
     assert SI.pending_count() == 49 and not SI.store_path().exists()
     assert SI.queue("T49", {"sector": "Energy"}) == 50 and SI.pending_count() == 0
     SI.queue("ZZ", {"industry": "Gold"})
-    SI.queue("YY", {})                                          # nothing to keep
+    SI.queue("YY", {})                                          # a checked marker
+    SI.queue("XX", None)                                        # no page: nothing
     FS.queue_row({"symbol": "ZZ", "fv_pe": 10.0})
     FS.flush_queue()
-    assert "ZZ" in set(SI.load_store()["symbol"]) and SI.pending_count() == 0
+    assert {"ZZ", "YY"} <= set(SI.load_store()["symbol"]) and SI.pending_count() == 0
+    assert "XX" not in set(SI.load_store()["symbol"])
     snap = FS.load_store()
     assert "sector" not in snap.columns and "industry" not in snap.columns
 
@@ -486,3 +489,245 @@ def test_the_row_menu_offers_the_override(_qapp, store):
     import inspect
     src = inspect.getsource(ResultsTable._show_row_context_menu)
     assert "sector_override_requested" in src and "Set sector / industry" in src
+
+
+# ═════════════════════════════════════════════════════════════════════════
+# the industry fill (Phase 11 follow-up, 2026-12-03): one attribute run fills
+# every ticker's sector and industry; the revisions sweep keeps them too
+# ═════════════════════════════════════════════════════════════════════════
+
+def test_a_page_without_categories_is_a_checked_marker(store):
+    SI.queue("SPY", {})
+    SI.flush()
+    df = SI.load_store().set_index("symbol")
+    assert "SPY" in df.index and pd.isna(df.loc["SPY", "sector"])
+    assert SI.missing_symbols(["SPY", "QQQ"]) == ["QQQ"]       # asked once, not again
+    assert SI.known_industries() == [] and SI.resolve(None, SI.load_store(), {}) \
+        ["SPY"].etf == ""                                       # and it adds nothing
+
+
+def test_a_marker_never_erases_known_values_but_values_replace_a_marker(store):
+    SI.merge_rows([{"symbol": "AAPL", "sector": "Technology",
+                    "industry": "Consumer Electronics"}, {"symbol": "SPY"}])
+    assert SI.merge_rows([{"symbol": "AAPL", "sector": None, "industry": "  "}]) == 0
+    assert SI.load_store().set_index("symbol").loc["AAPL", "industry"] == \
+        "Consumer Electronics"
+    assert SI.merge_rows([{"symbol": "SPY", "sector": "Financial",
+                           "industry": "Asset Management"}]) == 1
+    df = SI.load_store().set_index("symbol")
+    assert df.loc["SPY", "industry"] == "Asset Management"
+    assert SI.merge_rows([{"symbol": "SPY", "sector": "", "industry": None},
+                          {"symbol": "IWM", "sector": None, "industry": None}]) == 1
+    df = SI.load_store().set_index("symbol")
+    assert df.loc["SPY", "sector"] == "Financial" and "IWM" in df.index
+
+
+def test_blank_strings_are_stored_as_missing(store):
+    SI.merge_rows([{"symbol": "ABC", "sector": " ", "industry": "Gold "}])
+    row = SI.load_store().set_index("symbol").loc["ABC"]
+    assert row["sector"] is None or pd.isna(row["sector"])
+    assert row["industry"] == "Gold"
+
+
+def test_missing_symbols_keeps_order_and_drops_skip_and_duplicates(store):
+    assert SI.missing_symbols(["b", "A", "b", "", None, "c"], skip={"c"}) == ["B", "A"]
+    SI.merge_rows([{"symbol": "A", "sector": "Energy"}])
+    assert SI.missing_symbols(["B", "a", "C"]) == ["B", "C"]
+
+
+def test_fetch_earnings_tells_no_page_from_a_page_without_categories(monkeypatch):
+    from trade_scanner_fh import finviz_client as FC
+    monkeypatch.setattr(FC._limiter, "acquire", lambda: None)
+
+    class _Fund:
+        status_code = 200
+        text = _page(etf=True) + "<script>var x = {\"earningsData\":[]}</script>"
+    monkeypatch.setattr(FC.creq, "get", lambda *a, **k: _Fund())
+    FC.fetch_earnings("SPY")
+    assert FC.last_categories() == {}
+
+    class _Gone:
+        status_code = 404
+        text = ""
+    monkeypatch.setattr(FC.creq, "get", lambda *a, **k: _Gone())
+    FC.fetch_earnings("GONE")
+    assert FC.last_categories() is None
+
+
+def test_the_earnings_fill_records_a_marker_for_a_page_without_categories(store, monkeypatch):
+    from trade_scanner_fh import finviz_client as FC
+    from trade_scanner_fh import finviz_fill as FF
+
+    def fake_fetch(sym):
+        FC._set_snapshot(None)
+        FC._set_categories({} if sym == "FUND" else None)
+        return [] if sym == "FUND" else None
+    monkeypatch.setattr(FC, "fetch_earnings", fake_fetch)
+    now = pd.Timestamp.now().to_pydatetime()
+    FF._fetch_one_ticker("FUND", cutoff=T("2020-01-01"), now=now)
+    FF._fetch_one_ticker("FAIL", cutoff=T("2020-01-01"), now=now)
+    SI.flush()
+    assert set(SI.load_store()["symbol"]) == {"FUND"}
+
+
+def _revisions_harness(monkeypatch, pages):
+    """`revisions_sweep.fetch_one` over fake finviz pages: {sym: categories or
+    None (a failed fetch)}."""
+    from trade_scanner_fh import finviz_client as FC
+    from trade_scanner_fh import finviz_fill as FF
+    from trade_scanner_fh import revisions_sweep as RS
+
+    def fake_fetch(sym):
+        cats = pages.get(sym)
+        FC._set_categories(cats)
+        if cats is None:
+            FC._set_failure(FC.FAIL_NETWORK)
+            return None
+        return []
+    monkeypatch.setattr(FC, "fetch_earnings", fake_fetch)
+    monkeypatch.setattr(FF, "store_page_revisions", lambda sym, data: 1)
+    return RS
+
+
+def test_the_revisions_sweep_keeps_the_sector_and_industry(store, monkeypatch):
+    RS = _revisions_harness(monkeypatch, {
+        "NVDA": {"sector": "Technology", "industry": "Semiconductors"},
+        "SPY": {}, "DOWN": None})
+    summary = RS.run_refresh(["NVDA", "SPY", "DOWN"], sleep=lambda s: None)
+    assert summary[RS.OK] == 2 and summary[RS.ERROR] == 1
+    assert SI.pending_count() == 0                              # flushed at the end
+    df = SI.load_store().set_index("symbol")
+    assert df.loc["NVDA", "industry"] == "Semiconductors"
+    assert "SPY" in df.index and "DOWN" not in df.index
+
+
+def test_a_stopped_revisions_sweep_still_saves_what_it_harvested(store, monkeypatch):
+    RS = _revisions_harness(monkeypatch, {
+        "A": {"sector": "Energy", "industry": "Uranium"},
+        "B": {"sector": "Energy", "industry": "Uranium"}})
+    calls = []
+
+    def stop():
+        calls.append(1)
+        return len(calls) > 1
+    summary = RS.run_refresh(["A", "B"], should_stop=stop, sleep=lambda s: None)
+    assert summary["stopped"] and summary["done"] == 1
+    assert list(SI.load_store()["symbol"]) == ["A"]
+
+
+def _due(universe, skip=frozenset(), *, gap=False):
+    from trade_scanner_fh.gui.main_window import MainWindow
+    return MainWindow._finviz_attribute_due(object(), universe, set(skip), gap=gap)
+
+
+def test_the_attribute_refresh_adds_tickers_without_a_sector_row(store):
+    from trade_scanner_fh import finviz_snapshot as FS
+    now = pd.Timestamp.now(tz="UTC")
+    FS.merge_rows([{"symbol": s, "fv_pe": 1.0, "fetched_at": now} for s in ("A", "B", "C")]
+                  + [{"symbol": "OLD", "fv_pe": 1.0,
+                      "fetched_at": now - pd.Timedelta(days=30)}])
+    SI.merge_rows([{"symbol": "A", "sector": "Energy"}, {"symbol": "OLD", "sector": "Energy"}])
+    universe = ["A", "B", "C", "OLD", "NEW", "SKIP"]
+    # stale first (never fetched, then oldest), then the fresh ones with no sector row
+    assert _due(universe, {"SKIP"}) == (["NEW", "OLD", "B", "C"], 2)
+    # the gap fill: no snapshot at all, then no sector row; aged rows stay out
+    assert _due(universe, {"SKIP"}, gap=True) == (["NEW", "B", "C"], 2)
+    SI.merge_rows([{"symbol": s} for s in ("B", "C", "NEW")])
+    assert _due(universe, {"SKIP"}) == (["NEW", "OLD"], 0)
+
+
+def test_the_due_note_wording():
+    from trade_scanner_fh.gui.main_window import MainWindow
+    assert MainWindow._si_due_note(0) == ""
+    assert MainWindow._si_due_note(1234) == " (1,234 of them only for their sector / industry)"
+
+
+class _SweepWindow:
+    """Just enough of MainWindow for the three attribute-run entry points."""
+
+    def __init__(self, universe):
+        from trade_scanner_fh.gui.main_window import MainWindow as MW
+        self._mw = MW
+        self.universe = universe
+        self.started = None
+        self.stamped = False
+        self._fv_sweep_worker = None
+        self._fv_sweep_kind = "refresh"
+        self.status = type("S", (), {"showMessage": lambda *a: None})()
+
+    def __getattr__(self, name):                    # borrow the real methods
+        attr = getattr(self._mw, name)
+        return attr.__get__(self) if callable(attr) and not isinstance(
+            self._mw.__dict__.get(name), staticmethod) else attr
+
+    def _finviz_universe_symbols(self):
+        return list(self.universe)
+
+    def _combined_finviz_snapshot_skip_set(self):
+        return set()
+
+    def _start_finviz_sweep(self, symbols, skip, *, kind="refresh"):
+        self.started = (list(symbols), kind)
+
+    def _is_finviz_sweep_due(self):
+        return True
+
+    def _stamp_finviz_sweep_now(self):
+        self.stamped = True
+
+
+@pytest.fixture
+def fresh_snapshots(store):
+    from trade_scanner_fh import finviz_snapshot as FS
+    now = pd.Timestamp.now(tz="UTC")
+    FS.merge_rows([{"symbol": s, "fv_pe": 1.0, "fetched_at": now} for s in ("A", "B")])
+    SI.merge_rows([{"symbol": "A", "sector": "Energy"}])
+    return store
+
+
+def _answer(monkeypatch, said):
+    from PyQt6.QtWidgets import QMessageBox
+    from trade_scanner_fh.gui import main_window as MWmod
+
+    def q(parent, title, text, *a, **k):
+        said.append(text)
+        return QMessageBox.StandardButton.Yes
+    monkeypatch.setattr(MWmod.QMessageBox, "question", q)
+    monkeypatch.setattr(MWmod.QMessageBox, "information", lambda *a, **k: said.append(a[2]))
+
+
+@pytest.mark.parametrize("entry, kind", [("_refresh_finviz_attributes", "refresh"),
+                                         ("_gap_fill_finviz_attributes", "gap"),
+                                         ("_maybe_prompt_finviz_sweep", "refresh")])
+def test_every_attribute_run_fetches_the_missing_sector_rows(_qapp, fresh_snapshots,
+                                                             monkeypatch, entry, kind):
+    said = []
+    _answer(monkeypatch, said)
+    win = _SweepWindow(["A", "B"])                  # both fresh; B has no sector row
+    getattr(win._mw, entry)(win)
+    assert win.started == (["B"], kind)
+    assert "1 of them only for their sector / industry" in said[-1]
+
+
+def test_the_coverage_report_counts_them(_qapp, fresh_snapshots, monkeypatch):
+    said = []
+    _answer(monkeypatch, said)
+    win = _SweepWindow(["A", "B"])
+    win._mw._finviz_attribute_status(win)
+    assert "Stale or missing: 1 (1 of them only for their sector / industry)" in said[-1]
+
+
+def test_nothing_due_means_nothing_offered(_qapp, fresh_snapshots, monkeypatch):
+    SI.merge_rows([{"symbol": "B"}])                 # a fund: checked, nothing listed
+    said = []
+    _answer(monkeypatch, said)
+    win = _SweepWindow(["A", "B"])
+    win._mw._maybe_prompt_finviz_sweep(win)
+    assert win.started is None and win.stamped and not said
+
+
+def test_without_a_data_dir_fixture_the_sector_files_go_to_a_temp_folder():
+    """conftest seals them: a fill driven by a test that never re-pointed
+    DATA_DIR must not write the dev store's sector_industry.parquet."""
+    assert config.DATA_DIR not in SI.store_path().parents
+    assert config.DATA_DIR not in SI.overrides_path().parents

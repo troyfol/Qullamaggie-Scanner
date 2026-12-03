@@ -117,9 +117,25 @@ def load_store() -> pd.DataFrame:
     return df
 
 
+def _blank_to_none(col: pd.Series) -> pd.Series:
+    """Strings kept (stripped); NaN, None and blank become None."""
+    return col.map(lambda x: x.strip() or None if isinstance(x, str) else None)
+
+
+def _has_values(df: pd.DataFrame) -> pd.Series:
+    return df[SECTOR].notna() | df[INDUSTRY].notna()
+
+
 def merge_rows(rows) -> int:
     """Merge rows into the store (newest wins per symbol). MERGE, never
-    replace: two producers write here independently."""
+    replace: two producers write here independently.
+
+    A row with neither a sector nor an industry is a CHECKED marker: finviz
+    served the stock's page and it lists no sector or industry (a fund's page
+    names its category instead). It is stored so `missing_symbols` stops
+    asking for that page (v9.0.0, Phase 11 follow-up), but it never replaces
+    a row that has values: a page that happens to lack the header must not
+    erase what an earlier fetch learned."""
     if rows is None:
         return 0
     inc = pd.DataFrame(rows) if not isinstance(rows, pd.DataFrame) else rows.copy()
@@ -128,15 +144,24 @@ def merge_rows(rows) -> int:
     for c in COLUMNS:
         if c not in inc.columns:
             inc[c] = None
-    inc = inc[list(COLUMNS)]
+    inc = inc[list(COLUMNS)].copy()
     inc[SYMBOL] = inc[SYMBOL].astype(str).str.upper().str.strip()
-    inc = inc[(inc[SYMBOL] != "") & (inc[SECTOR].notna() | inc[INDUSTRY].notna())]
+    inc[SECTOR] = _blank_to_none(inc[SECTOR])
+    inc[INDUSTRY] = _blank_to_none(inc[INDUSTRY])
+    inc = inc[inc[SYMBOL] != ""]
     if inc.empty:
         return 0
     inc = inc.drop_duplicates(subset=[SYMBOL], keep="last")
     with _LOCK:
         old = load_store()
         if not old.empty:
+            known = set(old.loc[_has_values(old.assign(
+                **{SECTOR: _blank_to_none(old[SECTOR]),
+                   INDUSTRY: _blank_to_none(old[INDUSTRY])})), SYMBOL]
+                .astype(str).str.upper())
+            inc = inc[_has_values(inc) | ~inc[SYMBOL].isin(known)]
+            if inc.empty:
+                return 0
             old = old[~old[SYMBOL].isin(inc[SYMBOL])]
             both = pd.concat([old[list(COLUMNS)], inc], ignore_index=True)
         else:
@@ -156,10 +181,12 @@ FLUSH_EVERY = 50                 # as the snapshot's buffer: one rewrite per 50 
 
 
 def queue(symbol: str, categories: Optional[dict], fetched_at=None) -> int:
-    """Buffer one ticker's categories; the snapshot flush writes them."""
-    if not symbol or not categories:
-        return 0
-    if not (categories.get(SECTOR) or categories.get(INDUSTRY)):
+    """Buffer one ticker's categories; the snapshot flush writes them.
+
+    ``categories`` is None when no page was fetched (nothing to record) and
+    ``{}`` when finviz served the page but it names no sector or industry,
+    which is recorded as a checked marker (see `merge_rows`)."""
+    if not symbol or categories is None:
         return 0
     with _LOCK:
         _pending.append({SYMBOL: str(symbol).upper().strip(),
@@ -185,6 +212,30 @@ def flush() -> int:
 
 def pending_count() -> int:
     return len(_pending)
+
+
+def missing_symbols(universe, *, skip=None) -> list:
+    """Universe members with no row in the store at all: finviz has never
+    been asked for their sector and industry. Checked markers count as
+    present. Universe order is kept, duplicates and `skip` dropped.
+
+    v9.0.0 (Phase 11 follow-up): the finviz attribute refresh and gap fill
+    add these to what they fetch, so one run fills industry for the whole
+    universe instead of waiting for each ticker's snapshot to age."""
+    skip = {str(s).upper() for s in (skip or ())}
+    df = load_store()
+    have = (set(df[SYMBOL].astype(str).str.upper())
+            if not df.empty and SYMBOL in df.columns else set())
+    out, seen = [], set()
+    for s in universe or ():
+        if not s or not str(s).strip():
+            continue
+        s = str(s).upper().strip()
+        if s in skip or s in have or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+    return out
 
 
 # ─────────────────────────────────────────────────────────────────────────

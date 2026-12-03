@@ -101,6 +101,7 @@ def fetch_one(symbol: str) -> str:
     except Exception as exc:
         log.debug("revisions fetch %s raised: %s", sym, exc)
         return ERROR
+    _harvest_categories(sym)
     if data is None:
         kind = finviz_client.last_failure_kind()
         if kind == finviz_client.FAIL_EMPTY:
@@ -114,6 +115,21 @@ def fetch_one(symbol: str) -> str:
             return NO_HISTORY
         return ERROR
     return OK
+
+
+def _harvest_categories(sym: str) -> None:
+    """Keep the sector and industry from the page just fetched (v9.0.0,
+    Phase 11 follow-up). The revisions page is the same `ty=ea` quote page the
+    earnings fill reads, header included; before this the sweep threw them
+    away. Buffered into `sector_industry` (flushed at the end of the run);
+    never raises."""
+    try:
+        cats = finviz_client.last_categories()
+        if cats is not None:
+            from . import sector_industry as _si
+            _si.queue(sym, cats)
+    except Exception as exc:                            # noqa: BLE001
+        log.debug("revisions sweep sector/industry harvest failed for %s: %s", sym, exc)
 
 
 def run_refresh(
@@ -183,6 +199,12 @@ def run_refresh(
                     pass
     except _Stopped:
         pass
+    finally:
+        try:
+            from . import sector_industry as _si
+            _si.flush()
+        except Exception as exc:                        # noqa: BLE001
+            log.debug("sector/industry flush after the revisions refresh failed: %s", exc)
     return summary
 
 

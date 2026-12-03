@@ -20,6 +20,10 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 
+from trade_scanner_fh import config as _config_at_import  # noqa: E402
+_REAL_DATA_DIR = _config_at_import.DATA_DIR      # before any test patches it
+
+
 @pytest.fixture(autouse=True)
 def _isolate_main_window(monkeypatch, tmp_path_factory):
     """Every test: a real `MainWindow()` must not reach the network or the
@@ -76,6 +80,25 @@ def _isolate_main_window(monkeypatch, tmp_path_factory):
                         state_dir / "estimate_revisions")
     monkeypatch.setattr(_de, "_suspect_sessions_path",
                         lambda: state_dir / "ohlcv_suspect_sessions.json")
+    # v9.0.0 (Phase 11 follow-up): every finviz page fetch (the earnings fill,
+    # the snapshot sweep and now the revisions sweep) buffers the page's
+    # sector / industry and flushes it to `sector_industry.store_path()`,
+    # which resolves under DATA_DIR at call time. A test that drives one of
+    # them without a data-dir fixture would write into the dev store, so the
+    # two files go to the per-test folder unless the test has re-pointed
+    # DATA_DIR itself. The buffer and the client's last-page categories are
+    # module globals: cleared so one test's page can't be harvested by the next.
+    from trade_scanner_fh import sector_industry as _si
+    from trade_scanner_fh import finviz_client as _fc
+    _import_data_dir = _REAL_DATA_DIR
+
+    def _si_path(name):
+        base = _cfg.DATA_DIR
+        return (state_dir if base == _import_data_dir else base) / name
+    monkeypatch.setattr(_si, "store_path", lambda: _si_path(_si.STORE_NAME))
+    monkeypatch.setattr(_si, "overrides_path", lambda: _si_path(_si.OVERRIDES_NAME))
+    monkeypatch.setattr(_si, "_pending", [])
+    monkeypatch.setattr(_fc, "_last_categories", None)
     try:
         from trade_scanner_fh.gui import color_favorites as _cf
         monkeypatch.setattr(_cf, "_favorites_path",
