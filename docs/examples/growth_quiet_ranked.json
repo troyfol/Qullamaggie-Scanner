@@ -1,0 +1,150 @@
+{
+  "spec_version": 1,
+  "description": "v9 growth-quiet ranked: live EPS / revenue growth, a beat that was not sold, then quiet, contracting price action; eight factors ranked by the composite score, top 30",
+  "window": {
+    "timeframes": [
+      "1M"
+    ],
+    "end": "latest"
+  },
+  "indicators": {
+    "sma1": {
+      "mode": "off"
+    },
+    "sma2": {
+      "mode": "off"
+    },
+    "sti": {
+      "mode": "off"
+    },
+    "dist_high": {
+      "mode": "off"
+    },
+    "pct_gain": {
+      "mode": "off"
+    },
+    "adr": {
+      "mode": "off"
+    },
+    "avg_vol": {
+      "mode": "off"
+    },
+    "min_price": {
+      "mode": "filter",
+      "floor": 10.0
+    },
+    "dollar_vol": {
+      "mode": "filter",
+      "lookback": 20,
+      "min_dv": 5000000.0
+    },
+    "consec_eps_growth": {
+      "mode": "filter",
+      "min_count": 3,
+      "threshold_pct": 0.0,
+      "backward_only": true
+    },
+    "consec_rev_growth": {
+      "mode": "filter",
+      "min_count": 3,
+      "threshold_pct": 0.0,
+      "backward_only": true
+    },
+    "days_since_er": {
+      "mode": "filter",
+      "min_days": 15,
+      "max_days": 365
+    },
+    "sue_eps": {
+      "mode": "filter",
+      "min_sue": 1.5
+    },
+    "er_reaction": {
+      "mode": "filter",
+      "er_reaction_mode": "last",
+      "sessions": 3,
+      "min_pct": -5.0
+    },
+    "hv_pct": {
+      "mode": "display",
+      "lookback": 20,
+      "window": 252,
+      "max_pct": 100.0
+    },
+    "atr_ratio": {
+      "mode": "display",
+      "short": 10,
+      "long": 50,
+      "max_ratio": 0.75
+    },
+    "eps_price_div": {
+      "mode": "display",
+      "min_pp": 25.0
+    },
+    "rev_eps_fy": {
+      "mode": "display",
+      "window": 60,
+      "min_pct": 3.0
+    },
+    "ud_vol": {
+      "mode": "display",
+      "lookback": 50,
+      "min_ratio": 1.2
+    },
+    "rs_market": {
+      "mode": "display",
+      "lookback": 126,
+      "min_ratio": 1.0
+    },
+    "range_stair": {
+      "mode": "display",
+      "short": 20
+    },
+    "base_pos": {
+      "mode": "display",
+      "lookback": 60
+    }
+  },
+  "score": {
+    "enabled": true,
+    "method": "rank_avg",
+    "keep_top_n": 30,
+    "factors": [
+      {
+        "column": "hv_pct",
+        "direction": "lower"
+      },
+      {
+        "column": "atr_ratio",
+        "direction": "lower"
+      },
+      {
+        "column": "eps_price_div",
+        "direction": "higher"
+      },
+      {
+        "column": "rev_eps_fy",
+        "direction": "higher"
+      },
+      {
+        "column": "ud_vol",
+        "direction": "higher"
+      },
+      {
+        "column": "rs_market",
+        "direction": "higher"
+      },
+      {
+        "column": "range_stair_short_pct",
+        "direction": "lower"
+      },
+      {
+        "column": "base_pos",
+        "direction": "higher"
+      }
+    ]
+  },
+  "output": {
+    "path": "growth_quiet_ranked_results.csv"
+  }
+}

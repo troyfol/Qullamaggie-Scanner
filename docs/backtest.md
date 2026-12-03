@@ -24,6 +24,9 @@ inside the data directory.
 
 ## The config
 
+A ready-to-run study over the two v9 presets is in
+[examples/growth_quiet_study.json](examples/growth_quiet_study.json).
+
 ```json
 {
   "backtest_version": 1,

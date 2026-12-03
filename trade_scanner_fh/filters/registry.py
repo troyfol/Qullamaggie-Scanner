@@ -413,6 +413,28 @@ def header_tooltips() -> dict:
     return {c.key: c.tooltip for c in declared_columns().values() if c.tooltip}
 
 
+NOT_PIT_TIP = ("Current values, not point-in-time: a backdated scan sees today's "
+               "values, and a backtest refuses this row unless allow_non_pit is set.")
+
+
+def row_tooltip(key: str, tips: Optional[dict] = None) -> str:
+    """Hover help for a family's panel row (v9.0.0, Phase 12): what the
+    family's first column with a header tooltip measures, then, for a family
+    that is not point-in-time, that its values are today's. "" when there is
+    nothing to add (the row's Filter and Display Only boxes keep their own)."""
+    spec = get(key)
+    tips = header_tooltips() if tips is None else tips
+    parts = []
+    for c in spec.columns:
+        t = c.tooltip or tips.get(c.key)
+        if t and t.strip():
+            parts.append(t.strip())
+            break
+    if not spec.point_in_time and "not point-in-time" not in " ".join(parts):
+        parts.append(NOT_PIT_TIP)
+    return "\n\n".join(parts)
+
+
 def export_headers() -> dict:
     """`{column key: export header}` for the columns whose export header
     differs from the table's (v9.0.0)."""

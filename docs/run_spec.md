@@ -241,6 +241,11 @@ out.report["periods"][0]["funnel"]
 
 ## Worked examples
 
+Ready-to-run specs ship in [examples/](examples/): the two v9 presets'
+settings (`growth_quiet_ranked.json`, `growth_quiet_strict.json`) and a
+backtest config over them (`growth_quiet_study.json`). A test keeps every
+one of them valid as the filter families change.
+
 ### 1. A saved preset over two timeframes
 
 ```json

@@ -1006,6 +1006,14 @@ class IndicatorPanel(QScrollArea):
         for prm in spec.params:
             if prm.tooltip:
                 row.spinboxes[prm.name].setToolTip(prm.tooltip)
+        # v9.0.0 (Phase 12): hovering a row explains what it measures (its
+        # column's header tooltip) and flags today's-values families; inputs
+        # without a tooltip of their own show the row's. A panel hook may
+        # set its own text after this.
+        if not row.toolTip():
+            tip = _reg.row_tooltip(key, HEADER_TOOLTIPS)
+            if tip:
+                row.setToolTip(tip)
         if spec.panel_hook:
             getattr(self, spec.panel_hook)(key)
         return row

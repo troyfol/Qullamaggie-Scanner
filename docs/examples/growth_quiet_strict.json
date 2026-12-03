@@ -1,0 +1,111 @@
+{
+  "spec_version": 1,
+  "description": "v9 growth-quiet strict: the same gates with the factors as hard filters; no score",
+  "window": {
+    "timeframes": [
+      "1M"
+    ],
+    "end": "latest"
+  },
+  "indicators": {
+    "sma1": {
+      "mode": "off"
+    },
+    "sma2": {
+      "mode": "off"
+    },
+    "sti": {
+      "mode": "off"
+    },
+    "dist_high": {
+      "mode": "off"
+    },
+    "pct_gain": {
+      "mode": "off"
+    },
+    "adr": {
+      "mode": "off"
+    },
+    "avg_vol": {
+      "mode": "off"
+    },
+    "min_price": {
+      "mode": "filter",
+      "floor": 10.0
+    },
+    "dollar_vol": {
+      "mode": "filter",
+      "lookback": 20,
+      "min_dv": 5000000.0
+    },
+    "consec_eps_growth": {
+      "mode": "filter",
+      "min_count": 3,
+      "threshold_pct": 0.0,
+      "backward_only": true
+    },
+    "consec_rev_growth": {
+      "mode": "filter",
+      "min_count": 3,
+      "threshold_pct": 0.0,
+      "backward_only": true
+    },
+    "days_since_er": {
+      "mode": "filter",
+      "min_days": 15,
+      "max_days": 365
+    },
+    "sue_eps": {
+      "mode": "filter",
+      "min_sue": 1.5
+    },
+    "er_reaction": {
+      "mode": "filter",
+      "er_reaction_mode": "last",
+      "sessions": 3,
+      "min_pct": -5.0
+    },
+    "hv_pct": {
+      "mode": "filter",
+      "lookback": 20,
+      "window": 252,
+      "max_pct": 25.0
+    },
+    "atr_ratio": {
+      "mode": "filter",
+      "short": 10,
+      "long": 50,
+      "max_ratio": 0.75
+    },
+    "eps_price_div": {
+      "mode": "filter",
+      "min_pp": 25.0
+    },
+    "rev_eps_fy": {
+      "mode": "filter",
+      "window": 60,
+      "min_pct": 3.0
+    },
+    "ud_vol": {
+      "mode": "filter",
+      "lookback": 50,
+      "min_ratio": 1.2
+    },
+    "rs_market": {
+      "mode": "filter",
+      "lookback": 126,
+      "min_ratio": 1.0
+    },
+    "range_stair": {
+      "mode": "display",
+      "short": 20
+    },
+    "base_pos": {
+      "mode": "display",
+      "lookback": 60
+    }
+  },
+  "output": {
+    "path": "growth_quiet_strict_results.csv"
+  }
+}

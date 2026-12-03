@@ -1,0 +1,42 @@
+{
+  "backtest_version": 1,
+  "description": "The two v9 growth-quiet presets against their base rate (hard gates: Min Price + $ Volume at the presets' settings), weekly since 2024, with a 100-seed placebo band for the ranked one's Q1 - Q5",
+  "variants": [
+    {
+      "name": "C",
+      "description": "v9 growth-quiet ranked (top 30 by score)",
+      "spec_file": "growth_quiet_ranked.json"
+    },
+    {
+      "name": "D",
+      "description": "v9 growth-quiet strict (factors as filters)",
+      "spec_file": "growth_quiet_strict.json"
+    }
+  ],
+  "dates": {
+    "start": "2024-01-01",
+    "end": "auto",
+    "cadence": "weekly"
+  },
+  "horizons": [
+    20,
+    60
+  ],
+  "benchmark": "SPY",
+  "cooldown": 20,
+  "hard_gates": [
+    "min_price",
+    "avg_vol",
+    "dollar_vol"
+  ],
+  "bootstrap": {
+    "reps": 1000
+  },
+  "seed": 1,
+  "statistics": {
+    "placebo_seeds": 100,
+    "stability": true,
+    "rank_ic": true
+  },
+  "output": "growth_quiet_study_out"
+}
