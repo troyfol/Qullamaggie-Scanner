@@ -185,8 +185,14 @@ def cmd_backtest(args) -> int:
         _err(traceback.format_exc())
         return _failure(runspec.EXIT_ERROR, "error", [f"{type(exc).__name__}: {exc}"])
     counts = res.signals.groupby("variant").size().to_dict() if len(res.signals) else {}
+    sc = res.scorecard
+    sig = sc[sc["holm_pass"] & sc["rw_pass"]] if len(sc) else sc
+    card = {"tests": int(len(sc)),
+            "significant": [{"variant": r["variant"], "test": r["test"], "metric": r["metric"],
+                             "direction": "higher" if r["theta"] > 0 else "lower"}
+                            for _i, r in sig.iterrows()] if len(sc) else []}
     _emit({"ok": True, "exit_code": runspec.EXIT_OK, "version": __version__,
-           "dates": len(res.dates), "signals": counts,
+           "dates": len(res.dates), "signals": counts, "scorecard": card,
            "files": {k: str(v) for k, v in res.files.items()},
            "seconds": res.run.get("seconds"),
            "peak_memory_mb": res.run.get("peak_memory_mb")})

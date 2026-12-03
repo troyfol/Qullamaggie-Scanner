@@ -145,6 +145,8 @@ a = Analysis(
         'trade_scanner_fh.gui.run_spec_actions',
         # v9.0.0 Phase 9: the backtest harness (CLI `backtest`, Python API).
         'trade_scanner_fh.backtest',
+        # v9.0.0 Phase 11: its statistics (Scorecard, ledger, extras).
+        'trade_scanner_fh.backtest_stats',
         'trade_scanner_fh.earnings_reconcile',
         # (EDGAR earnings modules removed 2026-05-31.)
         # Finviz earnings source (top-priority adjusted) — scraped via
@@ -260,7 +262,7 @@ b = Analysis(
         'pyarrow', 'openpyxl', 'openpyxl.workbook', 'openpyxl.styles',
         'lxml', 'lxml.etree', 'lxml.html', 'curl_cffi', 'curl_cffi.requests',
         'trade_scanner_fh', 'trade_scanner_fh.cli', 'trade_scanner_fh.runspec',
-        'trade_scanner_fh.backtest',
+        'trade_scanner_fh.backtest', 'trade_scanner_fh.backtest_stats',
         'trade_scanner_fh.periods', 'trade_scanner_fh.panel_state',
         'trade_scanner_fh.tickers', 'trade_scanner_fh.lookup_core',
         'trade_scanner_fh.skiplists', 'trade_scanner_fh.export_safety',

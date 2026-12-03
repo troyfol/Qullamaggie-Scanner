@@ -993,7 +993,8 @@ def test_the_outputs_and_the_limits_header(run):
         assert frag in md, frag
     assert "NOT POINT-IN-TIME" not in md
     sheets = pd.read_excel(files["summary"], sheet_name=None)
-    assert set(sheets) == {"Summary", "Baseline by date", "Limits", "Variants", "Settings"}
+    assert set(sheets) == {"Scorecard", "Summary", "Baseline by date", "Limits", "Variants",
+                           "Settings"}                 # + Scorecard (v9 Phase 11)
     csv = pd.read_csv(files["signals"])
     assert list(csv.columns[:3]) == ["variant", "date", "symbol"]
     assert {"ret_20", "excess_60", "bo_high", "bo_pct", "lift_ret_20"} <= set(csv.columns)

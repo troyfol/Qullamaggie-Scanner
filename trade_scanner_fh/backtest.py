@@ -40,6 +40,7 @@ import numpy as np
 import pandas as pd
 
 from . import __version__, config, panel_state, periods, runspec, scoring
+from . import backtest_stats as BS
 
 log = logging.getLogger("scanner.backtest")
 
@@ -64,12 +65,14 @@ DEFAULTS = {
     "allow_non_pit": False,
     "bootstrap": {"reps": 1000},
     "seed": 1,
+    # v9.0.0 Phase 11: the Scorecard's statistics (backtest_stats.DEFAULTS).
+    "statistics": dict(BS.DEFAULTS),
 }
 
 TOP_KEYS = ("backtest_version", "description", "variants", "dates", "horizons",
             "benchmark", "breakouts", "cooldown", "hard_gates", "allow_non_pit",
-            "bootstrap", "seed", "output")
-VARIANT_KEYS = ("name", "description", "spec", "spec_file", "baseline", "score")
+            "bootstrap", "seed", "output", "statistics")
+VARIANT_KEYS = ("name", "description", "spec", "spec_file", "baseline", "score", "sweep")
 DATES_KEYS = ("start", "end", "cadence")
 BREAKOUT_KEYS = {"new_high": ("base", "within"), "pct_move": ("min_pct", "within")}
 BOOT_KEYS = ("reps",)
@@ -277,10 +280,17 @@ def validate_config(cfg, *, base_dir=None) -> list:
         if "score" in var and var["score"] not in SCORE_MODES:
             v.err(f"{path}.score", f"{json.dumps(var['score'])} — use "
                                    f"{' or '.join(json.dumps(m) for m in SCORE_MODES)}")
+        if "sweep" in var and spec is not None:
+            _validate_sweep(v, f"{path}.sweep", var["sweep"], spec, name)
     for i, var in enumerate(variants):
         if not isinstance(var, dict) or "baseline" not in var:
             continue
         b = var["baseline"]
+        swept = {x.get("name") for x in variants if isinstance(x, dict) and "sweep" in x}
+        if b in swept:
+            v.err(f"variants[{i}].baseline", f"{json.dumps(b)} is swept into several "
+                                             f"variants — name a variant without a sweep")
+            continue
         others = [n for n in names if n and n != var.get("name")]
         if b != HARD_GATES and b not in others:
             v.err(f"variants[{i}].baseline",
@@ -352,14 +362,181 @@ def validate_config(cfg, *, base_dir=None) -> list:
         v.int_("seed", cfg["seed"], 0, 2 ** 31 - 1)
     if "output" in cfg and (not isinstance(cfg["output"], str) or not cfg["output"].strip()):
         v.err("output", "must be a folder name")
+    total = sum(_sweep_size(var.get("sweep")) if isinstance(var, dict) else 1
+                for var in variants)
+    if total > BS.MAX_SWEEP_VARIANTS:
+        v.err("variants", f"the sweeps expand to {total} variants — at most "
+                          f"{BS.MAX_SWEEP_VARIANTS} (each one is a full set of scans)")
+    if "statistics" in cfg:
+        hz = cfg.get("horizons")
+        hz = ([h for h in hz if isinstance(h, int) and not isinstance(h, bool)]
+              if isinstance(hz, list) else None) or DEFAULTS["horizons"]
+        _validate_statistics(v, cfg["statistics"], sorted(hz))
     return v.errors
+
+
+def _sweep_size(sweep) -> int:
+    if not isinstance(sweep, dict) or not sweep:
+        return 1
+    n = 1
+    for vals in sweep.values():
+        n *= len(vals) if isinstance(vals, list) and vals else 1
+    return n
+
+
+_SWEEP_SECTIONS = ("window", "universe", "earnings", "indicators", "score", "refresh")
+
+
+def _validate_sweep(v: _V, path: str, sweep, spec, name) -> None:
+    """A sweep is {"section.key[.setting]": [value, ...]}: one variant per
+    combination, each checked by the run spec's validator."""
+    if not isinstance(sweep, dict) or not sweep:
+        v.err(path, 'must be an object {"indicators.hv_pct.max_pct": [15, 25, 35], ...}')
+        return
+    ok = True
+    for key, vals in sweep.items():
+        parts = str(key).split(".")
+        if len(parts) < 2 or parts[0] not in _SWEEP_SECTIONS or not all(parts):
+            v.err(f"{path}.{key}", f"is not a setting path — use section.key[.setting] with "
+                                   f"a section of {', '.join(_SWEEP_SECTIONS)}, e.g. "
+                                   f"\"indicators.hv_pct.max_pct\"")
+            ok = False
+        if not isinstance(vals, list) or not vals or len(vals) > 20:
+            v.err(f"{path}.{key}", "must be a list of 1..20 values")
+            ok = False
+        elif len({json.dumps(x, sort_keys=True) for x in vals}) != len(vals):
+            v.err(f"{path}.{key}", "lists a value twice")
+            ok = False
+    if not ok or not isinstance(spec, dict):
+        return
+    for suffix, values in _sweep_combos(sweep):
+        try:
+            one = _swept_spec(spec, values)
+        except ValueError as exc:
+            v.err(path, str(exc))
+            return
+        for e in runspec.validate(one):
+            v.err(f"{path} {name}{suffix}", e)
+
+
+def _fmt_sweep_value(x) -> str:
+    if isinstance(x, float) and x.is_integer():
+        x = int(x)
+    return json.dumps(x) if not isinstance(x, (int, float)) else str(x)
+
+
+def _sweep_combos(sweep: dict) -> list:
+    """[(name suffix, {path: value})] for every combination, in order."""
+    import itertools
+    keys = list(sweep)
+    out = []
+    for combo in itertools.product(*(sweep[k] for k in keys)):
+        suffix = "[" + ",".join(_fmt_sweep_value(x) for x in combo) + "]"
+        out.append((suffix, dict(zip(keys, combo))))
+    return out
+
+
+def _swept_spec(spec: dict, values: dict) -> dict:
+    out = copy.deepcopy(spec)
+    for key, val in values.items():
+        parts = key.split(".")
+        d = out
+        for p in parts[:-1]:
+            if p not in d or d[p] is None:
+                d[p] = {}
+            if not isinstance(d[p], dict):
+                raise ValueError(f"{key}: {p} is not an object in the spec")
+            d = d[p]
+        d[parts[-1]] = copy.deepcopy(val)
+    return out
+
+
+def expand_sweeps(cfg: dict, *, base_dir=None) -> dict:
+    """The config with every swept variant replaced by one variant per
+    combination (inline spec, name "A[15,0.75]", `swept_from` = "A")."""
+    if not any(isinstance(var, dict) and "sweep" in var for var in cfg.get("variants", [])):
+        return cfg
+    out = copy.deepcopy(cfg)
+    variants = []
+    for var in cfg["variants"]:
+        if "sweep" not in var:
+            variants.append(copy.deepcopy(var))
+            continue
+        spec = var["spec"] if "spec" in var else runspec.read_spec_file(
+            (Path(base_dir) / var["spec_file"]) if base_dir is not None
+            and not Path(var["spec_file"]).is_absolute() else Path(var["spec_file"]))
+        for suffix, values in _sweep_combos(var["sweep"]):
+            one = {k: copy.deepcopy(x) for k, x in var.items()
+                   if k not in ("sweep", "spec", "spec_file")}
+            one["name"] = f"{var['name']}{suffix}"
+            one["spec"] = _swept_spec(spec, values)
+            one["swept_from"] = var["name"]
+            one["description"] = ((var.get("description", "") + " · ").lstrip(" ·")
+                                  + ", ".join(f"{k}={_fmt_sweep_value(x)}"
+                                              for k, x in values.items()))
+            variants.append(one)
+    names = [x["name"] for x in variants]
+    dup = sorted({n for n in names if names.count(n) > 1})
+    if dup:
+        raise ConfigError([f"variants: the sweep makes a name that is already used: "
+                           f"{', '.join(dup)}"])
+    out["variants"] = variants
+    return out
+
+
+def _validate_statistics(v: _V, st, horizons) -> None:
+    if not v.obj("statistics", st, BS.KEYS):
+        return
+    edge = st.get("edge_ratio", False)
+    if "primary" in st and st["primary"] is not None:
+        valid = BS.metric_keys(horizons, edge=True)
+        prim = st["primary"]
+        if not isinstance(prim, list) or not prim:
+            v.err("statistics.primary", f"must be a non-empty list of metrics, e.g. "
+                                        f"{json.dumps(BS.default_primary(horizons))}")
+        else:
+            for j, m in enumerate(prim):
+                if m not in valid:
+                    v.err(f"statistics.primary[{j}]",
+                          f"{json.dumps(m)}{runspec._suggest(str(m), valid)} is not a "
+                          f"metric — valid: {', '.join(valid)}")
+                elif str(m).startswith("edge_") and edge is not True:
+                    v.err(f"statistics.primary[{j}]", f"{m} needs statistics.edge_ratio: true")
+            if len({json.dumps(m) for m in prim}) != len(prim):
+                v.err("statistics.primary", "lists a metric twice")
+    if "alpha" in st:
+        v.num("statistics.alpha", st["alpha"], 0.001, 0.2)
+    if "trim" in st:
+        v.num("statistics.trim", st["trim"], 0.0, 0.25)
+    if "test_on" in st and st["test_on"] not in BS.TEST_ON:
+        v.err("statistics.test_on", f"{json.dumps(st['test_on'])} — use "
+                                    f"{' or '.join(json.dumps(x) for x in BS.TEST_ON)}")
+    if "block" in st and st["block"] != "auto":
+        v.int_("statistics.block", st["block"], 1, 104)
+    for k in ("mde", "edge_ratio", "stability", "rank_ic"):
+        if k in st and not isinstance(st[k], bool):
+            v.err(f"statistics.{k}", "must be true or false")
+    if "ledger" in st and not isinstance(st["ledger"], bool) and (
+            not isinstance(st["ledger"], str) or not st["ledger"].strip()):
+        v.err("statistics.ledger", "must be true, false or a file name")
+    if "placebo_seeds" in st:
+        v.int_("statistics.placebo_seeds", st["placebo_seeds"], 0, 10000)
+    h = st.get("holdout")
+    if h is not None and v.obj("statistics.holdout", h, BS.HOLDOUT_KEYS):
+        if len(h) != 1:
+            v.err("statistics.holdout", 'give one of {"fraction": 0.3} or '
+                                        '{"from": "YYYY-MM-DD"}')
+        elif "fraction" in h:
+            v.num("statistics.holdout.fraction", h["fraction"], 0.05, 0.5)
+        else:
+            v.date_("statistics.holdout.from", h["from"])
 
 
 def settings_of(cfg: dict) -> dict:
     """`cfg` over DEFAULTS (one level deep for the nested sections)."""
     out = copy.deepcopy(DEFAULTS)
     for k, val in cfg.items():
-        if k in ("dates", "bootstrap") and isinstance(val, dict):
+        if k in ("dates", "bootstrap", "statistics") and isinstance(val, dict):
             out[k] = {**out.get(k, {}), **val}
         elif k == "breakouts" and isinstance(val, dict):
             for kind, sub in val.items():
@@ -388,6 +565,7 @@ class Variant:
     non_pit: list = field(default_factory=list)
     derived: bool = False        # a hard-gate baseline built by the harness
     key: str = ""                # scan-cache key (set once the store is known)
+    swept_from: str = ""         # the swept variant this one came from
 
 
 def _canonical(settings, rows) -> dict:
@@ -478,7 +656,7 @@ def prepare_variants(cfg: dict, settings: dict, *, latest: date,
                     scored=bool(st.score.enabled) or mode == "random",
                     timeframe=periods.DAY_LABELS[st.timeframe_days[0]],
                     include_etf=bool(st.include_etf), include_adr=bool(st.include_adr),
-                    non_pit=non_pit_families(res))
+                    non_pit=non_pit_families(res), swept_from=var.get("swept_from", ""))
         out.append(v)
         resolved_by[v.name] = res
     if problems:
@@ -516,7 +694,9 @@ def store_key(data_dir=None) -> str:
     return h.hexdigest()[:16]
 
 
-_NOT_SCAN_CODE = {"backtest.py", "cli.py"}      # the cache holds scans only
+# The cache holds scans only: the harness, its statistics and the CLI are not
+# scan code (a change to them must never invalidate a cached scan).
+_NOT_SCAN_CODE = {"backtest.py", "backtest_stats.py", "cli.py"}
 
 
 def code_key() -> str:
@@ -664,18 +844,21 @@ class OutcomeRules:
     high_within: int = 20
     min_pct: float = 20.0
     pct_within: int = 20
+    atr: int = 0                 # > 0: the ATR over that many sessions at entry (edge ratio)
 
     @classmethod
     def from_settings(cls, s: dict) -> "OutcomeRules":
         b = s["breakouts"]
+        edge = bool((s.get("statistics") or {}).get("edge_ratio"))
         return cls(horizons=list(s["horizons"]), base=int(b["new_high"]["base"]),
                    high_within=int(b["new_high"]["within"]),
                    min_pct=float(b["pct_move"]["min_pct"]),
-                   pct_within=int(b["pct_move"]["within"]))
+                   pct_within=int(b["pct_move"]["within"]),
+                   atr=BS.ATR_SESSIONS if edge else 0)
 
 
 def outcome_columns(rules: OutcomeRules) -> list:
-    cols = ["entry_close"]
+    cols = ["entry_close"] + (["atr_pct"] if rules.atr else [])
     for h in rules.horizons:
         cols += [f"ret_{h}", f"bench_{h}", f"excess_{h}", f"runup_{h}",
                  f"drawdown_{h}", f"na_{h}"]
@@ -744,6 +927,13 @@ def _one_ticker(sym, dates, *, df, sess, bench_idx, bench_close, rules, seam):
             continue
         entry = close[p]
         r["entry_close"] = entry
+        if rules.atr and p >= rules.atr:
+            # the ATR as of D (bars up to D only): mean true range of the last
+            # `atr` sessions, as a fraction of D's close
+            seg_hi, seg_lo = high[p - rules.atr + 1:p + 1], low[p - rules.atr + 1:p + 1]
+            prev = close[p - rules.atr:p]
+            tr = np.maximum(seg_hi, prev) - np.minimum(seg_lo, prev)
+            r["atr_pct"] = float(np.nanmean(tr) / entry) if np.isfinite(tr).any() else np.nan
 
         def window(n):
             """(T, q, reason): T = the session n after D; q = the ticker's
@@ -989,12 +1179,24 @@ def _metric_cols(rules: OutcomeRules) -> list:
     return m
 
 
+_TRIMMED = ("ret_", "excess_", "runup_", "drawdown_")
+
+
 def summarize(sig: pd.DataFrame, *, variant: Variant, rules: OutcomeRules,
-              reps: int, seed: int) -> list:
+              W: np.ndarray, code_of: dict, trim: float = 0.05) -> list:
     """Summary rows for one variant: {raw, dedup (the signals the cooldown
-    counts)} x {all, Q1..Q5, Q1-Q5 when scored}."""
+    counts)} x {all, Q1..Q5, Q1-Q5 when scored}.
+
+    v9.0.0 Phase 11: every interval resamples the run's dates in blocks
+    (`W`, backtest_stats.resample_weights — outcome windows overlap from
+    date to date), and continuous outcomes gain a trimmed mean (`_tmean`,
+    `trim` each tail)."""
     rows = []
     groups = ["all"] + (list(QUINTILES) + [SPREAD] if variant.scored else [])
+
+    def codes(df):
+        return np.array([code_of.get(d, -1) for d in df["date"]], dtype=np.int64)
+
     for subset in ("raw", "dedup"):
         data = sig if subset == "raw" else sig[sig["counted"]]
         for grp in groups:
@@ -1003,11 +1205,14 @@ def summarize(sig: pd.DataFrame, *, variant: Variant, rules: OutcomeRules,
                 a, b = data[data["quintile"] == "Q1"], data[data["quintile"] == "Q5"]
                 row["signals"] = f"{len(a)} vs {len(b)}"
                 row["dates"] = int(pd.concat([a["date"], b["date"]]).nunique())
+                ca, cb = codes(a), codes(b)
                 for name, col, _lift in _metric_cols(rules):
-                    st = diff_stats(a[col], a["date"], b[col], b["date"], reps=reps,
-                                    rng=_rng(seed, variant.name, subset, grp, name))
+                    st = BS.boot_diff(a[col], ca, b[col], cb, W)
                     for k in ("mean", "se", "lo", "hi"):
                         row[f"{name}_{k}"] = st[k]
+                    if name.startswith(_TRIMMED):
+                        row[f"{name}_tmean"] = (BS.trimmed_mean(a[col], trim)
+                                                - BS.trimmed_mean(b[col], trim))
                 rows.append(row)
                 continue
             part = data if grp == "all" else data[data["quintile"] == grp]
@@ -1019,18 +1224,19 @@ def summarize(sig: pd.DataFrame, *, variant: Variant, rules: OutcomeRules,
                 row[f"hit_{h}"] = float((ok[f"ret_{h}"] > 0).mean()) if len(ok) else np.nan
                 row[f"beat_{h}"] = (float((ok[f"excess_{h}"] > 0).mean())
                                     if len(ok) and ok[f"excess_{h}"].notna().any() else np.nan)
+            pc = codes(part)
             for name, col, lift in _metric_cols(rules):
-                st = mean_stats(part[col], part["date"], reps=reps,
-                                rng=_rng(seed, variant.name, subset, grp, name))
+                st = BS.boot_mean(part[col], pc, W)
                 for k in ("n", "mean", "median", "se", "lo", "hi"):
                     row[f"{name}_{k}"] = st[k]
+                if name.startswith(_TRIMMED):
+                    row[f"{name}_tmean"] = BS.trimmed_mean(part[col], trim)
                 if lift is not None:
                     bcol = "base_" + col
                     row[f"{name}_base"] = (float(part[bcol][part[col].notna()].mean())
                                            if bcol in part and part[col].notna().any()
                                            else np.nan)
-                    lt = mean_stats(part[lift], part["date"], reps=reps,
-                                    rng=_rng(seed, variant.name, subset, grp, lift))
+                    lt = BS.boot_mean(part[lift], pc, W)
                     for k in ("mean", "se", "lo", "hi"):
                         row[f"{lift}_{k}"] = lt[k]
             rows.append(row)
@@ -1052,6 +1258,8 @@ class BacktestResult:
     baselines: dict
     files: dict
     run: dict
+    scorecard: pd.DataFrame = field(default_factory=pd.DataFrame)
+    stats: Optional[object] = None           # backtest_stats.StatsResult
 
 
 def _peak_memory_mb() -> Optional[float]:
@@ -1089,7 +1297,9 @@ def run_backtest(cfg, *, out_dir=None, base_dir=None, presets_folder=None,
     errors = validate_config(cfg, base_dir=base_dir)
     if errors:
         raise ConfigError(errors)
+    cfg = expand_sweeps(cfg, base_dir=base_dir)
     s = settings_of(cfg)
+    st_cfg = BS.StatsSettings.from_settings(s)
     if out_dir is None:
         if not cfg.get("output"):
             raise ConfigError(["output: missing — the folder for the results "
@@ -1099,6 +1309,13 @@ def run_backtest(cfg, *, out_dir=None, base_dir=None, presets_folder=None,
             out_dir = Path(base_dir) / out_dir
     out_dir = Path(out_dir)
     check_output_dir(out_dir)
+    lpath = BS.ledger_path(st_cfg.ledger, out_dir)
+    if lpath is not None:
+        check_output_dir(lpath)                  # never inside the data directory
+        try:                                     # a damaged ledger fails before any scan
+            BS.read_ledger(lpath)
+        except BS.LedgerError as exc:
+            raise ConfigError([f"statistics.ledger: {exc}"]) from exc
 
     universe, cached_syms, _cached = runspec.load_store()
     from .data_engine import reference_sessions
@@ -1210,7 +1427,10 @@ def run_backtest(cfg, *, out_dir=None, base_dir=None, presets_folder=None,
     def with_outcomes(t):
         return t.merge(outcomes, on=["date", "symbol"], how="left")
 
-    summary_rows, sig_parts, base_rows = [], [], []
+    code_of = {d: i for i, d in enumerate(dates)}
+    W_all = BS.resample_weights(len(dates), st_cfg.reps, st_cfg.block,
+                                _rng(int(s["seed"]), "blocks", BS.PERIOD_ALL))
+    summary_rows, sig_parts, base_rows, entries = [], [], [], []
     for v in variants:
         sig = with_outcomes(tables[v.name])
         base = with_outcomes(base_tables[v.name])
@@ -1220,8 +1440,13 @@ def run_backtest(cfg, *, out_dir=None, base_dir=None, presets_folder=None,
             sig[f"lift_ret_{h}"] = sig[f"ret_{h}"] - sig[f"base_ret_{h}"]
         sig["lift_bo_high"] = sig["bo_high"] - sig["base_bo_high"]
         sig["lift_bo_pct"] = sig["bo_pct"] - sig["base_bo_pct"]
-        summary_rows += summarize(sig, variant=v, rules=rules,
-                                  reps=int(s["bootstrap"]["reps"]), seed=int(s["seed"]))
+        summary_rows += summarize(sig, variant=v, rules=rules, W=W_all, code_of=code_of,
+                                  trim=st_cfg.trim)
+        b = baselines[v.name]
+        entries.append({"name": v.name, "key": v.key, "baseline_key": b.key,
+                        "scored": v.scored, "score_mode": v.score_mode, "spec": v.spec,
+                        "baseline_spec": b.spec, "swept_from": v.swept_from, "sig": sig,
+                        "base": base[["date", "symbol", *ocols]]})
         bm.insert(0, "variant", v.name)
         bm.insert(1, "baseline", baselines[v.name].name)
         bm.insert(3, "signals", bm["date"].map(sig.groupby("date").size()).fillna(0)
@@ -1241,6 +1466,20 @@ def run_backtest(cfg, *, out_dir=None, base_dir=None, presets_folder=None,
     baseline_table = (pd.concat(base_rows, ignore_index=True) if base_rows
                       else pd.DataFrame())
 
+    # ── statistics: the Scorecard and the optional extras ──
+    t_stats = time.time()
+    regime = None
+    if st_cfg.stability:
+        from .data_engine import load_ohlcv
+        bdf = load_ohlcv(s["benchmark"])
+        regime = BS.benchmark_regime(bdf["Close"] if bdf is not None else None, dates)
+    stats = BS.analyze(entries, dates=dates, sessions=sessions, settings=s, st=st_cfg,
+                       rng_for=lambda *parts: _rng(int(s["seed"]), *parts),
+                       out_dir=out_dir, regime=regime,
+                       description=cfg.get("description", ""), rank_col=scoring.RANK_COL)
+    del entries
+    stats_secs = time.time() - t_stats
+
     run = {
         "app": "Trade Scanner FH", "version": __version__, "engine": ENGINE,
         "started": datetime.fromtimestamp(t_run).isoformat(timespec="seconds"),
@@ -1256,6 +1495,7 @@ def run_backtest(cfg, *, out_dir=None, base_dir=None, presets_folder=None,
         "scans": {"distinct": len(jobs), "total": total, "new": done_new,
                   "cached": total - done_new, "scan_seconds": round(scan_secs, 1)},
         "outcome_pairs": int(len(pairs)), "outcome_seconds": round(out_secs, 1),
+        "statistics": {**stats.info, "seconds": round(stats_secs, 1)},
         "funnels": {f"{jobs[k].name} {d}": f for (k, d), f in funnels.items()},
     }
     files: dict = {}
@@ -1264,7 +1504,10 @@ def run_backtest(cfg, *, out_dir=None, base_dir=None, presets_folder=None,
                               baseline_table=baseline_table, variants=variants,
                               baselines=baselines, settings=s, dates=dates,
                               latest=latest, sessions=sessions, rules=rules,
-                              description=cfg.get("description", ""))
+                              description=cfg.get("description", ""), stats=stats)
+        lp = BS.write_ledger(stats, runspec._atomic_text)
+        if lp is not None:
+            files["ledger"] = lp
     run["seconds"] = round(time.time() - t_run, 1)
     run["peak_memory_mb"] = _peak_memory_mb()
     run["files"] = {k: str(p) for k, p in files.items()}
@@ -1272,7 +1515,8 @@ def run_backtest(cfg, *, out_dir=None, base_dir=None, presets_folder=None,
         runspec._atomic_text(out_dir / "run.json", json.dumps(run, indent=1, default=str))
         files["run"] = out_dir / "run.json"
     return BacktestResult(signals=signals, summary=summary, dates=dates,
-                          variants=variants, baselines=baselines, files=files, run=run)
+                          variants=variants, baselines=baselines, files=files, run=run,
+                          scorecard=stats.scorecard, stats=stats)
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -1311,10 +1555,12 @@ def _md_table(header, rows) -> list:
 
 
 def markdown_summary(summary: pd.DataFrame, *, variants, baselines, settings, dates,
-                     latest, sessions, rules, description) -> str:
+                     latest, sessions, rules, description, stats=None) -> str:
     s, h0, h1 = settings, rules.horizons[0], rules.horizons[-1]
     L = [f"# Backtest{': ' + description if description else ''}", ""]
     L += ["## Limits", ""] + [f"- {x}" for x in limits_text(variants, latest, sessions)]
+    if stats is not None:
+        L += [""] + list(stats.markdown)
     cad = s["dates"]["cadence"]
     cadence = ("weekly, each week's last session" if cad == CADENCE_WEEKLY
                else f"every {cad['sessions']} sessions")
@@ -1332,8 +1578,9 @@ def markdown_summary(summary: pd.DataFrame, *, variants, baselines, settings, da
           f"- Baseline per date: the variant's hard gates "
           f"({', '.join(s['hard_gates'])}) unless it names a baseline variant; lift = "
           f"signal - that date's baseline mean.",
-          f"- Intervals: 95%, {s['bootstrap']['reps']:,} bootstrap resamples of whole "
-          f"dates (seed {s['seed']}).", "",
+          f"- Intervals: 95%, {s['bootstrap']['reps']:,} bootstrap resamples of the "
+          f"as-of dates in blocks of about {_block_of(s)} consecutive dates (outcome "
+          f"windows overlap from date to date; seed {s['seed']}).", "",
           "## Variants", ""]
     L += _md_table(["Variant", "Window", "Scored", "Baseline", "Description"],
                    [[v.name, v.timeframe, "random" if v.score_mode == "random"
@@ -1372,9 +1619,13 @@ def markdown_summary(summary: pd.DataFrame, *, variants, baselines, settings, da
     return "\n".join(L)
 
 
+def _block_of(s: dict) -> int:
+    return BS.StatsSettings.from_settings(s).block
+
+
 def write_outputs(out_dir: Path, *, signals, summary, baseline_table, variants,
                   baselines, settings, dates, latest, sessions, rules,
-                  description) -> dict:
+                  description, stats=None) -> dict:
     from .export_safety import _neutralize_formulas
     out_dir.mkdir(parents=True, exist_ok=True)
     files = {}
@@ -1393,6 +1644,9 @@ def write_outputs(out_dir: Path, *, signals, summary, baseline_table, variants,
 
     def _xlsx(tmp):
         with pd.ExcelWriter(tmp, engine="openpyxl") as xw:
+            if stats is not None:
+                _neutralize_formulas(_flagged(stats.scorecard)).to_excel(
+                    xw, sheet_name="Scorecard", index=False)
             _neutralize_formulas(_flagged(summary)).to_excel(xw, sheet_name="Summary",
                                                              index=False)
             _neutralize_formulas(_flagged(baseline_table)).to_excel(
@@ -1411,6 +1665,8 @@ def write_outputs(out_dir: Path, *, signals, summary, baseline_table, variants,
             st = pd.DataFrame([{"setting": k, "value": json.dumps(val, default=str)}
                                for k, val in settings.items()])
             _neutralize_formulas(st).to_excel(xw, sheet_name="Settings", index=False)
+            for name, df in (stats.sheets.items() if stats is not None else ()):
+                _neutralize_formulas(df).to_excel(xw, sheet_name=name, index=False)
     p = out_dir / "summary.xlsx"
     runspec._atomic_write(p, _xlsx)
     files["summary"] = p
@@ -1418,6 +1674,6 @@ def write_outputs(out_dir: Path, *, signals, summary, baseline_table, variants,
     runspec._atomic_text(p, markdown_summary(
         summary, variants=variants, baselines=baselines, settings=settings,
         dates=dates, latest=latest, sessions=sessions, rules=rules,
-        description=description))
+        description=description, stats=stats))
     files["markdown"] = p
     return files
