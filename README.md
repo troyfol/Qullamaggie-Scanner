@@ -2,12 +2,16 @@
 
 ![Trading Scanner — full scan view](scan8.png)
 
-A PyQt6 desktop application that screens the entire US equity universe
-(~12,800 symbols) against configurable technical, momentum, volatility,
-volume, relative-strength, and earnings criteria. Every filter is a
-three-state control — **off**, **filter**, or **display-only** (compute and
-show the value, colour it red where it would have failed, but don't drop the
-row) — so a scan can be tightened or explored without re-running it.
+A PyQt6 desktop application, plus a command-line twin, that screens the
+entire US equity universe (~12,800 symbols) against 166 filter families:
+technical, momentum, volatility, volume, relative strength, sector and
+industry, earnings, analyst estimate revisions and finviz's fundamentals.
+Every filter is a three-state control — **off**, **filter**, or
+**display-only** (compute and show the value, colour it red where it would
+have failed, but don't drop the row) — so a scan can be tightened or explored
+without re-running it. A composite score ranks what survives, and a backtest
+harness tests a screen against its own base rate at past dates, with p-values
+corrected for every test you have run.
 
 Earnings coverage is the part that took the most work. Three independent
 per-quarter sources (**Finviz**, **Zacks**, **Finnhub**), all on the adjusted
@@ -25,8 +29,28 @@ features at a live order-entry platform.
 
 ## Highlights
 
-- **23 indicators** across trend, momentum, volatility, volume/liquidity and
-  earnings, each with an independent threshold and three-state mode.
+- **New in v9.0.0** — the release is summarised in the
+  [changelog](#v900--filter-registry-command-line-backtest-with-a-scorecard-score-estimate-revisions-sector--industry-2026-12):
+  - **A command line** (`Trade_Scanner_CLI.exe`) that runs the window's exact
+    scan from a JSON run spec, with strict validation, a machine-readable
+    schema (`describe`), JSON reports and exit codes, built to be scheduled
+    and to be driven by an LLM safely. See
+    [Command line, automation and working with an LLM](#command-line-automation-and-working-with-an-llm).
+  - **A backtest with a Scorecard**: point-in-time scans at past dates, base
+    rates, placebo and quintiles, then trimmed effects, block-bootstrap
+    intervals and Holm / Romano–Wolf corrected p-values across every test in a
+    ledger. See [Backtesting](#backtesting-v900).
+  - **A composite score** (rank average or z-sum, Keep top N) and **22 new
+    filter families**: base and range shape, ADX, RS line highs, up / down
+    volume, earnings reaction, EPS- and revenue-price divergence, SUE, beats N
+    of M, analyst estimate revisions, forward P/E compression, an FCF / net
+    income proxy, and **sector and industry** with your own overrides.
+  - **A declarative filter registry** under everything, a new filter pane
+    (chips, categories, Favorites), and two presets (one ranked by the score).
+- **166 filter families** (73 computed families plus finviz's 93 snapshot
+  fields) across trend, momentum, volatility, volume / liquidity, relative
+  strength, sector / industry, earnings and estimates, each with its own
+  thresholds and the three-state mode.
 - **Four surge-detection algorithms**, including an *ignition* mode that
   re-anchors a rally's start to the catalyst bar (first day with both a
   gain and a volume expansion).
@@ -107,6 +131,14 @@ features at a live order-entry platform.
 - [Credentials](#credentials)
 - [Filling the data stores](#filling-the-data-stores)
 - [Running a scan](#running-a-scan)
+  - [The filter pane](#the-filter-pane-v900) ·
+    [Filter families added in v9.0.0](#filter-families-added-in-v900) ·
+    [Sector and industry](#sector-and-industry-v900) ·
+    [Composite score](#composite-score-v900) ·
+    [Presets shipped with v9.0.0](#presets-shipped-with-v900)
+- [Command line, automation and working with an LLM](#command-line-automation-and-working-with-an-llm)
+- [Backtesting](#backtesting-v900)
+- [Known limits and future work](#known-limits-and-future-work)
 - [Troubleshooting](#troubleshooting)
 
 ### How it works
@@ -140,6 +172,7 @@ features at a live order-entry platform.
 ### Reference
 
 - [Storage layout](#storage-layout)
+- [v9 module map](#v9-module-map)
 - [Testing](#testing)
 - [Build & deploy](#build--deploy)
 - [Changelog](#changelog)
@@ -153,7 +186,10 @@ features at a live order-entry platform.
 ### Install
 
 Download the release archive, unzip it anywhere you can write to, and run
-`Trade_Scanner_FH.exe` from inside the extracted folder.
+`Trade_Scanner_FH.exe` from inside the extracted folder. The same folder holds
+`Trade_Scanner_CLI.exe`, the command-line program (see
+[Command line](#command-line-automation-and-working-with-an-llm)); both use the
+`scanner_data/` beside them.
 
 > **Keep the folder together.** The build is PyInstaller `--onedir`: the exe
 > loads its dependencies from the `_internal/` folder beside it, and it
@@ -166,7 +202,8 @@ Running from source instead:
 git clone https://github.com/troyfol/Qullamaggie-Scanner.git
 cd Qullamaggie-Scanner
 pip install -r requirements.txt
-python launch_scanner.py
+python launch_scanner.py                       # the app
+python -m trade_scanner_fh.cli describe        # the command line
 ```
 
 ### Order of operations
@@ -178,9 +215,10 @@ python launch_scanner.py
 | 3 | *(Optional)* Set the **SEC contact email**, then Force Universe Refresh | Settings → Data menu | SEC EDGAR universe source |
 | 4 | **Bulk Fill Sector Map** | Data menu | Relative-strength / sector-ETF filters |
 | 5 | Fill **earnings dates** and **earnings history** | Data menu | Any earnings filter |
-| 6 | Configure the indicator panel and **Run Scan** | Main window | Results |
+| 6 | *(Optional)* **Refresh Finviz Attributes** (also fills sector and industry) and **Refresh Estimate Revisions** | Data menu, or accept the launch offers | Finviz rows, Sector / Industry, revision filters |
+| 7 | Configure the filter pane and **Run Scan**, or load a preset | Main window | Results |
 
-Steps 3–5 are optional and depend on which filters you use. A price /
+Steps 3–6 are optional and depend on which filters you use. A price /
 technical scan needs only steps 1–2.
 
 ### First launch
@@ -281,12 +319,79 @@ policy checks with one-click auto-fix for the fixable ones, plus a dedicated
 **Re-fetch these (N)…** action on `missing_quarter` — the one finding whose
 remedy is a fetch rather than a rewrite.
 
+### Finviz attributes, sector and industry
+
+`Data → Refresh Finviz Attributes…` sweeps the universe for finviz's quote-page
+snapshot (93 fields: valuation, ownership, margins, performance, Beta,
+volatility) and, since v9.0.0, each stock's **finviz sector and industry**
+from the same page. It is paced (about 4 s a ticker), runs in the background,
+never blocks a scan and can be stopped at any time. It fetches tickers whose
+attributes are a week old or missing, **plus any ticker with no sector /
+industry yet**, so the first run after upgrading fills industry for the whole
+universe in one pass. The confirmation shows how many tickers are due and how
+many of them are there only for their sector / industry.
+
+`Gap Fill Finviz Attributes…` fetches only tickers with no attributes at all or
+no sector / industry yet (new listings, tickers a stopped run never reached).
+Every finviz earnings fetch and every estimate-revision fetch also refreshes
+that ticker's attributes, sector and industry at no extra cost. A fund's page
+lists no sector or industry; the app records that it asked, so funds are not
+fetched again for it.
+
+Outputs: `scanner_data/finviz_snapshot.parquet` and
+`scanner_data/sector_industry.parquet`. See
+[Sector and industry](#sector-and-industry-v900) for how they are used.
+
+### Estimate revisions (v9.0.0)
+
+`Data → Refresh Estimate Revisions…` keeps finviz's analyst-consensus history
+(the daily EPS and sales estimates per fiscal period) for every
+finviz-covered ticker, in `scanner_data/estimate_revisions/<TICKER>.parquet`.
+It is paced like the attribute sweep, staleness-ordered and resumable; a full
+first run is about 4–5 hours. Every finviz earnings fetch stores the history
+too. The session bar's **Refresh revisions for passers** (saved with presets)
+refreshes just the tickers that pass a scan before the revision filters run.
+`Data → Estimate Revisions Coverage…` shows how current it is.
+
+### What runs automatically, and what you start
+
+The app's launch is a chain. Nothing in it runs while the app is closed, and
+the command line never starts any of it.
+
+| Job | When it runs | How |
+|---|---|---|
+| Universe refresh | Launch, if `universe.csv` is 7+ days old | Automatic |
+| OHLCV update | Launch, if a market close has passed since the last completed update. Staleness is judged by each file's last **date** | Automatic |
+| Price-history hole repair | Inside that update: up to 200 tickers a run, each retried at most every 90 days, actively traded names first | Automatic |
+| Split artifacts (seam quarantine, momentum anchors) | Every launch | Automatic |
+| Nasdaq earnings calendar | First launch of each calendar day (`Data → Auto-refresh Nasdaq calendar daily`). A sweep that failed is retried at the next launch instead of being marked done | Automatic |
+| Yahoo earnings dates | After the Nasdaq sweep: up to 150 out-of-date Yahoo-dated tickers a day | Automatic; a full fill is manual |
+| Earnings smart refresh (finviz + Zacks) | After the calendars, for tickers due a new quarter; asks first above 1,000 tickers | Automatic |
+| Finviz attributes, sector and industry | **Offered** at launch when the last refresh is 7+ days old | Asks; never starts on its own |
+| Estimate revisions | **Offered** weekly at launch | Asks; never starts on its own |
+| Deep OHLCV Refresh, Force OHLCV Refresh, Download Missing Tickers Only, Rebuild Tickers… | When you choose them | Manual |
+| Every Bulk / Gap / Spot earnings fill (finviz, Zacks, Finnhub) | When you choose them. **Finnhub never runs on its own** | Manual |
+| Bulk / Targeted Fill Earnings Dates, Bulk / Targeted Fill Sector Map, Gap Fill Finviz Attributes, Re-check Stale Skips, Reconcile | When you choose them | Manual |
+
+Run `Deep OHLCV Refresh` on a weekday evening, after the close: the newest
+bar is provisional during the session, and over a weekend the provider is
+still re-consolidating the week (see
+[the null-bar incident](#v611--null-bar-detection-and-deep-refresh-2026-08-29)).
+
+Finviz jobs share one request budget, so only one of them runs at a time (the
+attribute refresh or gap fill, the revisions refresh, a finviz earnings fill);
+starting a second says which one is running. On a first v9 run the attribute
+refresh covers every stock and fund with a finviz page (about 12,000 at
+about 4 s each, so well over half a day). It can be stopped at any point and
+started again: tickers already fetched are no longer due.
+
+
 ---
 
 ## Running a scan
 
-1. In the **indicator panel** (left), enable filters. Each row is a
-   three-state control:
+1. In the **filter pane** (left; see [The filter pane](#the-filter-pane-v900)),
+   switch rows on. Each row is a three-state control:
    - **Off** — not computed, no column.
    - **Filter** — computed; rows below the threshold are dropped.
    - **Display Only** — computed and shown but *not* filtered; cells render
@@ -393,6 +498,567 @@ verified complete by building zero funnel stages with every filter on),
 `run_scan(lookup=True)` (per-ticker outcomes), `MainWindow._run_lookup`, which
 shares `_scan_timeframes` / `_scan_params_list` with `_run_scan`.
 
+### The filter pane (v9.0.0)
+
+The left side of the window is the **filter pane**, top to bottom:
+
+- **Active filters**: one chip per live row, showing exactly the funnel's own
+  stage text ("HV Percentile ≤ 25"). Filter chips are filled blue, Display
+  Only chips are outlined in red. Click a chip to jump to its row; its **×**
+  switches the row off.
+- **Category pills**: Favorites, Trend, Gaps, Range / Volatility, Volume,
+  Relative Strength, Sector / Industry, Earnings Dates, Earnings, Quarter
+  Series, Revisions, Quality / Finviz and Options, each with its count of live
+  rows. One category shows at a time.
+- **The rows** of that category. Hover a row to see what it measures (and,
+  for a few, that its values are today's, not point-in-time). A row's **☆**
+  adds it to Favorites (shared by every preset, never saved in one).
+
+Both top bars fold to one line. The pane keeps its width as the window grows.
+The **Spec** button beside the presets opens *Run From Spec…* and *Save Run
+Spec…* (see [Command line](#command-line-automation-and-working-with-an-llm)).
+The pane is presentation only: every row exists from the start and holds its
+value whether or not its category is showing, so scans, presets and specs are
+unaffected by what is on screen.
+
+### Filter families added in v9.0.0
+
+All are off by default, three-state (Off / Filter / Display Only), with a
+header tooltip and cell tooltips that say what was measured. Unless marked,
+each is **point-in-time**: it reads only data known at the scan's End, so a
+backdated scan or a backtest sees what you would have seen that day.
+
+| Family | Category | What it measures |
+|---|---|---|
+| Range % (base width) | Range / Volatility | (High − Low) / Low of the last N bars |
+| Range Stair | Range / Volatility | Contracting ranges: short < mid < long, the short one under a maximum |
+| Position in Base | Range / Volatility | Where the close sits in the last N bars' range, 0–100 |
+| BBW Percentile | Range / Volatility | Bollinger width's percentile over a year (HV Percentile's definition) |
+| ADX | Trend | Wilder's ADX over a bounded span, so it doesn't depend on history depth |
+| RS Line near High | Relative Strength | The stock / benchmark ratio within X% of its N-day high (S&P, Nasdaq or the sector ETF) |
+| Up / Down Volume | Volume | Volume on up days over volume on down days, capped at 10 |
+| Earnings Reaction % | Earnings | The move over N sessions after the last report (or the worst / average of the last N); before-the-open reports count the report day |
+| EPS- and Revenue-Price Divergence (TTM) | Earnings | TTM growth minus the price change since the matching report |
+| SUE (EPS / Revenue) | Earnings | Standardized surprise, analyst or time-series |
+| EPS / Revenue Beats, N of last M | Earnings | Beats in the M newest fiscal quarters (a missing quarter is a miss) |
+| EPS / Sales Estimate Revision, FY / NQ | Revisions | Change in the analyst consensus over 30 / 60 / 90 days for the current fiscal year or next quarter |
+| Forward P/E Compression | Revisions | Forward P/E now over the same a year earlier |
+| FCF / Net Income Proxy | Quality / Finviz | Finviz P/E ÷ P/FCF. **Current values, not point-in-time** |
+| Sector, Industry | Sector / Industry | Keep only (or drop) the names you pick. **Not point-in-time** |
+
+Analyst estimates also show as display columns (Curr Est EPS / Rev and Q-k
+Est EPS / Rev inside the quarter blocks; hidden by default under Hide Q
+Columns).
+
+### Sector and industry (v9.0.0)
+
+Each stock's sector comes from three layers, the later winning:
+
+1. **The sector map** (`Bulk Fill Sector Map`): the app's long-standing
+   sector, read through its sector ETF onto finviz's 11 sector names.
+2. **finviz's own sector and industry** (about 145 industries), read from the
+   quote page the attribute sweep and the earnings fills already download.
+   Where finviz and the sector map disagree, **finviz wins** (in a 400-stock
+   sample they disagreed on 13.6% of the stocks finviz lists).
+3. **Your own override**: right-click a result row → *Set sector /
+   industry…*, or `Data → Sector / Industry Overrides…` (edit or remove, with
+   the scraped values beside yours). Overrides are saved in
+   `scanner_data/sector_overrides.csv` (`ticker,sector,industry`; you may edit
+   it by hand), apply to every preset, are never saved in one, and are never
+   touched by a fill. They apply from the next scan.
+
+An override sector can be one of the 11, a finviz industry name or your own
+text (a custom group such as "AI Infrastructure"). **RS vs Sector** compares a
+stock against its sector's SPDR ETF: a standard override sector moves that
+ETF, a custom one does not (RS keeps the scraped sector's ETF).
+
+The **Sector** and **Industry** rows (category *Sector / Industry*) take a
+list of names from a searchable picker: *Only these* or *All but these*, and
+*Keep stocks with none*. An empty list keeps every stock, so the row just
+shows its column. Your own group names appear in the picker.
+
+These are today's classifications. A backtest refuses them unless
+`allow_non_pit` is set, because a stock's sector a year ago may have differed.
+
+### Composite score (v9.0.0)
+
+Hard filters decide which stocks are eligible; the **score** ranks the ones
+that survived. Open it with **Score…** on the results bar.
+
+- **Factors**: any numeric result column, each Higher or Lower is better
+  (the family's own direction by default) with a weight.
+- **Method**: *Rank average* (each factor's percentile rank among the
+  survivors, averaged; a missing value scores 50) or *Z-sum* (capped z-scores;
+  a missing value scores 0).
+- **Min factors**: a row with fewer values gets no score (default: half the
+  active factors, rounded up).
+- **Keep top N** is a funnel stage: exactly N rows, ties at the cut broken by
+  the table's order.
+
+Rank and Score sit right after Ticker; a scored period is sorted by Rank. The
+Score cell's tooltip lists every factor's value and points. Each period of a
+multi-timeframe or Sequenced Run is scored on its own survivors. A ticker with
+no volume over the window is left out of scoring entirely (a flat price would
+otherwise read as the quietest stock on every volatility factor). **Apply** in
+the dialog re-scores what is on screen without re-scanning. The score is saved
+per preset; a preset from before v9.0.0 loads with scoring off.
+
+
+### Presets shipped with v9.0.0
+
+Two presets are added to `scanner_data/presets/` (a preset of the same name
+is never overwritten). Both look for **growing companies whose stock is
+quiet**: earnings and revenue growth that is still live, a report that beat
+expectations and was not sold, then price action that is contracting rather
+than extended. The same settings are in [docs/examples/](docs/examples/) as
+run specs for the command line.
+
+**Gates** (hard filters, both presets):
+
+| Row | Setting |
+|---|---|
+| Minimum Price | ≥ $10 |
+| Average Dollar Volume | ≥ $5M over 20 days |
+| Consecutive YoY EPS Growth | ≥ 3 quarters, YoY ≥ 0%, Backward Only (the streak must still be live) |
+| Consecutive YoY Rev Growth | ≥ 3 quarters, YoY ≥ 0%, Backward Only |
+| Days Since Last Earnings | ≥ 15 (the report has been digested) |
+| SUE — EPS | ≥ 1.5 (analyst method) |
+| Earnings Reaction % | Last report, 3 sessions, ≥ −5% |
+
+The breakout set that is on by default (the two SMAs, Trend Intensity,
+Distance from High, % Gain, ADR%) and Average Volume (shares) are switched
+off: these presets want what has *not* moved yet, and dollar volume already
+covers liquidity.
+
+**`v9 growth-quiet ranked`** (the intended default): eight factors in Display
+Only, ranked by the composite score (rank average, equal weights), keeping
+the **top 30**:
+
+| Factor | Better |
+|---|---|
+| HV Percentile (20 / 252) | Lower |
+| ATR Ratio (10 / 50) | Lower |
+| EPS-Price Divergence (TTM) | Higher |
+| EPS Estimate Revision — FY, 60 days | Higher |
+| Up / Down Volume (50) | Higher |
+| RS vs S&P 500 (126 days) | Higher |
+| Range Stair, short leg % (20) | Lower |
+| Position in Base (60) | Higher |
+
+**`v9 growth-quiet strict`**: the same gates, with the factors as hard
+filters (HV Percentile ≤ 25, ATR Ratio ≤ 0.75, divergence ≥ 25 points, FY EPS
+revision ≥ 3%, up / down volume ≥ 1.2, RS vs S&P ≥ 1.0); Range Stair and
+Position in Base stay Display Only; no score.
+
+**Why these numbers.** The growth floor is 0%: the company grew in each of
+the last three quarters against a year earlier. On a frozen copy of the data
+(prices to 2026-11-06) the gates leave 95 of 2,562 liquid stocks, so the ranked
+preset's top 30 is a real cut; a 10% floor left 38 and a 20% floor 14, too few
+to rank. The price and dollar-volume floors are the app's defaults. The strict
+preset is deliberately narrow: on that date it returned no stocks at all (ATR
+Ratio ≤ 0.75 alone left 30 of the 2,562), so expect empty days.
+
+**How the ranked preset backtested.** The ranked preset was run weekly from
+January 2024 to August 2026 (136 dates, 30 picks each; 1,673 picks counted
+after a 20-session cooldown) and compared with every liquid stock on the same
+dates (price ≥ $10, dollar volume ≥ $5M; about 2,200 a date). The config is
+[docs/examples/growth_quiet_study.json](docs/examples/growth_quiet_study.json);
+its strict-preset variant was not run for this release. Frozen data, prices to
+2026-11-06:
+
+| Over the next 20 sessions | Picks against the liquid market | After correcting for every test |
+|---|---|---|
+| Excess return over SPY | +0.89 points (trimmed +0.84) | Not significant (Holm p 0.20) |
+| A +20% move | 3.4 points less often (0.64×) | Significant: lower |
+| A close above the 60-session high | 28.5 points more often (1.84×) | Significant: higher |
+| Top fifth of the 30 minus the bottom fifth, excess return | +0.62 points | Not significant; random re-rankings of the same 30 did as well about half the time (p 0.49) |
+
+What that means:
+
+- The return edge is small, does not survive the correction for the 12 tests
+  run on these dates, and shrank every year: +1.4 points in 2024, +0.7 in
+  2025, +0.1 in 2026. Over 60 sessions there was none (−0.2 points).
+- Fewer +20% moves is what "quiet" selects for.
+- Most of the new-high lift comes from the score itself. Position in Base and
+  RS favour stocks already near their high: the picks sat a median 2.9% below
+  their 60-session high, the market 8.8%. Against market stocks the same
+  distance from their high on the same date, the picks made a new high
+  4.6 points more often (95% interval +1.7 to +7.3). That comparison was a
+  follow-up check, not one of the corrected tests.
+- The ranking inside the 30 does not sort returns (rank IC +0.01, interval
+  includes zero).
+
+Treat the ranked preset as a well-built watch list of growing, quiet stocks
+near their highs, not as a proven return edge.
+
+
+---
+
+## Command line, automation and working with an LLM
+
+Since v9.0.0 every scan the window can run can also run **without the
+window**, from a JSON *run spec*. The command line, the Python API and the
+window's Scans menu all read a spec through one resolver and run literally the
+same scan code, so a spec that works in one works in the others, with the same
+rows and values. This makes the scanner scriptable: scheduled scans, a
+regression check after a data refresh, or a model proposing screens that the
+tool validates and runs.
+
+The full schema, every setting and three worked examples are in
+[docs/run_spec.md](docs/run_spec.md); the backtest config is in
+[docs/backtest.md](docs/backtest.md). This section is the practical guide.
+
+### Where the command line lives
+
+| You have | Run | Data it reads |
+|---|---|---|
+| The release folder | `Trade_Scanner_CLI.exe` (a console program beside `Trade_Scanner_FH.exe`; both share `_internal\`) | `scanner_data\` beside the exes: the same store the app uses |
+| The source | `python -m trade_scanner_fh.cli` from the repository root | `trade_scanner_fh/scanner_data/`, or any folder you name in `TRADE_SCANNER_FH_DATA_DIR` |
+
+`TRADE_SCANNER_FH_DATA_DIR` works **only from source**. A packaged exe ignores it
+on purpose (a user-writable variable must not be able to redirect a packaged
+app's reads and writes), so the exes always use the folder they sit in. To try
+something against a **copy** of your data, run from source and point the
+variable at the copy.
+
+### The four commands
+
+| Command | What it does | Writes |
+|---|---|---|
+| `describe [--out FILE]` | Every filter family (key, label, section, modes, each setting's type, range and default, its output columns, whether it is point-in-time, its score direction), every output column, the spec's sections and the exit codes, as JSON. | Only `--out` |
+| `validate --spec FILE` | Resolves the spec exactly as a scan would (defaults, then a base preset, then the spec's own keys) and checks it against the registry. Prints the resolved settings, the periods it would scan and the newest date in the price cache. Scans nothing. | Nothing |
+| `scan --spec FILE [--out FILE] [--allow-writes] [--quiet]` | Runs the scan. Results go to `--out` (or the spec's `output.path`, else `<spec>_results.csv`) as `.csv`, `.xlsx` (a sheet per period), `.parquet` or `.json`; the run report goes to stdout and beside the results as `<results>.report.json`. | The results file and its report |
+| `backtest --config FILE [--out DIR] [--quiet]` | Runs a backtest: point-in-time scans at past dates, then what followed. See [Backtesting](#backtesting-v900). | Its output folder and the ledger beside it |
+
+`--version` prints the version. Progress goes to **stderr**; the JSON result
+goes to **stdout**, so a script can parse stdout and still show progress.
+
+**Exit codes** (also listed by `describe`):
+
+| Code | Meaning |
+|---|---|
+| 0 | Success, including a scan with zero passers |
+| 1 | An unexpected error, or the scan itself crashed |
+| 2 | The spec (or backtest config) is invalid: the JSON lists every problem |
+| 3 | The spec asks for writes (`refresh.revisions = "passers"`) without `--allow-writes` |
+| 4 | The store cannot serve the run: no universe, nothing cached, none of the typed tickers cached |
+
+### What a spec looks like
+
+The smallest useful spec names a saved preset and a window:
+
+```json
+{
+  "spec_version": 1,
+  "base": {"preset": "breakout 1d-6m"},
+  "window": {"timeframes": ["1M", "3M"], "end": "latest"},
+  "output": {"path": "breakouts.xlsx"}
+}
+```
+
+Without a `base`, every family starts at its built-in default (the app as it
+opens), and the spec switches families on or off by key:
+
+```json
+"indicators": {
+  "min_price":  {"mode": "filter", "floor": 10},
+  "hv_pct":     {"mode": "display", "lookback": 20, "window": 252, "max_pct": 25},
+  "sector":     {"mode": "filter", "sectors": ["Technology", "Healthcare"]}
+}
+```
+
+`mode` is always `off`, `filter` (drop rows that fail) or `display` (compute
+and flag, drop nothing). Set `universe.tickers` and the spec becomes a
+**lookup** over those tickers. A `score` section turns on the composite score
+and `keep_top_n`. The two presets shipped with v9.0.0 are also in
+[docs/examples/](docs/examples/) as specs.
+
+**Specs are strict.** An unknown key, a value out of range or a setting the
+family does not have is an error that names the key, lists what is valid with
+its type, range and default, and suggests the nearest spelling:
+
+```text
+indicators.hv_pct.max: unknown setting (did you mean "max_pct"?) — hv_pct takes:
+mode (off|filter|display); lookback (whole number 2..504, default 20); …
+```
+
+### The run report
+
+`scan` prints one JSON object (also saved as `<results>.report.json`):
+
+| Key | What it holds |
+|---|---|
+| `ok`, `exit_code` | The outcome |
+| `store` | `data_dir`, `newest_ohlcv_date`, `cached_symbols`, `scanned_symbols` |
+| `resolved` | The settings that ran, as a spec: re-running it reproduces the scan |
+| `periods` | Per period: its dates, row count, **the funnel** (each stage with the rows before and after it), notes, errors, elapsed time |
+| `warnings`, `notes`, `errors` | What the resolver or the scan reported |
+| `non_point_in_time` | Live families whose values are today's, not as of the scan's End (finviz attributes, sector / industry) |
+| `lookup` | For a lookup: per ticker and period, passed, failed (on which stage), or not cached |
+
+The funnel is the most useful part for iterating: it says exactly which gate
+removed how many tickers.
+
+### Read-only by default
+
+A scan never writes the store. It does not download prices or earnings, does
+not run the app's start-up passes, and keeps no scan history. Results can
+never be written inside the data folder. The single exception is
+`refresh.revisions = "passers"` (refresh the estimate revisions of the
+tickers that pass before scoring them), which fetches from finviz and writes
+`estimate_revisions/`. It needs `--allow-writes`; without it the run stops
+with exit code 3 before scanning.
+
+Reading the store while the app is open is safe: every write the app makes is
+atomic, so a scan sees a file before or after a write, never half of one. Do
+**not** run an `--allow-writes` refresh while the app is open: the app's
+write lock serialises writers inside the app's own process, and the guard
+that stops a second copy of the app opening the same folder is taken by the
+app only, so the command line does not see it.
+
+### Keeping the data fresh for unattended runs
+
+The command line reads whatever the store holds. **It does not update prices,
+earnings or attributes**; that is the app's launch-time update (see
+[What runs automatically](#what-runs-automatically-and-what-you-start)). For
+scheduled runs:
+
+1. Launch the app after the close, or leave the in-app scheduler
+   (`Scans → Schedule…`) to do the whole job inside the app.
+2. Let the launch update finish (the OHLCV label turns green, and the
+   earnings bars complete).
+3. Then run the command-line job, and have it **check freshness first**:
+   `validate` reports `newest_ohlcv_date`.
+
+A PowerShell job that refuses to scan a stale store, keeps dated results and
+fails loudly:
+
+```powershell
+# run_daily_scan.ps1
+$app  = "C:\Apps\Trade_Scanner_FH"                 # the unzipped release folder
+$spec = "C:\Scans\growth_quiet_ranked.json"
+$out  = "C:\Scans\results\{0:yyyy-MM-dd}" -f (Get-Date)
+New-Item -ItemType Directory -Force $out | Out-Null
+
+$v = & "$app\Trade_Scanner_CLI.exe" validate --spec $spec | Out-String | ConvertFrom-Json
+if (-not $v.ok) { exit $v.exit_code }                         # 2: the spec is wrong
+if ([datetime]$v.newest_ohlcv_date -lt (Get-Date).Date.AddDays(-4)) {
+    Write-Error "price cache is stale ($($v.newest_ohlcv_date))"; exit 10
+}
+
+& "$app\Trade_Scanner_CLI.exe" scan --spec $spec --out "$out\results.csv" --quiet |
+    Out-File -Encoding utf8 "$out\report.json"
+exit $LASTEXITCODE
+```
+
+Register it with Task Scheduler (weekdays, after the app's daily update):
+
+```powershell
+schtasks /Create /TN "Scanner daily" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 18:30 `
+  /TR "powershell -NoProfile -ExecutionPolicy Bypass -File C:\Scans\run_daily_scan.ps1"
+```
+
+Pin `"end"` to a date instead of `"latest"` when you want a run that never
+changes (an audit, or a regression check).
+
+### Working with an LLM
+
+The command line was designed so a language model can work with the scanner
+safely: everything it needs to know is machine-readable, every mistake comes
+back as a precise error, and nothing it runs can change your data.
+
+**Give it the contract.** `Trade_Scanner_CLI describe --out describe.json`
+produces the complete schema of what can be asked for: 166 families with
+every setting's type, range and default, and every output column. Hand the
+model that file plus [docs/run_spec.md](docs/run_spec.md) (and
+[docs/backtest.md](docs/backtest.md) if it will backtest). It needs nothing
+else, and it should not be asked to read the source to find setting names.
+
+**The loop.**
+
+1. The model writes a spec.
+2. Run `validate`. Exit 2 means the JSON lists every problem with the valid
+   alternatives; the model fixes the spec and validates again. Exit 0 shows
+   the resolved settings and the periods, so the model can confirm the scan
+   is the one it meant.
+3. Run `scan` and give the model the report. The funnel says which gate
+   removed how many tickers, so "too few results" becomes "the SUE gate
+   removed 1,840 of 1,906; loosen it or drop it", not guesswork.
+4. Repeat. Keep each spec the model produces: `resolved` in the report
+   reproduces the exact scan later.
+5. When a screen looks promising, test it with `backtest` before trusting it
+   (below).
+
+**Ask for evidence, not stories.** A backtest runs the spec at past dates,
+point-in-time, and compares what its signals did with what the same day's
+base pool did. Its **Scorecard** corrects every p-value for the number of
+tests (Holm and Romano–Wolf), and a **ledger** (`backtest_ledger.json` beside
+the output folder) remembers every test ever run on overlapping dates. That
+matters most with a model in the loop: twenty variants tried in an afternoon
+is twenty tests, and the correction counts all of them, even across
+sessions. Good practice to put in the prompt:
+
+- Declare the primary metrics before the first backtest
+  (`statistics.primary`), and do not change them after seeing results.
+- Keep a held-back period (`statistics.holdout`) and look at it once, at the
+  end.
+- Compare against the multi-seed placebo band (`statistics.placebo_seeds`).
+- Report every variant tried, not just the best one.
+- Treat "significant" as a reason to watch a screen, not to size a position.
+
+**Guardrails.**
+
+- Run an agent from source against a **copy** of the store
+  (`TRADE_SCANNER_FH_DATA_DIR`). The command line is read-only anyway, but a
+  copy keeps the original out of reach.
+- Never pass `--allow-writes` to an agent's runs.
+- The model never needs the app's credentials (cookies, the SEC contact
+  email, the Finnhub key): scanning and backtesting read only the stores.
+  Don't paste any of them into a prompt.
+- Results files are refused inside the data folder, so an agent cannot
+  overwrite the store by naming an output path.
+
+**A starting prompt**:
+
+> You are helping me design stock screens for Trade Scanner FH. The tool is
+> `Trade_Scanner_CLI.exe`. Use only families, settings and columns listed in
+> `describe.json`; the spec format is in `run_spec.md`. For every change:
+> write the spec, run `validate`, fix every error, then run `scan` and read
+> the funnel. Keep each spec in its own file. Before any backtest, state the
+> primary metrics and keep a held-back period. Report every variant you tried.
+
+### Testing with the command line
+
+- **Regression checks.** Pin `end` to a date and keep the results. Re-run the
+  same spec after a code or data change and compare the two files. For the
+  same store and code the output is deterministic, row for row.
+- **Data checks.** A lookup spec over a handful of tickers with
+  `lookup_display_only: true` shows every value for those tickers, failures
+  flagged, plus why any ticker is missing.
+- **From Python.** `from trade_scanner_fh import run_spec`;
+  `run_spec("spec.json")` (or a dict) returns the per-period DataFrames and
+  the report. It raises `SpecError` (`.errors` lists every problem),
+  `WritesRefused` or `StoreError`, all importable from
+  `trade_scanner_fh.runspec`, and writes files only when the spec's
+  `output.path` or `out_path=` names one.
+- **The developer suite.** `python -m pytest trade_scanner_fh/tests -q` (see
+  [Testing](#testing)). `trade_scanner_fh/tests/_golden_master.py` captures every
+  preset × window over a frozen store and compares two captures cell by cell;
+  it is how every v9 phase proved it changed nothing it shouldn't have.
+
+---
+
+## Backtesting (v9.0.0)
+
+`Trade_Scanner_CLI backtest --config study.json` answers one question: **did a
+screen's signals do better than its own base pool would have?** For each
+as-of date it runs the normal scan with End set to that date, exactly as the
+app would have that day (point-in-time: nothing after the date is read), keeps
+the passers with their values and Score, and only then, in a separate step
+that is the only code allowed to look past the date, measures what followed.
+The full reference is [docs/backtest.md](docs/backtest.md).
+
+**A study** is a list of *variants* (each a run spec, inline or a file) over a
+range of dates (weekly by default), compared on:
+
+- forward return, excess return over a benchmark (SPY), run-up and drawdown
+  at each horizon (20 and 60 sessions by default);
+- two breakout events: a new high above the 60-session base, and a +20% move,
+  each within 20 sessions;
+- a **base rate** per date: the same spec with only the hard gates on (price,
+  volume, dollar volume), or another variant; *lift* is signal minus that
+  day's base;
+- a **placebo** (random score) and quintiles by Rank for ranked screens.
+
+A repeat signal within the cooldown (20 sessions) counts once. Scans are
+cached per variant and date (keyed by the spec, the store's fingerprint and
+the scan code), so a stopped study resumes and a re-run is fast.
+
+**The Scorecard** (first sheet of `summary.xlsx`, and in `summary.md`) tests
+each variant against its base on your declared **primary metrics** (default:
+the first horizon's excess return, the +N% move rate and the new-high rate):
+
+| Column | Meaning |
+|---|---|
+| Effect [95%] | Mean lift (or the rate difference) with its interval |
+| Trimmed [95%] | Lift on 5%-per-tail trimmed means, signals and base trimmed alike |
+| Chance beats base / ratio [95%] | Probability of superiority (how often a signal beat a same-day base stock); for a rate, the relative rate |
+| Median shift | Hodges–Lehmann, within dates |
+| p | From a block bootstrap that resamples whole runs of dates (outcome windows overlap) |
+| Holm p, RW p | p corrected for every test in this study **and every earlier ledger test on overlapping dates** (Holm), and Romano–Wolf's step-down within the study |
+| Smallest detectable | The minimum detectable effect at the corrected level |
+| Result | "significant: higher / lower" only when **both** corrections clear 0.05 |
+
+`backtest_ledger.json`, beside the output folder, remembers every test ever
+run (keyed by what was tested, not by the variant's name), so trying twenty
+variants is counted as twenty tests, across sessions.
+
+Optional (`statistics` section): a held-back period, a multi-seed placebo
+band, edge ratio, stability by year and market regime, rank IC, and
+**parameter sweeps** (`sweep` on a variant: every combination of the listed
+settings, up to 50 variants, all counted by the correction).
+
+**Limits** (printed at the top of every report): no trades, costs or position
+sizing; prices are split-adjusted (a price gate on an old date sees today's
+adjusted price); only stocks in today's universe (survivorship); estimate
+revisions start in July 2023; families that are not point-in-time (finviz
+attributes, sector / industry) are refused unless `allow_non_pit` is set.
+
+---
+
+## Known limits and future work
+
+**Data.**
+
+- **No headless data update.** The command line scans the store as it is; prices,
+  earnings and attributes are refreshed only by the app's launch chain and its
+  menus.
+- **History depth.** Five years of daily bars by default (`Settings →
+  Advanced…`); estimate revisions only from July 2023 (finviz's history).
+- **Survivorship.** The universe is today's listed stocks; delisted tickers are
+  not in it.
+- **Split-adjusted prices.** Yahoo's history is adjusted back from today, so
+  an old bar of a serial reverse-splitter can read in the billions (BINI's
+  nine reverse splits since 2023 put its 2021 closes near $4 quadrillion).
+  These are correct adjusted values, but a backdated price gate sees them, not
+  the price that traded.
+- **Bad source data.** A few OTC tickers are served as garbage by Yahoo
+  (PADEF: flat runs of values up to ±10³², negative prices, no volume).
+  Rebuilding does not help; add such a ticker to the blacklist. It prints an
+  "overflow encountered in cast" warning during scans but can never pass the
+  price and volume gates.
+- **Finviz attributes and sector / industry are current values.** No history
+  is kept, so they are not point-in-time.
+
+**Tabled for a later release** (owner, 2026-12-02):
+
+1. **A portfolio layer for backtests**: a cap on concurrent positions,
+   risk-based sizing from the stop distance, signal priority by Score, an
+   equity curve, CAGR, maximum drawdown and exposure.
+2. **Deeper and truer data for backtests**: more than five years of bars (a
+   history-depth change plus a refetch), as-traded prices for the price-level
+   gates (approximated: about 2,400 reverse splits in 11% of tickers over five
+   years, and Yahoo's split ratio could not be confirmed for about 1 event in
+   6), and a survivorship-free universe (needs a data source that keeps
+   delisted tickers, usually paid).
+
+**Recorded for 9.1.**
+
+- A real fundamentals source for operating cash flow ÷ net income and gross
+  margin change year over year (the FCF / Net Income proxy reads finviz's
+  ratios), and a review of the proxy.
+- Anything the first backtest studies suggest about thresholds or weights.
+
+**In the backlog.**
+
+- About 37 earnings rows whose fiscal period ends after their report date
+  (mostly Finnhub, an off-by-one fiscal year). Fixing them changes the stored
+  data, so it waits for its own release.
+- A test of whether estimate revisions can be put on a common split basis, so
+  the per-share split guard need not look past a backdated End.
+- Candidate: a command-line data update, so a fully unattended pipeline need
+  not open the app.
+
 ---
 
 ## Troubleshooting
@@ -412,6 +1078,11 @@ shares `_scan_timeframes` / `_scan_params_list` with `_run_scan`.
 | Prices look wrong (e.g. post-split) | `Data → Rebuild Tickers…` for the affected symbols. |
 | A saved preset reports as unreadable | Check the file's ACL, not its contents — see the v5.5.0 note in the [Changelog](#changelog). |
 | Need to re-pull the universe now | `Data → Force Universe Refresh` (ignores the 7-day staleness guard). |
+| `Trade_Scanner_CLI` exits with code 2 | The spec is invalid; the JSON lists every problem with the valid choices. Run `validate --spec` until it exits 0. |
+| `Trade_Scanner_CLI` exits with code 4 | The store cannot serve the run: no `universe.csv`, nothing cached, or none of a lookup's tickers cached. Check `store.data_dir` in the output. From source, `TRADE_SCANNER_FH_DATA_DIR` must point at a `scanner_data` folder. |
+| `RuntimeWarning: overflow encountered in cast` during a scan | One ticker's prices are garbage at the source (PADEF is the known one). Harmless: its Price Z is N/A and it cannot pass the price / volume gates. Add it to the blacklist to silence it. |
+| RS vs Sector changed for some stocks after upgrading | Expected: finviz's sector now wins over the sector map, and RS follows the sector's ETF. Set an override (right-click → Set sector / industry…) to choose your own. |
+| Industry is blank for most stocks | Run `Data → Refresh Finviz Attributes…` once (or accept the launch offer): it fetches every ticker with no sector / industry yet. |
 
 Per-session logs land in `scanner_data/logs/` (`scan_*`, `ohlcv_*`,
 `universe_*`, `bridge_*`) — check those first.
@@ -746,7 +1417,8 @@ the report never blocks the save. Tests in
 
 ## Module-by-module map
 
-Line counts and entry points as of 2026-08-16 (v6.0.0).
+Line counts and entry points as of 2026-08-16 (v6.0.0). Modules added in
+v9.0.0 are in the [v9 module map](#v9-module-map).
 The package is **110 Python files** including tests (23 top-level
 modules, 12 `gui/` modules, 1 `tools/` helper, 74 files under `tests/`).
 
@@ -884,9 +1556,10 @@ A user-initiated scan flows like this:
 
 ## Key data structures
 
-### `ScanParams` (scanner.py:107 ff.)
+### `ScanParams` (`scanner.ScanParams`)
 
-A `@dataclass` with EVERY tunable for the funnel. ~147 fields organized as follows:
+A `@dataclass` with EVERY tunable for the funnel. Since v9.0.0 its fields are
+generated from the filter registry (390 at v9.0.0); the shape below is unchanged:
 
 ```python
 @dataclass
@@ -1009,11 +1682,12 @@ slightly differently than before.
 | `_earnings_aligned_dates` | Iff any non-earnings indicator date matches an earnings date | hidden — drives match-color in widget |
 | `_display_only_fails` | Iff any display-only filter has fail flags for this row | hidden — drives red-on-fail in widget |
 
-### `RESULT_COLUMNS` (widgets.py:1136 ff.)
+### `RESULT_COLUMNS` (`gui/widgets.py`)
 
-A list of `(header_label, dataframe_key, formatter_fn)` tuples. The display-side mapping. The widget's `_build_dynamic_columns` filters this list to only include columns whose `dataframe_key` is in `_ALWAYS_VISIBLE_KEYS` or appears in the result frame's columns. Then dynamic Q-i blocks are appended based on the **maximum populated quarter count** in the frame (the `_max_present(suffix)` helper), NOT the maximum streak length. This decoupling is what lets post-streak earnings cells remain eligible for match-coloring.
+A list of `(header_label, dataframe_key, formatter_fn)` tuples, generated
+from the registry's `Column` declarations since v9.0.0. The display-side mapping. The widget's `_build_dynamic_columns` filters this list to only include columns whose `dataframe_key` is in `_ALWAYS_VISIBLE_KEYS` or appears in the result frame's columns. Then dynamic Q-i blocks are appended based on the **maximum populated quarter count** in the frame (the `_max_present(suffix)` helper), NOT the maximum streak length. This decoupling is what lets post-streak earnings cells remain eligible for match-coloring.
 
-### `earnings_history.parquet` schema (earnings_history.py)
+### `earnings_history.parquet` schema (`earnings_history/schema.py`)
 
 ```text
 ticker             string
@@ -1923,124 +2597,113 @@ availability check), `gui/color_rules_dialog.py` (editor, favorites menu,
 
 ## Adding a new indicator
 
-Nine steps. Concrete example: adding "Volume-Weighted Average Price (VWAP) distance %". (The 2026-06 RVOL indicator followed exactly this recipe — see `tests/test_rvol_atr_stop.py` for the resulting test shape.)
+Since v9.0.0 a filter family is **one declaration** in the filter registry
+(`filters/`). Before that, one filter was wired by hand in about eight places
+(ScanParams fields, the compute loop, the funnel stage, the Display Only flag,
+the panel row, `build_scan_params`, the result column, the header tooltip), and
+forgetting one of them was the classic bug. Now those are all generated from
+the declaration, along with the run spec's validation, `describe`, the
+backtest's point-in-time check and preset loading.
 
-### Step 1: Add the pure indicator function (`indicators.py`)
+Concrete example: "VWAP distance %".
+
+### Step 1: The pure function (`indicators.py`)
 
 ```python
 def vwap_distance_pct(df: pd.DataFrame, *, lookback: int = 20) -> float:
-    """
-    VWAP distance % = (close - VWAP) / VWAP * 100 over the last `lookback` bars.
-    Positive = price above VWAP, negative = below.
-    """
+    """(close - VWAP) / VWAP * 100 over the last `lookback` bars; NaN when
+    there are too few bars or no volume."""
     if len(df) < lookback or "Volume" not in df.columns:
         return np.nan
     tail = df.iloc[-lookback:]
-    close = tail["Close"].iloc[-1]
     typical = (tail["High"] + tail["Low"] + tail["Close"]) / 3.0
-    vol = tail["Volume"]
-    vwap = (typical * vol).sum() / vol.sum() if vol.sum() > 0 else np.nan
-    if not np.isfinite(vwap) or vwap == 0:
+    vol = tail["Volume"].astype("float64")
+    if vol.sum() <= 0:
         return np.nan
-    return (close - vwap) / vwap * 100.0
+    vwap = float((typical * vol).sum() / vol.sum())
+    return (float(tail["Close"].iloc[-1]) - vwap) / vwap * 100.0
 ```
 
-Keep the function pure: takes a DataFrame slice, returns a scalar (or tuple if it also produces a date — see `max_positive_gap` for the pattern).
+Keep it pure: a DataFrame slice in, a scalar out.
 
-### Step 2: Add `ScanParams` fields (`scanner.py:107 ff.`)
+### Step 2: The declaration (`filters/volume.py`, appended to `SPECS`)
 
 ```python
-# In the appropriate section (Trend / Momentum / Volume / etc.):
-vwap_dist_enabled: bool = False
-vwap_dist_display_only: bool = False
-vwap_dist_lookback: int = 20
-vwap_dist_min: float = 0.0     # default: anything above VWAP
+VWAP_DIST = FilterSpec(
+    key="vwap_dist", prefix="vwap_dist", label="VWAP Distance %",
+    section=SECTION, group=GROUP,            # the module's panel category
+    params=(
+        Param("lookback", "Days", "int", 20, field="vwap_dist_lookback", read=int,
+              min=2, max=200),
+        Param("min_pct", "Min %", "float", 0.0, field="vwap_dist_min",
+              min=-100.0, max=100.0, step=0.5),
+    ),
+    columns=(Column(
+        "vwap_dist_pct", "VWAP Dist %", lambda x: f"{x:+.2f}%",
+        tooltip="VWAP Distance: the close's distance above (+) or below (-) the "
+                "volume-weighted average price of the last N sessions, in %."),),
+    checks=(Check("vwap_dist_pct", "ge",
+                  lambda p: f"VWAP Dist ({p.vwap_dist_lookback}d) >= {p.vwap_dist_min:g}%",
+                  lo="vwap_dist_min", missing="fail", numeric=True),),
+    compute=lambda ctx: ctx.row.__setitem__(
+        "vwap_dist_pct", indicators.vwap_distance_pct(
+            ctx.full, lookback=ctx.params.vwap_dist_lookback)),
+    needs=frozenset({NEEDS_FULL}),
+    trailing=lambda p: p.vwap_dist_lookback + 1,
+    score=HIGHER,
+)
 ```
 
-### Step 3: Wire computation into `_compute_ticker` (`scanner.py:487 ff.`)
+What each part does:
 
-```python
-if params.vwap_dist_enabled or params.vwap_dist_display_only:
-    row["vwap_dist_pct"] = indicators.vwap_distance_pct(
-        window, lookback=params.vwap_dist_lookback,
-    )
-```
+| Part | Generates |
+|---|---|
+| `key`, `prefix` | The panel / preset / spec key, and the ScanParams fields `vwap_dist_enabled`, `vwap_dist_display_only` |
+| `params` | One ScanParams field and one panel control each, with type, range, step and default; the spec validator's error text |
+| `columns` | The result column, its format and its **header tooltip** (also the row's hover help). New families must have one |
+| `checks` | **Both** the funnel stage and the Display Only red flag, from one object, so they cannot disagree. `ge` / `le` / ranges; `missing="fail"` makes N/A fail (the safe default for new families) |
+| `compute` | The per-ticker step. `ctx` holds the bars (`window`, `full`), `params`, `end_ts`, `row` (write your columns here) and the lookups your `needs` ask for |
+| `needs` | What data the scan must load (`NEEDS_FULL`, `NEEDS_BENCHMARKS`, `NEEDS_HISTORY`, `NEEDS_REVISIONS`…) |
+| `trailing` | Bars the family reads before the window, counted **only when it is live** (it sets how far back the split-seam quarantine looks) |
+| `score` | The default direction when the column is a score factor |
+| `point_in_time` | Leave `True` only if the family reads nothing after the scan's End. Set `False` for current values (snapshots, classifications); the backtest then refuses it unless `allow_non_pit` |
 
-Use the `enabled OR display_only` gate — without it, display-only mode wouldn't compute the value.
+A family whose work only makes sense on survivors (expensive per-ticker
+reads) can be computed late, after the cheap stages: see
+`registry.LATE_COMPUTE` and the revisions families.
 
-### Step 4: Wire filter stage into `_build_filter_stages` (`scanner.py:1159 ff.`)
+### Step 3: Tests
 
-```python
-if params.vwap_dist_enabled and not params.vwap_dist_display_only:
-    stages.append((
-        f"VWAP Dist >= {params.vwap_dist_min:.1f}%",
-        lambda df, p=params: df["vwap_dist_pct"] >= p.vwap_dist_min,
-    ))
-```
+- Test the function against **hand computations**, not frozen constants.
+- Test the family end to end (filter, Display Only, missing data) with the
+  `fake_scan_cache` fixture.
+- Run the guard tests: `test_filter_registry.py` (drift guard, the
+  funnel-equals-flag property test, the point-in-time invariant) and the
+  inventories that list every family on purpose (`test_display_only.py`,
+  `test_v10_filter_pane.py`, the tooltip set in
+  `test_v820_q1_dates_tooltips_reconcile.py`). Update the inventories
+  deliberately.
+- Mutation-check: break each rule and confirm a test fails.
+- A new **module** also goes into `registry._GROUP_MODULES` and the
+  `hiddenimports` of `Trade_Scanner_FH.spec` (a guard test checks the build list).
 
-Use `enabled AND NOT display_only` — display-only must skip the filter.
+### Step 4: Prove nothing else moved
 
-### Step 5: Add red-on-fail support (`scanner.py:_compute_display_only_fails`)
-
-```python
-_flag_min("vwap_dist", "vwap_dist_pct", "vwap_dist_min")
-```
-
-Use `_flag_min` for `>=` filters, `_flag_max` for `<=` filters. For range filters or NaN-include policies, write a custom block (see the `atr` and `days_since_er` blocks in scanner.py for examples).
-
-### Step 6: Add the GUI row (`gui/widgets.py:IndicatorPanel`)
-
-```python
-self._add("vwap_dist", "VWAP Distance (%)", [
-    {"name": "lookback", "label": "Days", "type": "int",
-     "default": 20, "min": 1, "max": 200},
-    {"name": "min_pct", "label": "Min %", "type": "float",
-     "default": 0.0, "min": -100.0, "max": 100.0, "step": 0.5},
-])
-```
-
-### Step 7: Add the result column (`gui/widgets.py:RESULT_COLUMNS`)
-
-```python
-("VWAP Dist %", "vwap_dist_pct", lambda x: f"{x:+.2f}%"),
-```
-
-### Step 8: Wire `build_scan_params` (`gui/widgets.py:IndicatorPanel.build_scan_params`)
-
-```python
-vwap_dist_enabled=r["vwap_dist"].is_enabled(),
-vwap_dist_display_only=r["vwap_dist"].is_display_only(),
-vwap_dist_lookback=r["vwap_dist"].value("lookback"),
-vwap_dist_min=r["vwap_dist"].value("min_pct"),
-```
-
-### Step 9: Add a test
-
-```python
-# tests/test_indicators.py
-def test_vwap_distance_pct():
-    df = pd.DataFrame({
-        "Open": [100, 101, 102, 103],
-        "High": [101, 102, 103, 104],
-        "Low":  [99, 100, 101, 102],
-        "Close":[100, 101, 102, 103],
-        "Volume":[1000, 1000, 1000, 1000],
-    }, index=pd.date_range("2024-01-01", periods=4))
-    result = indicators.vwap_distance_pct(df, lookback=4)
-    assert isinstance(result, float)
-    # close=103, typicals avg=101.5, equal-weight vwap≈101.5 → +1.48%
-    assert result == pytest.approx(1.48, abs=0.01)
-```
+New families are off by default and absent from older presets, so every saved
+preset must select exactly the same tickers. `tests/_golden_master.py` captures
+every preset × window on a frozen store copy and compares two captures cell by
+cell.
 
 ---
 
 ## Adding or modifying a filter
 
-A "filter" without a new indicator (e.g., re-defining the threshold semantics of an existing indicator):
-
-1. Edit the `_build_filter_stages` block at `scanner.py:1159 ff.`. Update the lambda to reflect the new comparison.
-2. Update the corresponding `_flag_min` / `_flag_max` call in `_compute_display_only_fails` so the red-on-fail logic mirrors the new filter logic. **THIS IS A COMMON FOOT-GUN**: forgetting to update both means display-only mode shows misleading red coloring.
-3. Add a regression test that uses the new threshold semantics.
+Change the family's `Check` (its comparison, bounds or missing-data policy):
+the funnel stage and the Display Only flag change together. A handful of
+v8.2.0 families do not fit a declarative shape and use explicit hooks
+(`stage_hook`, `flag_hook`); for those, update **both** hooks, which is the
+old foot-gun that survives only there. Add a regression test with the new
+semantics and run the golden master: every changed cell must be one you meant.
 
 ---
 
@@ -2573,7 +3236,7 @@ Cross-thread coordination uses Qt signals (queued connections) for one-way flow 
 
 Two independent omission toggles, each scoping at a different layer.
 Default off on first launch; checkbox state round-trips through saved
-presets (v6 preset schema — see [Preset format](#preset-format-v6))
+presets (v6 preset schema — see [Preset format](#preset-format-v8))
 so a user can capture their preferred session-filter posture per
 preset. The accumulated `_session_seen` set itself is NOT preset-saved
 — only the toggle state; the seen set always starts empty on launch.
@@ -3118,13 +3781,13 @@ Note that `FAIL_NOT_FOUND` tickers are ALREADY auto-added to the skip list by `_
 
 Tested in `tests/test_audit_gui_fixes.py`: `test_send_misses_to_skip_list_*` (6 tests covering dedup, normalization, idempotence, empty/blank handling, and rollback on save failure).
 
-### Preset format (v7)
+### Preset format (v8)
 
-JSON files at `scanner_data/presets/{name}.json`. `PRESET_SCHEMA_VERSION = 7`. v7 fields:
+JSON files at `scanner_data/presets/{name}.json`. `PRESET_SCHEMA_VERSION = 8` (in `panel_state.py` since v9.0.0). v8 fields:
 
 ```json
 {
-  "_preset_version": 6,
+  "_preset_version": 8,
   "indicators": { "<row_key>": {"enabled": bool, "display_only": bool, ...params}, ... },
   "start_date": "YYYY-MM-DD",
   "end_date": "YYYY-MM-DD",
@@ -3146,12 +3809,31 @@ JSON files at `scanner_data/presets/{name}.json`. `PRESET_SCHEMA_VERSION = 7`. v
   "column_hidden": [str, ...],
   "row_hidden": [str, ...],
   "hidden_earnings_col_types": [str, ...],
+  "shown_default_earnings_col_types": [str, ...],
   "hidden_fv_col_types": [str, ...],
   "color_rules": {"version": 1, "rules": [ ... ]},
   "omit_previously_scanned": bool,
-  "omit_earlier_period_hits": bool
+  "omit_earlier_period_hits": bool,
+  "refresh_revisions_passers": bool,
+  "score_config": {"enabled": bool, "method": "rank_avg" | "z_sum", "winsor": float,
+                   "min_factors": int | null, "keep_top_n": int,
+                   "factors": [{"column": str, "direction": "higher" | "lower",
+                                "weight": float, "enabled": bool}, ...]}
 }
 ```
+
+**v8 changes (v9.0.0, replaced v7):**
+
+- **Added** `score_config` (the composite score) and `refresh_revisions_passers`
+  (the session bar's *Refresh revisions for passers*). A preset without
+  `score_config` loads with scoring off; without `refresh_revisions_passers`,
+  that box is off.
+- Every v9 filter family is a new key inside `indicators`. An older preset
+  does not mention them, so it loads them off.
+- The Sector and Industry rows save their names as JSON lists (`sectors`,
+  `industries`). Sector / industry overrides are global and never saved in a
+  preset.
+- v8.2.0 opens a v8 preset with a log note that some fields may be ignored.
 
 **v7 changes (v8.0.0, replaced v6):**
 
@@ -3347,7 +4029,6 @@ never touched by a rebuild.
 | `zacks_blacklist.txt` | `TICKER<TAB>ADDED_ON<TAB>REASON` | Auto + user | Zacks-specific skip list (auto-added on FAIL_NOT_FOUND) |
 | `finnhub_blacklist.txt` | `TICKER<TAB>ADDED_ON<TAB>REASON` | Auto + user | Finnhub-specific skip list (auto-added on empty `/stock/earnings` response — typically ETFs) |
 | `finviz_blacklist.txt` | `TICKER<TAB>ADDED_ON<TAB>REASON` | Auto + user | Finviz-specific skip list (auto-added on definitive FAIL_EMPTY — uncovered tickers) |
-
 | `sec_contact.txt` | text | User (Settings → Set SEC Contact Email…) | Contact email SEC EDGAR requires in the request User-Agent for the universe download. Absent → SEC source skipped. Also settable via the `SEC_CONTACT_EMAIL` env var. |
 | `user_config.json` | JSON | Settings → Advanced… (`config.save_user_config`) | User overrides for `OHLCV_HISTORY_YEARS`, `EARNINGS_HISTORY_YEARS`, `REFERENCE_TICKERS`, `PREFETCH_OHLCV_AT_LAUNCH`. Clamped on load; corrupt file degrades to defaults. Gitignored with the rest of `scanner_data/` |
 | `presets/{name}.json` | JSON | User | Saved indicator + scan-window configs |
@@ -3357,6 +4038,15 @@ never touched by a rebuild.
 | `logs/*.log` | text | LogPanel | Per-session diagnostic logs (`scan_*`, `ohlcv_*`, `universe_*`, `bridge_*`). Rotated at `LOG_MAX_BYTES` (5 MB, 2 backups) and pruned past `LOG_RETENTION_DAYS` (30) at launch — nothing bounded these before v5.4.0 |
 | `failed_tickers.log` | text | `ticker_universe` | Tickers dropped during yfinance universe validation |
 | `ftp_raw/` | text | NASDAQ FTP (when SAVE_FTP_RAW=True) | Raw downloads for debugging |
+| `estimate_revisions/{TICKER}.parquet` | DataFrame | finviz `ty=ea` page (`earningsRevisionsData`): every finviz earnings fetch, Refresh Estimate Revisions…, the passer pre-pass | **v9.0.0.** Analyst-consensus history per (fiscal period, estimate type, date): analyst count, up / down revisions, mean / high / low, price, `fetched_at`. Merge, never replace: a fetch supersedes only the span of each series it carries; an unreadable file is moved aside |
+| `sector_industry.parquet` | DataFrame | finviz quote-page header (attribute sweep, earnings fills, revisions sweep) | **v9.0.0.** `symbol, sector, industry, fetched_at`; newest wins; a row with neither is a "checked, none listed" marker (funds) that never erases known values |
+| `sector_overrides.csv` | CSV | You (right-click → Set sector / industry…, Data → Sector / Industry Overrides…, or by hand) | **v9.0.0.** `ticker,sector,industry` (blank = keep the scraped value; `#` comments allowed). Wins over every scraped value; global, never in a preset, never written by a fill |
+| `filter_favorites.json` | JSON | The ☆ on a filter row | **v9.0.0.** Favorite row keys, shared by every preset and never saved in one |
+
+**Outside `scanner_data/` (v9.0.0).** The command line and the backtest never
+write into the data folder: scan results go where the spec or `--out` says
+(refused inside the data folder), and a backtest writes its output folder plus
+`backtest_ledger.json` beside it (also refused inside the data folder).
 
 **Skip-list format (v5.4.0).** The three per-source lists carry `ADDED_ON` and
 `REASON` under a `#` header instead of bare ticker lines. Before this they held
@@ -3447,7 +4137,16 @@ data directory.
 
 ## Testing
 
-Test suite at `trade_scanner_fh/tests/` — **2,554 tests, all passing** as of 2026-10-04 (v8.1.0 added 27 for the Quarter view; v8.0.2 added 84 for the shared ticker parser and every dialog that uses it, the shared quarter-block count, new columns going to the right, and the earnings date columns with their hover tooltips; v8.0.1 added 104 across the null re-send guard, the flagged-session re-check, the colour-rule favorites, Lookup mode with its earnings refresh, and the layout / monitor-move fixes; v8.0.0 added 236 across the eight fixes, hide / unhide, the colour-rule engine and its editor, and the round-2 fixes from user testing; v6.3.3 added 18, v6.3.2 added 40, v6.3.1 added 16, v6.3.0 added 93 across the disagreement merge, the failure taxonomy, the trim scoping, both new features and the unified series engine; v6.2.0 brought it to 1,759; v6.0.0 added 99 covering the data-integrity audit, v5.5.0 added 30, v5.4.0 added 107). (The once-flaky calendar-drift fixture in `test_yahoo_fill.py` was made relative-to-today on 2026-06-07; there are no known failures.) Run all:
+Test suite at `trade_scanner_fh/tests/`: **3543 tests, all passing** for
+v9.0.0. v9 added about 960 across the filter registry (a drift guard, a
+property test that the funnel stage and the Display Only flag always agree,
+and parity fixtures generated by the real v8.2.0 code), every new family
+against hand computations, estimate revisions, the score, the run spec and the
+command line (including a fuzz test that the window and the command line
+resolve any spec identically), the backtest and its statistics (brute-force
+references), the filter pane, and sector / industry. New behaviour is
+mutation-checked: each rule is broken on purpose and a test must fail. v8.2.0
+had 2,599. Run all:
 
 ```bash
 cd c:/python/EDA_Project/Trade_Scanner_FH
@@ -3472,6 +4171,11 @@ window wrote its geometry into the user's registry. A suite run now writes
 nothing outside its temp directories. v8.0.1 added the flagged-session list
 (`ohlcv_suspect_sessions.json`, written by every OHLCV run's `_finish`) and the
 favorites file to the same fixture: both point at a per-test temp file.
+v9.0.0 registers every `DATA_DIR`-derived constant in `config.DATA_DIR_PATHS`
+(the fixtures redirect the whole registry, and a drift guard fails on a new
+constant that is not registered), points the session logs, the estimate
+revisions folder and the filter favorites at per-test folders, and seals the
+sector / industry files unless a test has re-pointed `DATA_DIR` itself.
 
 **Canonical fixtures** live in
 [`tests/conftest.py`](trade_scanner_fh/tests/conftest.py) (centralized
@@ -3574,6 +4278,20 @@ client's rate limiter).
 | `test_v801_color_favorites.py` | **v8.0.1.** The favorites store (copy semantics, case-insensitive names, rename / delete, unreadable files), `unmet_requirements` for every condition kind and target, and the dialog: right-click save, overwrite confirmation, greyed entries with reasons, picking adds without painting, duplicates select, Manage dialog, end to end across presets |
 | `test_v8_series_display.py` | **v8.0.0 round 2.** Built from ATRO / ELOX / a late filing: the Backward Only tail limit (growth + accelerating), counted-quarter membership in fiscal order, growth Q-X blocks / Span / V, the phantom beats column, `in_run` + skip-N/A colouring, the rules v1 → v2 upgrade, the dialog round trip, preset settings falling back to defaults, and Beta at weekly / monthly (exact slopes, the fast period picker against pandas resample, the scan path) |
 | `test_finviz_snapshot.py` | **v7.0.0 - 7.0.2.** Snapshot parsing (duplicate `EPS next Y`, the seven two-value cells, short ETF grids, the `Change %` label), the not-found gate that decides permanent skip-listing, the store's merge-never-replace rule, the sweep's block/abort behaviour, the launch cadence prompt, per-field spinbox ranges, sweep log visibility, the attributes skip list's reason codes end to end, its editor, and the gap fill's target selection and clock handling |
+| `test_filter_registry.py` | **v9.0.0.** The registry: generated ScanParams / columns / stages / panel against v8.2.0 fixtures, the funnel-flag property test, point-in-time invariants, stage order |
+| `test_data_dir_paths.py` | **v9.0.0.** Every `DATA_DIR`-derived constant is registered and redirected (the drift guard behind invariant 98) |
+| `test_earnings_sources.py` | **v9.0.0.** Source descriptors drive the Data-menu groups, skip lists and fill workers |
+| `test_v9_launch_fixes.py`, `test_v9_fill_loop_fixes.py`, `test_v9_yahoo_dates_chain.py`, `test_v9_gap_repair_order.py`, `test_v9_finviz_next_date.py`, `test_v9_display_fixes.py` | **v9.0.0 Phase 2.** The Nasdaq retry, the single-instance guard, fill-loop deferrals, the daily Yahoo slice, liquid-first gap repair, finviz's next date, Display Only fixes |
+| `test_v9_ohlcv_indicators.py` | **v9.0.0.** The eight Phase 3 families against hand computations; the build lists every module |
+| `test_v9_earnings_metrics.py` | **v9.0.0.** Divergence, SUE, Beats N of M, estimate columns, the fiscal grid |
+| `test_v9_revisions.py` | **v9.0.0.** Revisions parsing, store merge rules, the metrics and split guard, the sweep, the passer pre-pass (fixture: three trimmed real pages) |
+| `test_v9_quality_proxy.py` | **v9.0.0.** FCF / NI proxy, current-value labelling in the panel, tooltips and exports |
+| `test_v9_scoring.py` | **v9.0.0.** Both methods, ties, min factors, Keep top N, zero-volume exclusion, the dialog, re-score on screen, presets |
+| `test_v9_runspec.py` | **v9.0.0.** Validation and resolution, outputs, the CLI's exit codes and JSON, no Qt in the CLI, a fuzz test that the panel and the resolver agree |
+| `test_v9_backtest.py`, `test_v11_backtest_stats.py` | **v9.0.0.** Studies end to end on a synthetic store, outcomes, caching, the Scorecard against brute-force references, the ledger |
+| `test_v10_filter_pane.py` | **v9.0.0.** Chips, pills, Favorites, the pane's width, presentation-only parity |
+| `test_v12_release.py` | **v9.0.0.** Hover help on every new filter row; every example spec and backtest config in `docs/examples/` still validates |
+| `test_v11_sector_industry.py` | **v9.0.0.** Parsing, the store and its markers, overrides, resolution and RS, the families, the picker and dialogs, the attribute refresh's due list |
 
 ### Test invariants
 
@@ -3628,11 +4346,20 @@ powershell -Command "(Get-Item dist_build/Trade_Scanner_FH/Trade_Scanner_FH.exe)
 rm -rf dist/Trade_Scanner_FH/_internal
 mv dist_build/Trade_Scanner_FH/_internal          dist/Trade_Scanner_FH/_internal
 mv -f dist_build/Trade_Scanner_FH/Trade_Scanner_FH.exe dist/Trade_Scanner_FH/
+mv -f dist_build/Trade_Scanner_FH/Trade_Scanner_CLI.exe dist/Trade_Scanner_FH/   # v9.0.0
 rm -rf dist_build
 
 # 7. Confirm the store is untouched (compare against the count from step 0).
 find dist/Trade_Scanner_FH/scanner_data -type f | wc -l
 ```
+
+**Two executables (v9.0.0).** The spec has a second Analysis
+(`launch_cli.py`) that builds the console program `Trade_Scanner_CLI.exe` into
+the same `--onedir` folder, sharing `_internal/`; PyQt6 and the `gui` package
+are excluded from it. `version_info_cli.txt` mirrors `version_info.txt`
+(test-pinned). A release folder therefore holds `Trade_Scanner_FH.exe`,
+`Trade_Scanner_CLI.exe` and `_internal/`, and a rebuild swaps all three while
+`scanner_data/` stays put. Verify both exes' FileVersion before swapping.
 
 ### `--onedir`, and why the data directory moved
 
@@ -3721,8 +4448,8 @@ Excluded from any release archive:
 | `**/__pycache__/`, `*.pyc` | Build noise |
 | `*.log` | May contain scanned tickers |
 
-A fresh unzip should therefore contain exactly `Trade_Scanner_FH.exe` and
-`_internal/`.
+A fresh unzip should therefore contain exactly `Trade_Scanner_FH.exe`,
+`Trade_Scanner_CLI.exe` (v9.0.0) and `_internal/`.
 
 ### `scanner_data/` preservation — READ THIS BEFORE REBUILDING
 
@@ -3756,6 +4483,7 @@ c:/python/envs/eda-pipeline/python.exe -m PyInstaller \
 rm -rf dist/Trade_Scanner_FH/_internal
 mv dist_build/Trade_Scanner_FH/_internal          dist/Trade_Scanner_FH/_internal
 mv -f dist_build/Trade_Scanner_FH/Trade_Scanner_FH.exe dist/Trade_Scanner_FH/
+mv -f dist_build/Trade_Scanner_FH/Trade_Scanner_CLI.exe dist/Trade_Scanner_FH/   # v9.0.0
 rm -rf dist_build
 
 # 3. Same count as step 0.
@@ -3763,13 +4491,75 @@ find dist/Trade_Scanner_FH/scanner_data -type f | wc -l
 ```
 
 `dist_build/Trade_Scanner_FH/` right after step 1 is also the right thing to
-cut a release archive from — it is provably just `Trade_Scanner_FH.exe` +
-`_internal/`, with no user data anywhere near it.
+cut a release archive from — it is provably just `Trade_Scanner_FH.exe`,
+`Trade_Scanner_CLI.exe` and `_internal/`, with no user data anywhere near it.
 
 Beyond that, a rebuild may freely delete `build/`, `__pycache__/`
 directories, and the previous `_internal/`.
 
 ---
+
+## v9 module map
+
+v9.0.0 turned the scanner's hard-coded filter lists into a registry, moved the
+scan path out of the window so it can run without one, and added the run
+spec, the command line, the backtest, the score, estimate revisions and
+sector / industry.
+
+**Registry and filters** (`filters/`)
+
+| Module | Role |
+|---|---|
+| `filters/spec.py` | `FilterSpec`, `Param` (incl. the `multi` name-list kind), `Check`, `ComputeContext`: the declaration every family is |
+| `filters/registry.py` | Assembles the families; generates ScanParams fields, compute and stage order, Display Only flags, panel rows and categories, result columns, header tooltips, chip texts; pins the v8.2.0 orders |
+| `filters/trend.py`, `gaps.py`, `volatility.py`, `volume.py`, `relative_strength.py` | The OHLCV families, v8.2.0's and Phase 3's |
+| `filters/earnings_dates.py`, `earnings_current.py`, `earnings_block.py`, `quarter_series.py` | The earnings-date, current-quarter, Q-X block and quarter-series families; the point-in-time earnings slice |
+| `filters/earnings_metrics.py`, `earnings_reaction.py` | Divergence, SUE, Beats N of M; Earnings Reaction % |
+| `filters/revisions.py` | The five estimate-revision families (computed late, for survivors) |
+| `filters/quality.py` | FCF / Net Income proxy (late, finviz snapshot) |
+| `filters/sector.py` | Sector and Industry |
+| `filters/finviz.py` | The 93 finviz snapshot rows, one `finviz_filters` dict |
+| `filters/formatting.py` | Shared cell formatting |
+
+**Scan path without the window**
+
+| Module | Role |
+|---|---|
+| `panel_state.py` | The panel's state with no widgets: values, clamping and rounding exactly as the spin boxes do, preset migrations, `PRESET_SCHEMA_VERSION` |
+| `periods.py` | The per-period loop, timeframes, latest data date and universe pre-filters (was inside the scan worker) |
+| `runspec.py` | Run spec: validation from the registry, resolution (defaults → base preset → spec), `run_spec()`, outputs, `describe()` |
+| `cli.py` + `launch_cli.py` | `Trade_Scanner_CLI`: scan / validate / describe / backtest |
+| `tickers.py`, `lookup_core.py`, `skiplists.py`, `export_safety.py` | The ticker parser, lookup report, skip-list manager and formula neutraliser, moved out of `gui/` (re-exported from their old homes) |
+| `single_instance.py` | One running app per data folder (a named mutex) |
+
+**Earnings**
+
+| Module | Role |
+|---|---|
+| `earnings_history/` | The former 4,100-line module as a package: `schema`, `store`, `merge`, `eps_flags`, `disagreements`, `analytics`, `integrity`, `fills`, `migrations`; the package re-exports every name |
+| `earnings_sources.py` | Source descriptors driving the Data-menu groups, skip lists, editors and fill workers |
+| `earnings_series.py` (extended) | v9 adds `FiscalGrid`: quarters laid on the fiscal calendar by period end, so a quarter not yet reported is a hole, not a shift |
+| `revisions_store.py`, `revisions_metrics.py`, `revisions_sweep.py` | Estimate-revision store (one parquet per ticker), the revision / forward-P/E maths with the split guard, the paced sweep |
+
+**Scoring, backtest, sector**
+
+| Module | Role |
+|---|---|
+| `scoring.py` | The composite score: rank average or z-sum, Keep top N |
+| `backtest.py` | Studies: config validation, sweeps, point-in-time scans per date, outcomes, signals, outputs |
+| `backtest_stats.py` | The Scorecard: block bootstrap, trimmed means, effect sizes, Holm / Romano–Wolf, the ledger, holdout, placebo band, stability, rank IC |
+| `sector_industry.py` | finviz sector / industry parsing and store, overrides, the three-layer resolution |
+
+**Window** (`gui/`)
+
+| Module | Role |
+|---|---|
+| `gui/filter_pane.py`, `gui/filter_favorites.py` | The filter pane (chips, pills) and Favorites |
+| `gui/score_dialog.py` | Score… |
+| `gui/run_spec_actions.py` | Run From Spec… / Save Run Spec… |
+| `gui/revisions_refresh.py` | Refresh / Stop / Coverage for estimate revisions, the passer pre-pass |
+| `gui/multi_pick.py`, `gui/sector_overrides.py` | The name-list picker; Set sector / industry and the overrides list |
+| `gui/source_fills.py`, `gui/earnings_diagnostics.py` | Per-source fill menus and workers; the diagnostics dialogs (moved out of `main_window.py`) |
 
 ## v8 module map
 
@@ -3803,6 +4593,91 @@ therefore refreshes that ticker's attributes at no extra cost, independently
 of whether the sweep ever runs.
 
 ## Changelog
+
+### v9.0.0 — filter registry, command line, backtest with a Scorecard, score, estimate revisions, sector / industry (2026-12)
+
+A release in twelve phases, each proved against a frozen copy of the store: a
+golden-master capture of every preset × window (44 runs, about 100 million
+cells) compared cell by cell with v8.2.0, so every change to an existing
+result was listed and explained before it was accepted.
+
+**Under the hood**
+
+- **Declarative filter registry** (`filters/`). Every family is one
+  `FilterSpec`; ScanParams, the compute loop, the funnel, Display Only, the
+  panel rows, result columns and header tooltips are generated from it, with
+  v8.2.0's orders pinned. `scanner.py` 3,386 → about 1,500 lines. No
+  behaviour change (0 differences in 91.5 million cells).
+- `earnings_history` became a package; earnings sources are descriptors that
+  drive the Data menu, skip lists and fill workers; the Zacks fill runs on the
+  shared fill loop.
+- The scan path no longer lives in the window (`panel_state`, `periods`), so
+  the command line runs the window's exact scan.
+
+**Fixes**
+
+- The daily Nasdaq sweep is marked done only when it succeeded; a failed
+  sweep runs again next launch.
+- One running app per data folder (two copies launched together had raced
+  each other's earnings saves).
+- A bounded daily Yahoo earnings-date refresh after the Nasdaq sweep.
+- Hole repair in price history takes actively traded names first.
+- finviz's next earnings date is used when no forward row exists.
+- Current-quarter columns go blank when the calendar shows a report newer than
+  any captured quarter.
+- RS vs Sector gets a value in Display Only; Earnings Dates Display Only reads
+  the same columns as its filter; HV Percentile no longer counts float noise as
+  "lower".
+- Fill loop: a deferred save keeps its batch and the raw capture; a resumed
+  Zacks block retries its whole window.
+- Point-in-time: YoY no longer divides by a prior-year quarter reported after
+  the scan's End, and a later real report no longer hides the proxy dates
+  that were all a backdated scan could know.
+
+**New filter families** (all off by default; see
+[Filter families added in v9.0.0](#filter-families-added-in-v900)): Range %,
+Range Stair, Position in Base, BBW Percentile, ADX, RS Line near High,
+Up / Down Volume, Earnings Reaction %, EPS- and Revenue-Price Divergence, SUE
+(EPS / Revenue), Beats N of last M, four Estimate Revision families, Forward
+P/E Compression, FCF / Net Income proxy, Sector, Industry. Analyst estimates as
+display columns.
+
+**Estimate revisions.** finviz's consensus history is stored per ticker
+(`estimate_revisions/`), refreshed by a paced sweep with a weekly offer, by
+every finviz earnings fetch, and optionally for a scan's passers.
+
+**Composite score.** Rank average or z-sum over chosen factors, Keep top N,
+Rank / Score columns, Score… dialog, saved per preset (preset schema 7 → 8).
+
+**Run spec and command line.** `Trade_Scanner_CLI.exe` (scan, validate,
+describe, backtest), strict validation with suggestions, JSON reports, exit
+codes, `run_spec()` for Python, and Run From Spec… / Save Run Spec… in the
+window. See [Command line](#command-line-automation-and-working-with-an-llm).
+
+**Backtest.** Point-in-time scans at past dates, outcomes, base rates,
+placebo, quintiles, caching and resume; the **Scorecard** with trimmed means,
+probability of superiority, median shift, block-bootstrap intervals, Holm and
+Romano–Wolf corrections, a cross-study ledger, and optional holdout, placebo
+band, edge ratio, stability, rank IC and parameter sweeps. See
+[Backtesting](#backtesting-v900).
+
+**Window.** The filter pane: active-filter chips, category pills, Favorites,
+a Spec button, a theme that replaced about 500 per-widget stylesheets. Hovering
+a new filter row explains what it measures.
+
+**Sector and industry.** finviz's sector and industry from pages the app
+already downloads (finviz wins over the sector map), your own overrides
+(in-app or CSV; a standard sector moves the RS ETF, a custom group does not),
+Sector and Industry filters with a searchable picker. One attribute refresh
+fills industry for the whole universe; the revisions sweep fills it too.
+
+**Presets.** `v9 growth-quiet ranked` and `v9 growth-quiet strict` are added to
+`presets/` (never overwriting a preset of the same name). See
+[Presets shipped with v9.0.0](#presets-shipped-with-v900).
+
+**Store.** New files only: `estimate_revisions/`, `sector_industry.parquet`,
+`sector_overrides.csv` (yours), `filter_favorites.json`. No existing file's
+schema or contents were changed by the upgrade.
 
 ### v8.2.0 — RS Scan Window, P/S columns N/A without a split, Q-1 Dates Only, V tooltips, plain-English reconcile (2026-10-18)
 
@@ -4120,7 +4995,7 @@ Found during testing and fixed:
   on screen, and v8 colours then landed one cell over — see
   [Color rules](#color-rules-v800).
 
-`PRESET_SCHEMA_VERSION` 6 → 7 (see [Preset format](#preset-format-v7)).
+`PRESET_SCHEMA_VERSION` 6 → 7 (see [Preset format](#preset-format-v8)).
 
 ### v7.0.2 - attributes skip list editor, gap fill, reason fix, and sweep visibility (2026-09-21)
 
@@ -4642,7 +5517,7 @@ A full audit of the earnings and OHLCV stores, on the premise that they
 accumulate for years between resets and so **silent corruption is the
 highest-cost failure mode**. Seventeen findings; the major version reflects
 two behaviour changes external readers can see (see *External readers* under
-the [earnings_history schema](#earnings_historyparquet-schema-earnings_historypy)).
+the [earnings_history schema](#earnings_historyparquet-schema-earnings_historyschemapy)).
 
 **Silent data loss on the write path**
 
@@ -5005,6 +5880,86 @@ These are properties the codebase depends on. Breaking any one is a regression w
 77. **Never let the UI undo a safety property the pipeline enforces.** The parse-spike alarm halts a run and blacklists nothing when a format breaks. A one-click "add all failures" would reverse that at scale with no ceremony, so upstream-fault kinds are unchecked by default and take a second confirmation.
 78. **"Gap" means one source's own missing coverage — never "no data anywhere".** Sources are deliberately independent; a ticker finviz covers is still a gap for zacks. The any-source question exists as `find_uncovered_tickers` and must never be wired to a per-source Gap Fill again. Two functions in different modules must not share a name when they answer different questions: the collision here differed by one keyword-only argument and silently changed what a fill targeted.
 79. **A null metric value is a hole for some filters and a miss for others, and the difference is load-bearing.** `build_quarter_points(keep_valueless=...)` makes it explicit rather than implicit. `surprise_*_pct` is null often enough that reading a null as "quarter absent" would let a dead streak look live on 2.56% of tickers.
+
+### 2026-09/10 additions (v6.4.0 – v8.2.0)
+
+80. **Loading a preset replaces every hide set** (rows, columns, Hide Q types,
+    Hide FV categories). It also resets every indicator row, and every row
+    setting, that the preset doesn't mention back to its default (v8.0.0). A
+    filter switched on for one scan must never ride into the next preset's scan.
+81. **Finviz attribute values are current values, not point-in-time.** No
+    history is kept; each is the same value in every period of a run,
+    left-joined after compute, and only for the fields a panel row asked for. A
+    missing or unreadable snapshot store never stops a scan (v7.0.0, v8.0.0).
+82. **The colour engine (`gui/coloring.py`) is Qt-free and shared by the table
+    and the Excel exporter.** The default rules reproduce the 7.0.2 renderer
+    cell for cell (`test_v8_coloring.py` oracle, amended only for the N/A rule).
+83. **Rows and columns are hidden, never deleted.** Hiding is applied in
+    `_apply_view_filters`, the one path every render and export takes. Only
+    Ticker is unhideable (v8.0.0).
+84. **Every P/S metric is N/A unless a split falls inside the window it
+    measures** (`% Gain P/S`, `P/S Start`, `RS S&P P/S`). `RS S&P P/S` uses the
+    RS row's own window: its lookback, or the scan window when Scan Window is
+    ticked (v8.2.0).
+85. **New output columns join the layout on the right.** Extra Q-X blocks
+    extend their own side's run. A scan with no results leaves the saved order
+    alone (v8.0.2).
+86. **A null re-send never replaces a priced cached bar,** and a flagged
+    session is followed per ticker until repaired or dismissed. A partial run
+    can never clear it (v8.0.1).
+
+### v9.0.0 additions
+
+87. **A filter family is one registry declaration.** `filters/registry.py`
+    generates `ScanParams`, the compute order, the funnel, the Display Only
+    flags, the panel rows, the result columns and the header tooltips from
+    each `FilterSpec`. One `Check` yields both the funnel stage and the Display
+    Only flag, so invariant 7 holds by construction. A new family is a spec,
+    a pure function and tests; never a hand edit of those lists.
+88. **Every family declares whether it is point-in-time.** It reads only data
+    known at the scan's End (reports dated on or before End, bars up to End),
+    or it says it doesn't (`point_in_time=False`: the finviz snapshot rows, the
+    FCF / NI proxy, Sector / Industry, and the dates of the *next* report).
+    The backtest refuses the latter unless `allow_non_pit`, and every report
+    lists them.
+89. **The command line and the window run the same scan.** `runspec.resolve`
+    → `panel_state` → `periods.run_periods` → `run_scan`; the window's
+    widgets only hold state. `cli.py` imports no Qt (pinned in a fresh
+    process).
+90. **A run spec is read-only unless it asks and is allowed.** No launch
+    passes, no scan history, no store writes; results are refused inside the
+    data folder. The one write, the revisions pre-pass, needs
+    `--allow-writes`.
+91. **In a backtest only the outcome step reads past the as-of date.** Scans
+    run with End = the date through the same resolver; outcomes are measured
+    afterwards. The scan cache key is the resolved spec, the store's
+    fingerprint and the scan code, with the statistics module excluded, so
+    re-scoring never re-scans.
+92. **The Scorecard's correction counts every test.** The family is the
+    declared primary metrics × the variants (plus Q1 − Q5 for a ranked
+    variant), and Holm adds every ledger test on overlapping dates. A variant
+    whose signals are its base is never lift-tested.
+93. **Estimate revisions merge, never replace.** A fetch supersedes only the
+    span of each series it carries; an unreadable file is moved aside, never
+    overwritten. `earnings_history.parquet` is untouched by revisions.
+94. **The score orders, it never qualifies.** Hard filters decide
+    eligibility; the score ranks the survivors, and Keep top N is the only
+    stage it adds. A zero-volume ticker is left out of scoring entirely. A
+    preset without `score_config` loads with scoring off.
+95. **Sector resolution is layered and overrides are the owner's.** Sector
+    map < finviz < override. A standard override sector moves the RS ETF; a
+    custom one never does. No fill writes `sector_overrides.csv`, and no
+    preset carries it.
+96. **A page with no sector or industry is a checked marker, and a marker
+    never erases known values.** It stops the attribute refresh from asking
+    again; it cannot blank a sector an earlier fetch found.
+97. **The filter pane is presentation only.** Every row exists from the start
+    and owns its value; which category is showing cannot change a scan, a
+    preset or a spec.
+98. **A test run writes nothing outside its temp folders.** Every
+    `DATA_DIR`-derived constant is registered in `config.DATA_DIR_PATHS` and
+    redirected by the fixtures; newer paths resolve at call time
+    (`config.data_path`), and the sector files are sealed in `conftest.py`.
 
 ---
 
