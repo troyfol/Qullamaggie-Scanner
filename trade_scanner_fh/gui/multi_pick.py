@@ -117,6 +117,13 @@ class MultiPickDialog(QDialog):
                 if self.listw.item(i).checkState() == Qt.CheckState.Checked]
 
 
+def _singular(noun: str) -> str:
+    """"industries" -> "industry", "sectors" -> "sector"."""
+    if noun.endswith("ies"):
+        return noun[:-3] + "y"
+    return noun[:-1] if noun.endswith("s") else noun
+
+
 class MultiPickButton(QPushButton):
     """The row's control: a button showing what is picked."""
 
@@ -162,7 +169,7 @@ class MultiPickButton(QPushButton):
     def _refresh(self) -> None:
         v = self._value
         if not v:
-            text = f"Any {self._noun[:-1] if self._noun.endswith('s') else self._noun}"
+            text = f"Any {_singular(self._noun)}"
         elif len(v) == 1:
             text = v[0]
         else:

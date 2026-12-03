@@ -409,6 +409,8 @@ def test_the_multi_pick_button_speaks_the_spin_box_api(_qapp, store):
     seen = []
     b.valueChanged.connect(seen.append)
     assert b.value() == [] and b.text().startswith("Any sector")
+    assert MultiPickButton("t", "industries", noun="industries").text().startswith(
+        "Any industry")
     b.setValue(["Energy", "energy", "Utilities"])
     assert b.value() == ["Energy", "Utilities"] and b.text().startswith("2 sectors")
     assert seen == [["Energy", "Utilities"]]
