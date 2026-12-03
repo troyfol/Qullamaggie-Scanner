@@ -283,6 +283,9 @@ def param_doc(prm) -> str:
         what = "one of " + ", ".join(json.dumps(c) for c in info["choices"])
     elif kind == "int":
         what = f"whole number {info['min']}..{info['max']}"
+    elif kind == "multi":
+        what = ("a list of names, e.g. [\"Technology\", \"Healthcare\"]; [] keeps "
+                "every stock")
     else:
         what = (f"number {_fmt_num(info['min'])}..{_fmt_num(info['max'])}, "
                 f"{info['decimals']} decimals")
@@ -362,6 +365,13 @@ class _Validator:
         elif not lo <= float(value) <= hi:
             self.err(path, f"{_fmt_num(value)} is out of range — number "
                            f"{_fmt_num(lo)}..{_fmt_num(hi)}{extra}")
+
+    def names(self, value, path):
+        """A list of non-empty names (v9.0.0 Phase 11 "multi" settings)."""
+        if not isinstance(value, list) or not all(
+                isinstance(x, str) and x.strip() for x in value):
+            self.err(path, f"must be a list of names [\"...\", ...], got "
+                           f"{_type_name(value)} {json.dumps(value)}")
 
     def choice(self, value, path, choices):
         if value not in choices:
@@ -531,6 +541,8 @@ def _validate_indicators(v, ind, present):
                 v.boolean(val, p_path)
             elif prm.kind == "combo":
                 v.choice(val, p_path, info["choices"])
+            elif prm.kind == "multi":
+                v.names(val, p_path)
             elif prm.kind == "int":
                 v.integer(val, p_path, info["min"], info["max"])
             else:

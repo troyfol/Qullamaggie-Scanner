@@ -123,6 +123,10 @@ def _random_entries(rng: random.Random, *, reachable: bool = False) -> dict:
                 entry[prm.name] = rng.choice(vals)
             elif prm.kind == "int":
                 entry[prm.name] = rng.randint(lo - 3, hi + 3)
+            elif prm.kind == "multi":                    # v9.0.0 Phase 11
+                pool = ["Technology", "technology", " Energy ", "", "My Group", 7, None]
+                entry[prm.name] = (rng.sample(pool, k=rng.randint(0, 4))
+                                   if rng.random() < 0.85 else rng.choice([5, "Utilities"]))
             else:
                 span = (hi - lo) or 1.0
                 entry[prm.name] = round(rng.uniform(lo - 0.05 * span,
@@ -146,6 +150,10 @@ def test_fuzz_qt_free_restore_equals_the_real_panel(panel, seed):
     onto `panel_state` give the same saved form and the same ScanParams —
     from a random previous panel state, as a session would have."""
     rng = random.Random(seed)
+    # The panel is shared by every seed; start it where `new_rows()` starts
+    # (v9.0.0 Phase 11: a bad combo in both blocks otherwise kept the PREVIOUS
+    # seed's value on the panel only — a harness leak, not a restore bug).
+    panel.from_dict(PS.default_entries())
     session = _random_entries(rng)                 # an earlier preset first:
     panel.from_dict(session)                       # a bad combo value keeps
     rows = PS.new_rows()                           # what it left behind

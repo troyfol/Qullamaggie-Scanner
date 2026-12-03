@@ -196,7 +196,8 @@ def test_every_v_column_has_a_header_tooltip_and_nothing_else_does():
                           "eps_price_div", "rev_price_div", "sue_eps", "sue_rev",
                           "beats_nm_eps", "beats_nm_rev",
                           "rev_eps_fy", "rev_eps_nq", "rev_sales_fy",
-                          "rev_sales_nq", "fwd_pe_compress", "fcf_ni_proxy")
+                          "rev_sales_nq", "fwd_pe_compress", "fcf_ni_proxy",
+                          "sector", "industry")          # v9.0.0 Phase 11
           for c in R.get(k).columns}
     # v9.0.0 (Phase 7): the composite score's Rank and Score columns.
     from trade_scanner_fh import scoring

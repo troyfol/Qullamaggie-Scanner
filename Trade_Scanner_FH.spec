@@ -134,6 +134,10 @@ a = Analysis(
         'trade_scanner_fh.gui.revisions_refresh',
         # v9.0.0 Phase 6: the FCF/NI proxy.
         'trade_scanner_fh.filters.quality',
+        # v9.0.0 Phase 11: sector / industry (the store, the families, the
+        # panel's multi-select and the overrides dialogs, imported lazily).
+        'trade_scanner_fh.filters.sector', 'trade_scanner_fh.sector_industry',
+        'trade_scanner_fh.gui.multi_pick', 'trade_scanner_fh.gui.sector_overrides',
         # v9.0.0 Phase 7: the composite score (the dialog is imported lazily).
         'trade_scanner_fh.scoring', 'trade_scanner_fh.gui.score_dialog',
         # v9.0.0 Phase 8: run specs. The Qt-free scan path (shared with the

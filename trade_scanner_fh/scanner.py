@@ -314,6 +314,7 @@ def _compute_ticker(
     earnings_lookup: dict[str, tuple] | None = None,
     earnings_history_lookup: dict[str, pd.DataFrame] | None = None,
     split_anchors: dict[str, pd.Timestamp] | None = None,
+    sector_info: dict[str, tuple] | None = None,
 ) -> Optional[dict]:
     """
     Load OHLCV, slice to the date window, compute all indicators.
@@ -397,6 +398,7 @@ def _compute_ticker(
         end_ts=end_ts, close=close_val, row=row, benchmarks=benchmark_data,
         sector_lookup=sector_lookup, earnings_lookup=earnings_lookup,
         history_lookup=earnings_history_lookup, split_anchor=split_anchor,
+        sector_info=sector_info,
     )
 
     # Families in the v8.2.0 compute order (it fixes the result frame's
@@ -1058,6 +1060,9 @@ class ScanContext:
     pool safe.
     """
     sector_lookup: dict[str, str] = field(default_factory=dict)
+    # v9.0.0 (Phase 11): {TICKER: (sector, industry)} for the Sector and
+    # Industry families (sector_industry.resolve).
+    sector_info: dict[str, tuple] = field(default_factory=dict)
     earnings_lookup: dict[str, tuple] = field(default_factory=dict)
     earnings_history_lookup: dict[str, pd.DataFrame] = field(
         default_factory=dict)
@@ -1197,21 +1202,24 @@ def build_scan_context(params_list: list[ScanParams]) -> ScanContext:
         log.info("No split_anchors.parquet — post-split columns will mirror "
                  "their un-anchored counterparts")
 
-    # ── Sector map → O(1) ticker → sector-ETF ──
+    # ── Sector → O(1) ticker → sector ETF (RS vs Sector) and (sector,
+    # industry) (the Sector / Industry families) ──
+    # v9.0.0 (Phase 11): resolved over three layers — the sector map, finviz's
+    # own sector and industry (wins when present), and the owner's overrides
+    # (win over both; a free-text sector leaves the RS ETF alone). See
+    # sector_industry.py. With neither of the new files present this is
+    # exactly the sector map's ETF, as before.
     if _needs_sector(params_list):
         from .sector_map import load_sector_map
+        from . import sector_industry
         sector_map_df = load_sector_map()
-        if sector_map_df is None or sector_map_df.empty:
-            log.warning("No sector_map.parquet — RS Sector will pass all")
-        else:
-            ctx.sector_lookup = {
-                str(t): str(e)
-                for t, e in zip(
-                    sector_map_df["ticker"],
-                    sector_map_df["sector_etf"].fillna(""),
-                )
-                if e
-            }
+        resolved = sector_industry.resolve(sector_map_df, sector_industry.load_store(),
+                                           sector_industry.load_overrides())
+        if not resolved:
+            log.warning("No sector data — RS Sector will pass all")
+        ctx.sector_lookup = {t: r.etf for t, r in resolved.items() if r.etf}
+        ctx.sector_info = {t: (r.sector, r.industry) for t, r in resolved.items()
+                           if r.sector or r.industry}
 
     # ── earnings_history → per-ticker frame ──
     # Audit H2: always load when the parquet exists, not just when a Phase 7
@@ -1506,6 +1514,7 @@ def run_scan(
             return (i, _compute_ticker(
                 sym, params, benchmark_data, sector_lookup, earnings_lookup,
                 earnings_history_lookup, context.split_anchors,
+                context.sector_info,
             ), None)
         except Exception as exc:
             log.debug("Error computing %s: %s", sym, exc)

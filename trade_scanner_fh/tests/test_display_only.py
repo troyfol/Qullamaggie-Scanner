@@ -212,6 +212,7 @@ def test_display_only_checkbox_added_to_filter_rows(panel):
       pinned in test_display_only_NOT_supported_for_top_pct_and_min_price).
     """
     expected_supported = {
+        "sector", "industry",                       # v9.0.0 Phase 11
         "sma1", "sma2", "sti", "dist_high", "pct_gain",
         "consec_gaps", "consec_gaps_down", "current_gap",
         "max_gap", "max_neg_gap", "surge", "adr", "adr_dollar", "atr",

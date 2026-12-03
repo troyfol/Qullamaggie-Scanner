@@ -152,6 +152,8 @@ def _widget_state(w):
     elif isinstance(w, QComboBox):
         d.update(items=[(w.itemData(i), w.itemText(i)) for i in range(w.count())],
                  current=w.currentData(), width=w.width())
+    elif not hasattr(w, "minimum"):          # v9.0.0 Phase 11: a name-list button
+        d.update(text=w.text(), value=w.value())
     else:
         d.update(min=w.minimum(), max=w.maximum(), step=w.singleStep(),
                  value=w.value(),

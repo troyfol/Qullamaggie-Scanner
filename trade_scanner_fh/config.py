@@ -1538,6 +1538,7 @@ SECTOR_ETF_MAP = {
     "Healthcare": "XLV",
     "Financials": "XLF",
     "Financial Services": "XLF",
+    "Financial": "XLF",                      # finviz's own name (v9.0.0 Phase 11)
     "Consumer Discretionary": "XLY",
     "Consumer Cyclical": "XLY",
     "Consumer Staples": "XLP",

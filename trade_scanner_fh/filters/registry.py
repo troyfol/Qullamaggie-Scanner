@@ -24,7 +24,7 @@ from typing import Optional
 from . import (
     earnings_block, earnings_current, earnings_dates, earnings_metrics,
     earnings_reaction, finviz, gaps, quality, quarter_series,
-    relative_strength, revisions, trend, volatility, volume,
+    relative_strength, revisions, sector, trend, volatility, volume,
 )
 from .formatting import _fmt_date
 from .spec import BuildContext, Column, ComputeContext, ExtraField, FilterSpec
@@ -35,7 +35,8 @@ from .spec import BuildContext, Column, ComputeContext, ExtraField, FilterSpec
 
 _GROUP_MODULES = (trend, gaps, volatility, volume, relative_strength,
                   earnings_dates, earnings_current, quarter_series,
-                  earnings_reaction, earnings_metrics, revisions, quality)
+                  earnings_reaction, earnings_metrics, revisions, quality,
+                  sector)                                   # v9.0.0 Phase 11
 
 STANDARD_SPECS: tuple = tuple(s for m in _GROUP_MODULES for s in m.SPECS)
 FINVIZ_SPECS: tuple = finviz.field_specs()
@@ -336,6 +337,11 @@ def stage_order() -> tuple:
     pinned = set(STAGE_ORDER)
     new = [s.key for s in STANDARD_SPECS
            if (s.checks or s.stage_hook) and s.key not in pinned]
+    # A late group's stages stay last (they read columns computed after the
+    # funnel's other stages): a family added after them in the registry
+    # (v9.0.0 Phase 11, Sector / Industry) goes before them.
+    late = {s.key for name in LATE_COMPUTE for s in late_specs(name)}
+    new = [k for k in new if k not in late] + [k for k in new if k in late]
     out = list(STAGE_ORDER)
     i = out.index(STAGE_PERIOD_STATS)
     out[i:i] = new
@@ -469,6 +475,7 @@ log = logging.getLogger("scanner.registry")
 FAVORITES = "Favorites"
 CATEGORY_ORDER: tuple = (
     "Trend", "Gaps", "Range / Volatility", "Volume", "Relative Strength",
+    "Sector / Industry",                                    # v9.0.0 Phase 11
     "Earnings Dates", "Earnings", "Quarter Series", "Revisions",
     "Quality / Finviz", "Options",
 )
@@ -479,6 +486,7 @@ _GROUP_CATEGORY: dict = {
     "earnings_metrics": "Earnings", "earnings_current": "Earnings",
     "quarter_series": "Quarter Series", "revisions": "Revisions",
     "quality": "Quality / Finviz", finviz.GROUP: "Quality / Finviz",
+    sector.GROUP: "Sector / Industry",
 }
 # The v8.2.0 "Options" section mixes a computed family (Beta) with finviz
 # rows; it is a category of its own whatever the rows' groups.

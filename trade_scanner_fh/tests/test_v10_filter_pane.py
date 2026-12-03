@@ -17,7 +17,9 @@ from trade_scanner_fh.filters import registry as R
 from trade_scanner_fh.filters.spec import BuildContext
 
 BRIEF_ORDER = ("Trend", "Gaps", "Range / Volatility", "Volume",
-               "Relative Strength", "Earnings Dates", "Earnings",
+               "Relative Strength",
+               "Sector / Industry",                 # v9.0.0 Phase 11 (owner)
+               "Earnings Dates", "Earnings",
                "Quarter Series", "Revisions", "Quality / Finviz", "Options")
 
 

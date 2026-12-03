@@ -92,6 +92,8 @@ def normalize(prm, value, current=None):
         return bool(value)
     if kind == "combo":
         return value if value in choice_values(prm) else current
+    if kind == "multi":
+        return normalize_names(prm, value, current)
     if isinstance(value, str) or value is None:
         raise InvalidValue(f"{prm.name}: {value!r} is not a number")
     lo, hi = bounds(prm)
@@ -104,8 +106,33 @@ def normalize(prm, value, current=None):
     return min(max(v, lo), hi)
 
 
+def normalize_names(prm, value, current=None) -> list:
+    """A "multi" control's value: a list of distinct names, in order (v9.0.0
+    Phase 11). A single name is one item and None is none; anything that is
+    not a list keeps `current`, as a combo keeps its value on an unknown
+    choice, and an item that is not a name is skipped
+    (`gui.multi_pick.MultiPickButton.setValue` does the same)."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return list(current) if current is not None else list(prm.default or ())
+    out, seen = [], set()
+    for v in value:
+        if not isinstance(v, str):
+            continue
+        s = v.strip()
+        if s and s.lower() not in seen:
+            seen.add(s.lower())
+            out.append(s)
+    return out
+
+
 def initial_value(prm):
     """The control's value once the panel is built (`IndicatorRow`)."""
+    if prm.kind == "multi":
+        return list(prm.default or ())
     if prm.kind == "checkbox":
         return bool(prm.default)
     if prm.kind == "combo":
@@ -300,4 +327,6 @@ def control_info(prm) -> dict:
             info["decimals"] = decimals(prm)
     elif prm.kind == "combo":
         info["choices"] = choice_values(prm)
+    elif prm.kind == "multi":
+        info["provider"] = prm.provider
     return info

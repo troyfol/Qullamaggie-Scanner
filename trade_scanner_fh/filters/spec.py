@@ -62,7 +62,7 @@ class Param:
     """
     name: str
     label: str
-    kind: str                       # "int" | "float" | "checkbox" | "combo"
+    kind: str                       # "int" | "float" | "checkbox" | "combo" | "multi"
     default: Any
     field: Optional[str] = None
     read: Optional[Callable[[Any], Any]] = None
@@ -76,6 +76,9 @@ class Param:
     width: Optional[int] = None
     human: bool = False
     tooltip: Optional[str] = None
+    # v9.0.0 (Phase 11) "multi": a list of names picked from the choices a
+    # named provider supplies at run time (the sectors / industries in use).
+    provider: Optional[str] = None
 
     def control_spec(self) -> dict:
         """The dict `IndicatorRow` has always taken. Absent keys stay absent:
@@ -90,12 +93,15 @@ class Param:
             d["choices"] = list(self.choices)
         if self.human:
             d["human"] = True
+        if self.provider:
+            d["provider"] = self.provider
         return d
 
     def annotation(self):
         if self.field_type is not None:
             return self.field_type
-        return {"int": int, "float": float, "checkbox": bool, "combo": str}[self.kind]
+        return {"int": int, "float": float, "checkbox": bool, "combo": str,
+                "multi": tuple}[self.kind]
 
     def scan_default(self):
         return self.default if self.field_default is MISSING else self.field_default
@@ -280,6 +286,7 @@ class ComputeContext:
     earnings_lookup: Optional[dict] = None
     history_lookup: Optional[dict] = None
     split_anchor: Any = None
+    sector_info: Optional[dict] = None      # v9.0.0 Phase 11: {TICKER: (sector, industry)}
 
 
 @dataclass(frozen=True)

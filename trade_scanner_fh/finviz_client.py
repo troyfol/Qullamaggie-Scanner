@@ -98,6 +98,22 @@ def _set_snapshot(value) -> None:
     _last_snapshot = value
 
 
+# v9.0.0 (Phase 11): the sector and industry from the same page's header
+# (`sector_industry.parse_categories`), valid until the next fetch exactly
+# like `last_snapshot()`.
+_last_categories: "dict | None" = None
+
+
+def last_categories() -> "dict | None":
+    """{"sector", "industry"} from the last fetch's page header, or None."""
+    return _last_categories
+
+
+def _set_categories(value) -> None:
+    global _last_categories
+    _last_categories = value
+
+
 def is_configured() -> bool:
     """True — finviz needs no API key (HTTP scrape). Present for parity
     with finnhub_client.is_configured so callers can gate uniformly."""
@@ -281,6 +297,7 @@ def fetch_earnings(symbol: str, *, timeout: float = 25.0) -> Optional[list[dict]
     # (`$` and `^` are legal in a query value but must not be raw).
     global _last_earnings_date, _last_revisions, _last_annual
     _set_snapshot(None)
+    _set_categories(None)
     _last_earnings_date = None
     _last_revisions = None
     _last_annual = None
@@ -342,6 +359,12 @@ def fetch_earnings(symbol: str, *, timeout: float = 25.0) -> Optional[list[dict]
     except Exception as exc:
         log.debug("finviz snapshot scavenge failed for %s: %s", sym, exc)
         _set_snapshot(None)
+    try:                                   # v9.0.0 Phase 11: sector / industry
+        from . import sector_industry as _si
+        _set_categories(_si.parse_categories(body) or None)
+    except Exception as exc:
+        log.debug("finviz category scavenge failed for %s: %s", sym, exc)
+        _set_categories(None)
 
     try:
         data = _extract_earnings_data(body)

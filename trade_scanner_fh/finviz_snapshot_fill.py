@@ -104,6 +104,14 @@ def fetch_one(symbol: str, *, timeout: float = 25.0) -> tuple:
 
     data[finviz_snapshot.SYMBOL_COL] = sym.upper()
     data[finviz_snapshot.FETCHED_COL] = pd.Timestamp.now(tz="UTC")
+    # v9.0.0 (Phase 11): the page header's sector and industry, buffered into
+    # their own store (flushed with the snapshot's), never into this row.
+    try:
+        from . import sector_industry as _si
+        _si.queue(sym.upper(), _si.parse_categories(body),
+                  data[finviz_snapshot.FETCHED_COL])
+    except Exception as exc:
+        log.debug("finviz sector/industry parse failed for %s: %s", sym, exc)
     return OK, data
 
 

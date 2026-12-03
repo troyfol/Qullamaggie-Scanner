@@ -328,6 +328,21 @@ class IndicatorRow(QWidget):
                 flow.addWidget(cb)
                 continue
 
+            if p["type"] == "multi":
+                # v9.0.0 (Phase 11): a list of names (sectors, industries).
+                # The button speaks the spin box API, so the generic wiring
+                # below (value, setValue, valueChanged) covers it.
+                from .multi_pick import MultiPickButton
+                plbl = QLabel(p["label"] + ":")
+                plbl.setObjectName("paramLabel")
+                btn = MultiPickButton(f"{label} — {p['label']}", p.get("provider"),
+                                      noun=p["label"].lower())
+                btn.setValue(list(p.get("default") or ()))
+                btn.setFixedWidth(p.get("width", 200))
+                self.spinboxes[p["name"]] = btn
+                _pair(plbl, btn)
+                continue
+
             if p["type"] == "combo":
                 # `choices` is list[(value, display_label)]; the stored
                 # value side is what set_value / value() round-trips.
@@ -3151,6 +3166,8 @@ class ResultsTable(QTableView):
     # its hidden-row set, which applies to EVERY period, survives new scans
     # and is saved with presets. Nothing is removed from the scan results.
     rows_hide_requested = pyqtSignal(list)
+    # v9.0.0 (Phase 11): "Set sector / industry…" for these symbols.
+    sector_override_requested = pyqtSignal(list)
     # Unhide (v8.0.0): specific symbols from the submenu, or everything.
     rows_unhide_requested = pyqtSignal(list)
     rows_unhide_all_requested = pyqtSignal()
@@ -3449,6 +3466,18 @@ class ResultsTable(QTableView):
             hide_act = menu.addAction(hide_label)
             hide_act.triggered.connect(
                 lambda: self.rows_hide_requested.emit(selected)
+            )
+
+        # v9.0.0 (Phase 11): your own sector / industry for the stock(s).
+        targets = list(selected) or ([target] if target else [])
+        if targets:
+            menu.addSeparator()
+            n = len(targets)
+            sec_label = (f"Set sector / industry for {n} rows…" if n > 1
+                         else f"Set sector / industry for '{targets[0]}'…")
+            sec_act = menu.addAction(sec_label)
+            sec_act.triggered.connect(
+                lambda: self.sector_override_requested.emit(list(targets))
             )
 
         # Unhide (v8.0.0). The submenu opens on hover, as QMenu submenus do.

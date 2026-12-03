@@ -709,6 +709,15 @@ class MainWindow(QMainWindow):
         act_stop_sector.triggered.connect(self._stop_sector_fill)
         data_menu.addAction(act_stop_sector)
 
+        # v9.0.0 (Phase 11): your own sector / industry per stock.
+        act_sector_ov = QAction("Sector / Industry Overrides…", self)
+        act_sector_ov.setToolTip(
+            "Your own sector / industry per stock: they win over finviz and the "
+            "sector map, apply to every preset and are never touched by a fill. "
+            "Also: right-click a result row → Set sector / industry.")
+        act_sector_ov.triggered.connect(self._show_sector_overrides)
+        data_menu.addAction(act_sector_ov)
+
         # --- Earnings sources: Zacks, Finviz, Finnhub (v9.0.0: one group
         # per `earnings_sources` descriptor, built by gui/source_fills.py).
         source_fills.build_menu_groups(self, data_menu)
@@ -1439,6 +1448,9 @@ class MainWindow(QMainWindow):
         # gui/hiding.py for the model.
         self.results_table.rows_hide_requested.connect(
             self._on_rows_hide_requested
+        )
+        self.results_table.sector_override_requested.connect(   # v9 Phase 11
+            self._set_sector_override
         )
         self.results_table.rows_unhide_requested.connect(self._unhide_rows)
         self.results_table.rows_unhide_all_requested.connect(
@@ -4246,6 +4258,22 @@ class MainWindow(QMainWindow):
                 if isinstance(s, str) and s.strip()
             ]
         return list(self._symbols)
+
+    def _set_sector_override(self, symbols: list) -> None:
+        """Right-click → Set sector / industry… (v9.0.0 Phase 11)."""
+        from .sector_overrides import SetSectorDialog
+        syms = [s for s in symbols if s]
+        if not syms:
+            return
+        if SetSectorDialog(syms, self).exec():
+            self.log_panel.write_line(
+                f"Sector / industry override saved for {', '.join(syms[:8])}"
+                f"{' …' if len(syms) > 8 else ''} — it applies from the next scan.")
+
+    def _show_sector_overrides(self) -> None:
+        """Data → Sector / Industry Overrides… (v9.0.0 Phase 11)."""
+        from .sector_overrides import OverridesDialog
+        OverridesDialog(self).exec()
 
     def _bulk_fill_sectors(self):
         if self._sector_worker and self._sector_worker.isRunning():

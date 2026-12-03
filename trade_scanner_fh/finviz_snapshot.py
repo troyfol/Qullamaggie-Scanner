@@ -696,6 +696,11 @@ def flush_queue() -> int:
     sweep keeps the work it already paid for.
     """
     global _pending
+    try:                                   # v9.0.0 Phase 11: its sidecar store
+        from . import sector_industry as _si
+        _si.flush()
+    except Exception as exc:
+        log.debug("sector/industry flush failed: %s", exc)
     if not _pending:
         return 0
     batch, _pending = _pending, []

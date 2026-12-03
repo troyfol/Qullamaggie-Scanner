@@ -155,6 +155,23 @@ family's key, settings, ranges and defaults.
   `er_reaction_mode`, so `mode` always means off / filter / display.
 - A number with more decimals than its control has is rounded the way the
   control rounds it.
+- **Sector** and **Industry** (v9.0.0) take a list of names: `sectors` /
+  `industries`, `match` (`"include"` keeps only those, `"exclude"` keeps the
+  rest) and `keep_unknown` (keep stocks the app has no sector / industry for).
+  An empty list keeps every stock, so the row only shows its column. Names
+  match without regard to case. A stock's sector is finviz's where the app
+  has it, else the sector map's, and your own override (Data → Sector /
+  Industry Overrides…) wins over both — so your own group names work here
+  too. These hold today's classification: a backtest refuses them unless
+  `allow_non_pit` is set.
+
+  ```json
+  "indicators": {
+    "sector": {"mode": "filter", "sectors": ["Technology", "Healthcare"]},
+    "industry": {"mode": "filter", "match": "exclude",
+                 "industries": ["Biotechnology"]}
+  }
+  ```
 
 ### score
 

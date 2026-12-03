@@ -192,11 +192,15 @@ def test_describe_lists_every_entry_and_is_json():
     # finviz snapshot (no history kept) — a future snapshot-backed family
     # cannot slip in flagged point-in-time, and no other family is flagged
     # current-only. Phases 8 and 9 rely on the flag.
+    # v9.0.0 Phase 11: and the classification families, which hold TODAY's
+    # sector / industry (finviz, the sector map, the owner's overrides).
     from trade_scanner_fh.filters.spec import NEEDS_SNAPSHOT
+    classification = {"sector", "industry"}
     for e in d:
-        assert (e["point_in_time"] is False) == (NEEDS_SNAPSHOT in e["needs"]), e["key"]
+        assert (e["point_in_time"] is False) == (
+            NEEDS_SNAPSHOT in e["needs"] or e["key"] in classification), e["key"]
     assert [e["key"] for e in d if e["kind"] == "standard"
-            and not e["point_in_time"]] == ["fcf_ni_proxy"]
+            and not e["point_in_time"]] == ["fcf_ni_proxy", "sector", "industry"]
     assert set(R.non_point_in_time_keys()) == {
         e["key"] for e in d if not e["point_in_time"]}
 
@@ -242,8 +246,14 @@ def test_stage_and_display_flag_agree_on_every_value(spec):
     rng = random.Random(hash(spec.key) & 0xFFFF)
     flagged_any = rejected_any = 0
     for trial in range(60):
-        pf = _params_for(spec, display=False)
-        pd_ = _params_for(spec, display=True)
+        over = {}
+        if spec.key in ("sector", "industry"):      # v9.0.0 Phase 11: a name list
+            names = "sectors" if spec.key == "sector" else "industries"
+            over = {f"{spec.key}_{names}": ("Technology", "Energy"),
+                    f"{spec.key}_match": rng.choice(["include", "exclude"]),
+                    f"{spec.key}_keep_unknown": rng.random() < 0.5}
+        pf = _params_for(spec, display=False, **over)
+        pd_ = _params_for(spec, display=True, **over)
         cols = _probe_columns(spec, pf)
         # values straddling every threshold the family reads
         row = {"symbol": "T", "close": 100.0, "price": 100.0}
@@ -252,6 +262,8 @@ def test_stage_and_display_flag_agree_on_every_value(spec):
                 row[c] = rng.choice([50.0, 99.9, 100.0, 100.1, 150.0])
             elif c == "range_stair":
                 row[c] = rng.choice([True, False])
+            elif spec.key in ("sector", "industry"):
+                row[c] = rng.choice(["Technology", "energy", "Utilities", None, ""])
             elif c == "range_stair_short_pct":
                 row[c] = pf.range_stair_max_short + rng.choice([-10.0, -0.01, 0.0, 0.01, 10.0])
             else:
@@ -318,7 +330,8 @@ def test_v820_panel_rows_and_sections_keep_their_order(_qapp):
     got = [it[1] for it in R.panel_layout() if it[0] in ("section", "collapsible")]
     # v9.0.0 Phase 5 added one collapsible sub-section (inside Earnings
     # Filters); every v8.2.0 caption keeps its order around it.
-    v9_titles = {"Analyst Estimate Revisions"}
+    v9_titles = {"Analyst Estimate Revisions",
+                 "Sector / Industry"}                   # v9.0.0 Phase 11
     assert [t for t in titles if t not in ("Filter", "Display")] == [
         t for t in got if t not in v9_titles]
     assert v9_titles <= set(got)

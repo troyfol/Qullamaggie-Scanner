@@ -281,6 +281,17 @@ def _fetch_one_ticker(
     except Exception as exc:
         log.debug("finviz snapshot harvest failed for %s: %s", sym, exc)
 
+    # v9.0.0 (Phase 11): the sector and industry ride on the same page's
+    # header. Buffered into their own store (sector_industry.parquet, never
+    # the snapshot store); isolated like the snapshot.
+    try:
+        _cats = finviz_client.last_categories()
+        if _cats:
+            from . import sector_industry as _si
+            _si.queue(sym, _cats)
+    except Exception as exc:
+        log.debug("finviz sector/industry harvest failed for %s: %s", sym, exc)
+
     # v9.0.0 (Phase 5): the consensus history rides on the same page. Stored
     # per ticker by every `ty=ea` fetch; isolated exactly like the snapshot —
     # it can never change what the earnings fill reports.
@@ -459,6 +470,11 @@ def _flush_next_dates_to_cache(
 def _finalize_fill(affected_tickers: list[str]) -> None:
     """End-of-fill: refresh YoY across the parquet + one reconcile."""
     fill_framework.finalize_fill(affected_tickers)
+    try:                                   # v9.0.0 Phase 11: buffered sectors
+        from . import sector_industry as _si
+        _si.flush()
+    except Exception as exc:
+        log.debug("sector/industry flush at fill end failed: %s", exc)
 
 
 # ──────────────────────────────────────────────────────────────────────
