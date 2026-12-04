@@ -1,6 +1,6 @@
 # Trading Scanner — Finnhub Fork (`trade_scanner_fh`)
 
-![Trading Scanner — full scan view](scan8.png)
+![Trading Scanner — full scan view](new_cover.png)
 
 A PyQt6 desktop application, plus a command-line twin, that screens the
 entire US equity universe (~12,800 symbols) against 166 filter families:
