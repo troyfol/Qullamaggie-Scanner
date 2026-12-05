@@ -146,6 +146,15 @@ def _isolate_main_window(monkeypatch, tmp_path_factory):
                 f"install a fake backend with monkeypatch")
     monkeypatch.setattr(_notify, "_Win32", _NoWin32)
     monkeypatch.setattr(_jobs, "_BACKEND", _NoTaskScheduler())
+    # 9.2.0: every finished window scan saves an in-app run file beside
+    # DATA_DIR (gui/app_runs.py) - for a test that would be the package
+    # folder or the shared pytest base folder. Each test gets its own.
+    try:
+        from trade_scanner_fh.gui import app_runs as _app_runs
+        _runs_dir = state_dir / "app_runs"
+        monkeypatch.setattr(_app_runs, "app_runs_dir", lambda: _runs_dir)
+    except ImportError:
+        pass
     try:
         from trade_scanner_fh.gui import main_window as _mw
         from trade_scanner_fh.gui import earnings_coordinator as _ec

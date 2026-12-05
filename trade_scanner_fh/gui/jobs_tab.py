@@ -61,7 +61,7 @@ def _opt(argv: list, flag: str) -> str:
 
 
 def build_argv(kind: str, *, preset="", path="", out="", allow_writes=False,
-               custom="") -> list:
+               custom="", styled=False) -> list:
     """The CLI command a form describes (checked later by jobs.normalize_argv)."""
     if kind == "preset":
         argv = ["scan", "--preset", preset]
@@ -82,6 +82,8 @@ def build_argv(kind: str, *, preset="", path="", out="", allow_writes=False,
         argv += ["--out", out]
     if allow_writes and kind in ("preset", "spec"):
         argv.append("--allow-writes")
+    if styled and kind in ("preset", "spec"):
+        argv.append("--styled")
     return argv
 
 
@@ -138,6 +140,13 @@ class JobEntryDialog(QDialog):
             "the app is open)")
         form.addRow("", self.chk_writes)
 
+        self.chk_styled = QCheckBox(
+            "Also save an in-app file (the Runs tab opens it styled, like the scanner)")
+        self.chk_styled.setToolTip(
+            "Writes <results>.tsfh.parquet beside the results: every column, including the "
+            "hidden ones behind red-on-fail cells, match colours and Chg (9.2.0).")
+        form.addRow("", self.chk_styled)
+
         self.edit_custom = QLineEdit()
         self.edit_custom.setPlaceholderText(
             'e.g. scan --spec "C:\\specs\\momo.json" --out "C:\\results\\momo.xlsx"')
@@ -183,6 +192,7 @@ class JobEntryDialog(QDialog):
         self.combo_kind.currentIndexChanged.connect(self._refresh)
         self.combo_preset.currentIndexChanged.connect(self._refresh)
         self.chk_writes.toggled.connect(self._refresh)
+        self.chk_styled.toggled.connect(self._refresh)
         self._refresh()
 
     # ── state ────────────────────────────────────────────────────────────
@@ -202,6 +212,7 @@ class JobEntryDialog(QDialog):
             self.edit_path.setText(_opt(job.argv, "--spec") or _opt(job.argv, "--config"))
             self.edit_out.setText(_opt(job.argv, "--out"))
             self.chk_writes.setChecked("--allow-writes" in job.argv)
+            self.chk_styled.setChecked("--styled" in job.argv)
         hh, mm = (int(x) for x in job.time.split(":"))
         self.time_edit.setTime(QTime(hh, mm))
         for i, chk in enumerate(self.day_checks):
@@ -216,7 +227,8 @@ class JobEntryDialog(QDialog):
                           path=self.edit_path.text().strip(),
                           out=self.edit_out.text().strip(),
                           allow_writes=self.chk_writes.isChecked(),
-                          custom=self.edit_custom.text().strip())
+                          custom=self.edit_custom.text().strip(),
+                          styled=self.chk_styled.isChecked())
 
     def days(self) -> list:
         return [i for i, c in enumerate(self.day_checks) if c.isChecked()]
@@ -228,15 +240,15 @@ class JobEntryDialog(QDialog):
     def _refresh(self):
         k = self.kind()
         show = {
-            "preset": (self.combo_preset, self._out_row, self.chk_writes),
-            "spec": (self._path_row, self._out_row, self.chk_writes),
+            "preset": (self.combo_preset, self._out_row, self.chk_writes, self.chk_styled),
+            "spec": (self._path_row, self._out_row, self.chk_writes, self.chk_styled),
             "backtest": (self._path_row, self._out_row),
             "validate": (self._path_row,),
             "describe": (self._out_row,),
             "custom": (self.edit_custom,),
         }[k]
         for w in (self.combo_preset, self._path_row, self._out_row, self.chk_writes,
-                  self.edit_custom):
+                  self.chk_styled, self.edit_custom):
             self._form.setRowVisible(w, w in show)
         name = self.edit_name.text().strip() or "job"
         self.edit_out.setPlaceholderText({

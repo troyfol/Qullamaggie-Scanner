@@ -1078,6 +1078,21 @@ class MainWindow(QMainWindow):
         )
         settings_menu.addAction(self.act_advanced_settings)
 
+        # 9.2.0: every scan / lookup run in the app keeps an in-app file for
+        # the Runs tab (gui/app_runs.py). On by default.
+        from . import app_runs as _app_runs
+        self.act_save_app_runs = QAction("Save Every App Run (Runs Tab)", self)
+        self.act_save_app_runs.setCheckable(True)
+        self.act_save_app_runs.setChecked(_app_runs.enabled(self))
+        self.act_save_app_runs.setToolTip(
+            "Keep each scan or lookup run in the app as a file the Runs tab reopens "
+            "exactly as it looked (app_runs\ beside scanner_data\; the newest "
+            f"{_app_runs.APP_RUNS_MAX_RUNS} runs or "
+            f"{_app_runs.APP_RUNS_MAX_BYTES // 1024 ** 3} GB, ☆ Keep runs excepted).")
+        self.act_save_app_runs.toggled.connect(
+            lambda on: self._qsettings().setValue(_app_runs.SETTINGS_KEY, bool(on)))
+        settings_menu.addAction(self.act_save_app_runs)
+
         # --- Scans menu (F3, 2026-06) ---
         # Quick Export (no-dialog XLSX snapshot) + the in-app scan
         # scheduler management dialog.
@@ -6761,6 +6776,10 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 log.error("watchlist diff after scan failed: %s", exc)
             self._carry_chg_into_pools()
+        # 9.2.0: a finished (not stopped, not crashed) run keeps an in-app
+        # file for the Runs tab. After the diff, so Chg is in it.
+        if not (scan_stopped or scan_crashed):
+            self._save_app_run(lookup=is_lookup)
 
         # Reconcile the column order against the new scan's columns: what
         # was on screen keeps its place, columns whose filter was switched
@@ -6902,6 +6921,25 @@ class MainWindow(QMainWindow):
             log.error("scheduler scan-completion hook failed: %s", exc)
 
     # ── F2 watchlist diffing ──────────────────────────────────────────
+
+    def _save_app_run(self, *, lookup: bool) -> None:
+        """9.2.0: save the finished run for the Runs tab (gui/app_runs.py).
+        Where it came from: the Command tab sets `_run_origin` (source, name)
+        before it starts a run; the in-app scheduler has a pending entry."""
+        try:
+            from . import app_runs
+            origin = self.__dict__.pop("_run_origin", None)
+            sched = self.__dict__.get("_scan_scheduler")
+            pending = getattr(sched, "_pending", None) if sched is not None else None
+            if origin:
+                source, name = origin
+            elif pending is not None:
+                source, name = "scheduled", getattr(pending, "label", None)
+            else:
+                source, name = "window", None
+            app_runs.save_from_window(self, lookup=lookup, source=source, name=name)
+        except Exception as exc:                          # noqa: BLE001
+            log.warning("App run not saved: %s", exc)
 
     def _scan_history_key(self) -> str:
         """Preset half of the scan-history key: the currently selected

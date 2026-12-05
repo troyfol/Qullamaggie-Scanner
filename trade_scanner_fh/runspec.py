@@ -1040,13 +1040,18 @@ def run_spec(spec, *, allow_writes: bool = False, out_path=None,
              spec_path=None, presets_folder=None,
              progress: Optional[Callable] = None,
              say: Optional[Callable] = None,
-             should_stop: Optional[Callable] = None) -> RunOutput:
+             should_stop: Optional[Callable] = None,
+             styled: bool = False) -> RunOutput:
     """Resolve and run `spec` (a dict, or a path to a JSON file). Returns
     the per-period frames and the run report; writes the results and the
     report when the spec (or `out_path`) gives a path.
 
     `presets_folder`: where `base.preset` is looked up (default: the data
     directory's presets/).
+
+    `styled` (9.2.0, CLI `--styled`): also write the in-app run file
+    `<results>.tsfh.parquet` beside the results (every column, including the
+    hidden styling ones; see runfile.py). Needs an output path.
 
     Raises SpecError (invalid spec), WritesRefused (writes without
     `allow_writes`) or StoreError (the store cannot serve the run)."""
@@ -1065,7 +1070,8 @@ def run_spec(spec, *, allow_writes: bool = False, out_path=None,
     check_writes(resolved, allow_writes)
     args = (spec, resolved, universe, cached_syms, cached, latest)
     kw = dict(out_path=out_path, spec_path=spec_path, progress=progress,
-              say=say, should_stop=should_stop, t0=t0, started=started)
+              say=say, should_stop=should_stop, t0=t0, started=started,
+              styled=styled)
     if not resolved.settings.refresh_revisions_passers:
         return _run_resolved(*args, **kw)
     # 9.1.0: a writing run takes the app's one-copy guard for its whole run.
@@ -1087,11 +1093,14 @@ def app_open_message() -> str:
 
 def _run_resolved(spec, resolved, universe, cached_syms, cached, latest, *,
                   out_path, spec_path, progress, say, should_stop, t0,
-                  started) -> RunOutput:
+                  started, styled=False) -> RunOutput:
     """The run itself, once the spec is resolved and its writes are cleared."""
     out_cfg = output_settings(
         spec, out_path=out_path,
         base_dir=Path(spec_path).parent if spec_path is not None else None)
+    if styled and out_cfg["path"] is None:
+        raise SpecError(["--styled needs an output path (--out or output.path): the "
+                         "in-app file is written beside the results"])
     if out_cfg["path"] is not None:
         _check_output_path(out_cfg["path"])
         if out_cfg["report"] is not None:
@@ -1177,10 +1186,54 @@ def _run_resolved(spec, resolved, universe, cached_syms, cached, latest, *,
         if out_cfg["report"] is not None:
             mark_new(report, previous_symbols(out_cfg["report"]))
         out.files = write_outputs(out, out_cfg)
+        if styled:
+            from . import runfile
+            out.files["styled"] = runfile.styled_path_for(out_cfg["path"])
         report["outputs"] = {k: str(v) for k, v in out.files.items()}
+        if styled:
+            _check_output_path(out.files["styled"])
+            write_styled(out, out.files["styled"], name=_run_name(resolved, spec_path))
         if out_cfg["report"] is not None:
             _atomic_text(out_cfg["report"], json.dumps(report, indent=2, default=str))
     return out
+
+
+JOB_ENV = "TRADE_SCANNER_FH_JOB"     # set by jobs.run_job while a job's command runs
+
+
+def _run_name(resolved, spec_path) -> str:
+    """What the in-app file is called in the Runs tab: the job's name, else
+    the spec file's name, else the base preset."""
+    job = os.environ.get(JOB_ENV, "").strip()
+    if job:
+        return job
+    if spec_path is not None and resolved.base_preset is None:
+        return Path(spec_path).stem
+    return resolved.base_preset or (Path(spec_path).stem if spec_path else "scan")
+
+
+def write_styled(out: "RunOutput", path, *, name: str, source: Optional[str] = None) -> Path:
+    """Write `out` as an in-app run file (9.2.0). The command line has no
+    watch-list history, so Chg is taken from the report's `new`: "NEW" for a
+    ticker the previous run did not have, blank otherwise; no Chg when there
+    was nothing to compare with (the app's rule for a first run)."""
+    from . import runfile
+    new_by = {p.get("label"): p.get("new") for p in out.report.get("periods", [])}
+    frames = {}
+    for lbl in out.period_order:
+        df = out.frames.get(lbl)
+        if df is None:
+            continue
+        df = df.copy()
+        new = new_by.get(lbl)
+        if isinstance(new, list) and "symbol" in df.columns and "chg" not in df.columns:
+            nset = set(new)
+            df["chg"] = df["symbol"].astype(str).map(lambda s: "NEW" if s in nset else "")
+        frames[lbl] = df
+    if source is None:
+        source = "job" if os.environ.get(JOB_ENV, "").strip() else "cli"
+    return runfile.write_run_file(path, frames, list(out.period_order), report=out.report,
+                                  kind=out.report.get("kind", "scan"), source=source, name=name)
 
 
 def _lookup_params(p, display_only):

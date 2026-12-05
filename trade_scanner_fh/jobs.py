@@ -316,6 +316,8 @@ def normalize_argv(argv: list, *, name: str) -> list:
             out.append("--allow-writes")
         if a.quiet:
             out.append("--quiet")
+        if a.styled:
+            out.append("--styled")
     elif cmd == "backtest":
         conf = Path(_abs(a.config))
         if not conf.is_file():
@@ -716,6 +718,9 @@ def run_job(name: str, *, toast: bool = True) -> int:
     captured = io.StringIO()
     code = 1
     from . import cli
+    from .runspec import JOB_ENV
+    prior_job = os.environ.get(JOB_ENV)
+    os.environ[JOB_ENV] = job.name      # names the in-app file of a --styled scan
     with open(log_path, "w", encoding="utf-8") as err:
         err.write(f"Scheduled job '{job.name}' started {started.isoformat(timespec='seconds')}\n"
                   f"Trade_Scanner_CLI {job.command_line()}\n\n")
@@ -734,6 +739,10 @@ def run_job(name: str, *, toast: bool = True) -> int:
             for h in list(scanner_log.handlers):     # cli.main pointed them at `err`
                 if getattr(h, "stream", None) is err:
                     scanner_log.removeHandler(h)
+            if prior_job is None:
+                os.environ.pop(JOB_ENV, None)
+            else:
+                os.environ[JOB_ENV] = prior_job
     text_out = captured.getvalue()
     payload = None
     with contextlib.suppress(ValueError):

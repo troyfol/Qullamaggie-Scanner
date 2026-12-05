@@ -1,7 +1,7 @@
 """Trade Scanner command line (v9.0.0, Phase 8) — scans with no window.
 
     Trade_Scanner_CLI scan (--spec FILE | --preset NAME) [--out PATH] [--allow-writes]
-                           [--quiet] [--toast] [--label TEXT]
+                           [--quiet] [--styled] [--toast] [--label TEXT]
     Trade_Scanner_CLI validate --spec FILE
     Trade_Scanner_CLI describe [--out FILE]
     Trade_Scanner_CLI backtest --config FILE [--out DIR] [--quiet] [--toast] [--label TEXT]
@@ -120,7 +120,7 @@ def cmd_scan(args) -> int:
             say = (lambda _l: None) if args.quiet else _err
             out = runspec.run_spec(spec, allow_writes=args.allow_writes,
                                    out_path=out_path, progress=_Progress(args.quiet),
-                                   say=say)
+                                   say=say, styled=args.styled)
             return _scan_done(args, out)
         spec = runspec.read_spec_file(spec_path)
         out_path = Path(args.out) if args.out else None
@@ -134,7 +134,8 @@ def cmd_scan(args) -> int:
         say = (lambda _l: None) if args.quiet else _err
         out = runspec.run_spec(spec, allow_writes=args.allow_writes,
                                out_path=out_path, spec_path=spec_path,
-                               progress=_Progress(args.quiet), say=say)
+                               progress=_Progress(args.quiet), say=say,
+                               styled=args.styled)
     except runspec.SpecError as exc:
         return _failure(runspec.EXIT_INVALID, "invalid spec", exc.errors)
     except runspec.WritesRefused as exc:
@@ -345,6 +346,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "writes estimate revisions; refused while the app is open)")
     s.add_argument("--quiet", action="store_true",
                    help="no progress; the report still goes to stdout")
+    s.add_argument("--styled", action="store_true",
+                   help="also write the in-app file <results>.tsfh.parquet beside the "
+                        "results: every column, so the app's Runs tab opens it styled")
     _toast_args(s)
     s.set_defaults(func=cmd_scan)
     v = sub.add_parser("validate", help="resolve and check a spec without scanning")
