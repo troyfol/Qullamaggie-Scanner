@@ -1,6 +1,7 @@
 """Acceptance tests for the quarter-series filters (spec Part 4).
 
-T1-T8 are transcribed verbatim from `earnings-filters-spec.md`; the
+T1-T8 are transcribed verbatim from the original earnings-filters spec
+(`earnings-filters-spec.md`, removed from the repository in 9.2.0); the
 remaining tests cover the shared rules (Part 3) and the pool/cap
 construction that the acceptance tests take as given.
 """

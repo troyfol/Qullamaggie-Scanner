@@ -1651,8 +1651,6 @@ modules, 12 `gui/` modules, 1 `tools/` helper, 74 files under `tests/`).
 | `finnhub_client.py` | 409 | Finnhub REST primitives (rate limiter, key storage, /stock/earnings, /calendar/earnings, /stock/profile2, failure-kind sentinels) | `fetch_earnings_history`, `fetch_calendar_earnings_window`, `fetch_earnings_dates`, `fetch_company_profile`, `fetch_sector`, `verify_api_key`, `get_api_key`, `set_api_key`, `last_failure_kind` |
 | `hotkey.py` | 522 | Qt-free per-row HOTKEY ticker sender (testable headless) | `HotkeyConfig`, `send_ticker` |
 | `tradestation.py` | 237 | TradeStation watchlist bridge | `TradeStationBridge` |
-| `tools/set_zacks_cookies.py` | 136 | One-shot CLI cookie-injection helper | `main`, `_live_test`, `_read_interactive` |
-| `tools/hotkey_probe.py` | 198 | Standalone staged TradeStation hotkey bisection probe (**SIM-mode only**) | `--list-config`, `--stage click-only\|type\|full` |
 
 ### GUI package (`gui/`)
 | File | Lines | Role | Key entry points |
@@ -3950,7 +3948,7 @@ Independent of the bulk **Send to Watchlist** flow (which pushes the entire resu
 
 **Cue interception:** `MainWindow.eventFilter` is installed on `results_table.viewport()`. When `_hotkey_enabled` is True AND the QMouseEvent matches `_hotkey_cfg.cue` (button + modifiers), the filter resolves the row under the cursor via `view.indexAt(event.position().toPoint())`, selects it for visual feedback, dispatches `send_ticker` on a daemon `threading.Thread` so the GUI stays responsive, and returns True to swallow the event (suppresses the table's normal context menu / drag-select side effects). When the toggle is off, the filter passes through and the cue (e.g. right-click) does its normal table thing.
 
-**Safety — lowercase typing (v5.2.0):** `send_ticker` (and the bulk `tradestation.py` bridge) type the symbol in **lowercase**. `pyautogui.typewrite` produces capital letters by *holding Shift around each letter*, and `Shift`+letter collides with platform order-entry hotkeys — notably **TradeStation's chart Trade Bar**, where each capital of an UPPERCASE ticker fired a separate order hotkey (staging/submitting orders and splitting the symbol across the order bar and the command line). Lowercase letters carry no modifier, so they can't trigger a modifier+key hotkey; symbol entry is case-insensitive (`sdot` → SDOT) so search/load still works. A module-level `HOTKEY_FOCUS_DIAGNOSTICS` flag (default off) can re-enable per-send foreground/focused-window logging via `GetGUIThreadInfo` for future input-routing triage; `trade_scanner_fh/tools/hotkey_probe.py` is a standalone, staged (click-only / type / full) bisection probe for the same purpose (**SIM-mode only**).
+**Safety — lowercase typing (v5.2.0):** `send_ticker` (and the bulk `tradestation.py` bridge) type the symbol in **lowercase**. `pyautogui.typewrite` produces capital letters by *holding Shift around each letter*, and `Shift`+letter collides with platform order-entry hotkeys — notably **TradeStation's chart Trade Bar**, where each capital of an UPPERCASE ticker fired a separate order hotkey (staging/submitting orders and splitting the symbol across the order bar and the command line). Lowercase letters carry no modifier, so they can't trigger a modifier+key hotkey; symbol entry is case-insensitive (`sdot` → SDOT) so search/load still works. A module-level `HOTKEY_FOCUS_DIAGNOSTICS` flag (default off) can re-enable per-send foreground/focused-window logging via `GetGUIThreadInfo` for future input-routing triage.
 
 **Return click (optional):** when `return_click_x/y` are set, an extra click fires AFTER the end-sequence keystroke. Use case — pair with the `Enter key (selected row)` cue so the full loop is keyboard-only: arrow keys move through the table, Enter fires the send (primary click → type → end-key → return click brings focus back to the scanner), arrow keys move again. The wait between the end-key and the return click is its **own** `return_delay_ms` knob (the *Delay end-key → return click* spinbox, default 200 ms) — independent of the click → type `delay_ms` — so the target app's submit-processing time can be tuned separately from its focus-acquisition time. (Pre-v5.3.0 configs that predate this field inherit their saved `delay_ms` on load, preserving prior behavior.) Toggle off via the `Clear` button next to the position label.
 
@@ -4840,6 +4838,11 @@ of whether the sweep ever runs.
   that on).
 - Under the hood: the scan display code was moved out of the scan-done handler
   into one method that both a live scan and a reopened run use.
+- Repository cleanup: removed the unused `scan8.png`, the original
+  `earnings-filters-spec.md` (its rules are in the README's quarter-series
+  section), five one-off diagnostic scripts from `trade_scanner_fh/tests/`,
+  and the `trade_scanner_fh/tools/` helpers (`hotkey_probe.py`,
+  `set_zacks_cookies.py`; the app refreshes Zacks cookies itself).
 
 ### v9.1.0 — scheduled jobs and toasts from the command line, store guards (2026-12)
 
