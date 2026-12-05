@@ -34,7 +34,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
     QProgressBar, QPushButton, QSpinBox, QSplitter, QStatusBar,
-    QTextEdit, QToolButton, QVBoxLayout, QWidget,
+    QTabWidget, QTextEdit, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .. import __version__, config, finnhub_client, scan_history
@@ -329,6 +329,10 @@ class MainWindow(QMainWindow):
         # windows (bare test shells never start it). Entries load from
         # scanner_data/schedules.json (corrupt-file-safe).
         self._scheduler.start()
+        # 9.2.0: notice background jobs that finish while the app is open.
+        from .job_watch import JobWatcher
+        self._job_watcher = JobWatcher(self)
+        self._job_watcher.start()
 
         self._startup()
 
@@ -1092,6 +1096,17 @@ class MainWindow(QMainWindow):
         self.act_save_app_runs.toggled.connect(
             lambda on: self._qsettings().setValue(_app_runs.SETTINGS_KEY, bool(on)))
         settings_menu.addAction(self.act_save_app_runs)
+        from .job_watch import AUTO_OPEN_KEY as _AUTO_OPEN_KEY
+        self.act_auto_open_jobs = QAction("Open Finished Background Jobs Automatically", self)
+        self.act_auto_open_jobs.setCheckable(True)
+        self.act_auto_open_jobs.setChecked(
+            self._qsettings().value(_AUTO_OPEN_KEY, False) in (True, "true", "1", 1))
+        self.act_auto_open_jobs.setToolTip(
+            "Off: a finished background job shows an 'Open / Dismiss' bar above the results. "
+            "On: it opens straight away when no scan is running.")
+        self.act_auto_open_jobs.toggled.connect(
+            lambda on: self._qsettings().setValue(_AUTO_OPEN_KEY, bool(on)))
+        settings_menu.addAction(self.act_auto_open_jobs)
 
         # --- Scans menu (F3, 2026-06) ---
         # Quick Export (no-dialog XLSX snapshot) + the in-app scan
@@ -1198,6 +1213,20 @@ class MainWindow(QMainWindow):
         results_vbox = QVBoxLayout(results_container)
         results_vbox.setContentsMargins(0, 0, 0, 0)
         results_vbox.setSpacing(2)
+
+        # 9.2.0: "viewing a saved run" banner and "background job finished"
+        # bar (gui/run_view.py, gui/job_watch.py). Both hidden until needed.
+        from .run_view import BANNER_STYLE, JOB_BAR_STYLE, RunView, make_bar
+        banner, banner_label, banner_btns = make_bar(
+            "runBanner", BANNER_STYLE, ["Load its settings", "Back to live results"])
+        self.run_view = RunView(self, banner, banner_label, banner_btns)
+        results_vbox.addWidget(banner)
+        self._job_bar, self._job_bar_label, job_btns = make_bar(
+            "jobBar", JOB_BAR_STYLE, ["Open", "Dismiss"])
+        self._job_bar_record = None
+        job_btns["Open"].clicked.connect(self._open_job_bar_run)
+        job_btns["Dismiss"].clicked.connect(self._job_bar.hide)
+        results_vbox.addWidget(self._job_bar)
 
         # Rows here and below wrap (FlowLayout, v8.0.1): as single-line
         # QHBoxLayouts they made the window at least 2,116 px wide, wider
@@ -1564,13 +1593,28 @@ class MainWindow(QMainWindow):
         self.results_table.installEventFilter(self)
         results_vbox.addWidget(self.results_table, 1)
 
-        right_splitter.addWidget(results_container)
+        # 9.2.0: the results area is a tab beside the Runs explorer (built
+        # on first view: it reads the run folders), and the log a tab beside
+        # the Command tab.
+        self.results_tabs = QTabWidget()
+        self.results_tabs.addTab(results_container, "Results")
+        self._runs_page = QWidget()
+        QVBoxLayout(self._runs_page).setContentsMargins(0, 0, 0, 0)
+        self.runs_tab = None
+        self.results_tabs.addTab(self._runs_page, "Runs")
+        self.results_tabs.currentChanged.connect(self._on_results_tab)
+        right_splitter.addWidget(self.results_tabs)
 
         self.log_panel = LogPanel()
         self.log_panel.btn_blacklist_errors.clicked.connect(
             self._send_ohlcv_errors_to_blacklist
         )
-        right_splitter.addWidget(self.log_panel)
+        from .command_panel import CommandPanel
+        self.command_panel = CommandPanel(self)
+        self.bottom_tabs = QTabWidget()
+        self.bottom_tabs.addTab(self.log_panel, "Log")
+        self.bottom_tabs.addTab(self.command_panel, "Command")
+        right_splitter.addWidget(self.bottom_tabs)
         right_splitter.setSizes([500, 200])
 
         top_splitter.addWidget(right_splitter)
@@ -6710,6 +6754,9 @@ class MainWindow(QMainWindow):
         self.btn_stop.setEnabled(False)
 
         # Cache per-period results — used by the dropdown + Excel export
+        view = self.__dict__.get("run_view")      # 9.2.0: a new run ends a saved-run view
+        if view is not None:
+            view.end()
         self._period_results = dict(getattr(result, "period_results", {}))
         self._period_order = list(getattr(result, "period_order", []))
         # v9.0.0 (Phase 7): what the Score… dialog re-scores from — the
@@ -6780,7 +6827,87 @@ class MainWindow(QMainWindow):
         # file for the Runs tab. After the diff, so Chg is in it.
         if not (scan_stopped or scan_crashed):
             self._save_app_run(lookup=is_lookup)
+        panel = self.__dict__.get("command_panel")
+        if panel is not None:
+            try:
+                panel.on_window_run_done(stopped=scan_stopped, crashed=scan_crashed)
+            except Exception as exc:                      # noqa: BLE001
+                log.warning("Command tab update after the run failed: %s", exc)
 
+        self._show_period_results()
+        df = self._last_results_df
+
+        n_pass = len(df) if df is not None else 0
+        n_err = len(getattr(result, "errors", []))
+        total_unique = (
+            len(result.total_unique_symbols())
+            if hasattr(result, "total_unique_symbols") else n_pass
+        )
+
+        self.btn_send.setEnabled(n_pass > 0)
+        self.btn_export.setEnabled(n_pass > 0)
+        self.btn_excel.setEnabled(n_pass > 0)
+
+        if is_lookup:
+            # Lookups leave the session counter and the scheduler alone.
+            self._worker = None
+            self._finish_lookup(result)
+            return
+
+        # Pre-transfer summary
+        if n_err == 0:
+            if len(self._period_order) > 1:
+                summary = (f"{n_pass} in {self._active_period} | "
+                           f"{total_unique} unique across {len(self._period_order)} periods")
+            else:
+                summary = f"{n_pass} tickers passed all filters, 0 data warnings"
+            color = "#4caf50"
+        else:
+            summary = f"{n_pass} tickers passed, {n_err} had errors -- review log"
+            color = "#ff9800"
+
+        self.summary_label.setText(f"  {summary}  ")
+        self.summary_label.setStyleSheet(
+            f"font-size: 13px; padding: 6px; background: {color}; "
+            "color: white; border-radius: 4px; font-weight: bold;"
+        )
+
+        self.status.showMessage(
+            f"Scan complete: {total_unique} unique results in "
+            f"{getattr(result, 'elapsed_sec', 0):.1f}s"
+        )
+
+        self._worker = None
+
+        # Track session history — union over ALL periods (so a ticker that
+        # qualified in any period is counted once for session-dedup).
+        if hasattr(result, "total_unique_symbols"):
+            self._session_seen.update(result.total_unique_symbols())
+        self._session_scan_count += 1
+        self.session_label.setText(
+            f"Session: {self._session_scan_count} scans, "
+            f"{len(self._session_seen)} tickers seen"
+        )
+
+        # F3: notify the scheduler so a scheduled scan can auto
+        # quick-export + toast on completion. No-op for manual scans
+        # (no pending entry) and for bare test shells (no scheduler in
+        # __dict__). Guarded — a scheduler failure must never break
+        # scan completion.
+        try:
+            sched = self.__dict__.get("_scan_scheduler")
+            if sched is not None:
+                sched.on_scan_completed()
+        except Exception as exc:
+            log.error("scheduler scan-completion hook failed: %s", exc)
+
+    # ── F2 watchlist diffing ──────────────────────────────────────────
+
+    def _show_period_results(self) -> None:
+        """Show `_period_results` / `_period_order` in the results table:
+        column order, the timeframe list, view filters, populate, hidden
+        types and rows, the Score dialog. Shared by a finished scan and a
+        reopened saved run (9.2.0), so both display through the same code."""
         # Reconcile the column order against the new scan's columns: what
         # was on screen keeps its place, columns whose filter was switched
         # off drop out, and NEW columns go to the right (v8.0.2 — they used
@@ -6856,71 +6983,61 @@ class MainWindow(QMainWindow):
         # An open Score… dialog shows statuses for the new results.
         self._refresh_score_dialog()
 
-        n_pass = len(df) if df is not None else 0
-        n_err = len(getattr(result, "errors", []))
-        total_unique = (
-            len(result.total_unique_symbols())
-            if hasattr(result, "total_unique_symbols") else n_pass
-        )
+    # ── 9.2.0: Runs tab, saved runs, background jobs ─────────────────────
 
-        self.btn_send.setEnabled(n_pass > 0)
-        self.btn_export.setEnabled(n_pass > 0)
-        self.btn_excel.setEnabled(n_pass > 0)
+    def _on_results_tab(self, index: int) -> None:
+        if self.results_tabs.widget(index) is self._runs_page and self.runs_tab is None:
+            from .runs_tab import RunsTab
+            self.runs_tab = RunsTab(self, self._runs_page)
+            self._runs_page.layout().addWidget(self.runs_tab)
 
-        if is_lookup:
-            # Lookups leave the session counter and the scheduler alone.
-            self._worker = None
-            self._finish_lookup(result)
+    def _refresh_runs_tab(self) -> None:
+        if self.runs_tab is not None:
+            self.runs_tab.reload()
+
+    def open_saved_run(self, path) -> bool:
+        """Open an in-app run file in the results table (the banner says so)."""
+        return self.run_view.open(path)
+
+    def _show_in_runs_tab(self, path) -> None:
+        idx = self.results_tabs.indexOf(self._runs_page)
+        self.results_tabs.setCurrentIndex(idx)
+        self._on_results_tab(idx)
+        if self.runs_tab is not None:
+            self.runs_tab.reload()
+            self.runs_tab.select_path(path)
+
+    def _on_background_job_finished(self, record: dict) -> None:
+        from .job_watch import AUTO_OPEN_KEY, openable
+        self._refresh_runs_tab()
+        target = openable(record)
+        auto = self._qsettings().value(AUTO_OPEN_KEY, False) in (True, "true", "1", 1)
+        if auto and target is not None and self._worker is None:
+            self._open_record_target(target)
+            self.log_panel.write_line(f"Background job finished and opened: "
+                                      f"{record.get('summary', record.get('job'))}")
             return
+        self._job_bar_record = record
+        self._job_bar_label.setText(
+            f"<b>Background job finished:</b> {record.get('summary') or record.get('job')}")
+        self._job_bar.show()
 
-        # Pre-transfer summary
-        if n_err == 0:
-            if len(self._period_order) > 1:
-                summary = (f"{n_pass} in {self._active_period} | "
-                           f"{total_unique} unique across {len(self._period_order)} periods")
-            else:
-                summary = f"{n_pass} tickers passed all filters, 0 data warnings"
-            color = "#4caf50"
+    def _open_record_target(self, target) -> None:
+        from .. import runfile
+        if str(target).endswith(runfile.SUFFIX):
+            self.open_saved_run(target)
         else:
-            summary = f"{n_pass} tickers passed, {n_err} had errors -- review log"
-            color = "#ff9800"
+            self._show_in_runs_tab(target)
 
-        self.summary_label.setText(f"  {summary}  ")
-        self.summary_label.setStyleSheet(
-            f"font-size: 13px; padding: 6px; background: {color}; "
-            "color: white; border-radius: 4px; font-weight: bold;"
-        )
-
-        self.status.showMessage(
-            f"Scan complete: {total_unique} unique results in "
-            f"{getattr(result, 'elapsed_sec', 0):.1f}s"
-        )
-
-        self._worker = None
-
-        # Track session history — union over ALL periods (so a ticker that
-        # qualified in any period is counted once for session-dedup).
-        if hasattr(result, "total_unique_symbols"):
-            self._session_seen.update(result.total_unique_symbols())
-        self._session_scan_count += 1
-        self.session_label.setText(
-            f"Session: {self._session_scan_count} scans, "
-            f"{len(self._session_seen)} tickers seen"
-        )
-
-        # F3: notify the scheduler so a scheduled scan can auto
-        # quick-export + toast on completion. No-op for manual scans
-        # (no pending entry) and for bare test shells (no scheduler in
-        # __dict__). Guarded — a scheduler failure must never break
-        # scan completion.
-        try:
-            sched = self.__dict__.get("_scan_scheduler")
-            if sched is not None:
-                sched.on_scan_completed()
-        except Exception as exc:
-            log.error("scheduler scan-completion hook failed: %s", exc)
-
-    # ── F2 watchlist diffing ──────────────────────────────────────────
+    def _open_job_bar_run(self) -> None:
+        from .job_watch import openable
+        rec, self._job_bar_record = self._job_bar_record, None
+        self._job_bar.hide()
+        target = openable(rec or {})
+        if target is None:
+            self.log_panel.write_line("That job's results are not where its record says.")
+            return
+        self._open_record_target(target)
 
     def _save_app_run(self, *, lookup: bool) -> None:
         """9.2.0: save the finished run for the Runs tab (gui/app_runs.py).

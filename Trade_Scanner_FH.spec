@@ -152,6 +152,12 @@ a = Analysis(
         # the CLI it calls and the Qt-free toast are bundled here too.
         'trade_scanner_fh.jobs', 'trade_scanner_fh.notify',
         'trade_scanner_fh.single_instance', 'trade_scanner_fh.gui.jobs_tab',
+        # 9.2.0: saved run files, the Runs tab, the Command tab, the saved-run
+        # view and the background-job watcher (the gui ones load lazily).
+        'trade_scanner_fh.runfile', 'trade_scanner_fh.runs_index',
+        'trade_scanner_fh.gui.app_runs', 'trade_scanner_fh.gui.command_panel',
+        'trade_scanner_fh.gui.runs_tab', 'trade_scanner_fh.gui.run_view',
+        'trade_scanner_fh.gui.job_watch',
         # v9.0.0 Phase 9: the backtest harness (CLI `backtest`, Python API).
         'trade_scanner_fh.backtest',
         # v9.0.0 Phase 11: its statistics (Scorecard, ledger, extras).
@@ -284,6 +290,8 @@ b = Analysis(
         # 9.1.0: `schedule` + `--toast` (Qt-free) and the writes guard.
         'trade_scanner_fh.jobs', 'trade_scanner_fh.notify',
         'trade_scanner_fh.single_instance',
+        # 9.2.0: scan --styled writes the in-app run file.
+        'trade_scanner_fh.runfile',
     ],
     hookspath=[],
     hooksconfig={},
