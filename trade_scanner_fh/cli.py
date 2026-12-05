@@ -1,9 +1,17 @@
 """Trade Scanner command line (v9.0.0, Phase 8) — scans with no window.
 
-    Trade_Scanner_CLI scan --spec FILE [--out PATH] [--allow-writes] [--quiet]
+    Trade_Scanner_CLI scan (--spec FILE | --preset NAME) [--out PATH] [--allow-writes]
+                           [--quiet] [--toast] [--label TEXT]
     Trade_Scanner_CLI validate --spec FILE
     Trade_Scanner_CLI describe [--out FILE]
-    Trade_Scanner_CLI backtest --config FILE [--out DIR] [--quiet]   (v9.0.0, Phase 9)
+    Trade_Scanner_CLI backtest --config FILE [--out DIR] [--quiet] [--toast] [--label TEXT]
+    Trade_Scanner_CLI schedule add|list|remove|enable|disable|run|runs|sync ...  (9.1.0)
+
+9.1.0: `--toast` shows a Windows notification with the result (notify.py, no
+Qt); `scan --preset` runs a saved preset with no spec file; `schedule` runs
+any of the other commands at set times through Windows Task Scheduler
+(jobs.py) - the only command here that writes to the data folder (its job
+list), apart from `scan --allow-writes`.
 
 From source: ``python -m trade_scanner_fh.cli ...`` (with
 TRADE_SCANNER_FH_DATA_DIR pointing at a scanner_data folder). The frozen
@@ -49,7 +57,11 @@ def _logging(quiet: bool) -> None:
     root.propagate = False
 
 
+_LAST: dict = {}          # the last JSON written to stdout (for --toast)
+
+
 def _emit(obj) -> None:
+    _LAST["payload"] = obj
     sys.stdout.write(json.dumps(obj, indent=2, default=str) + "\n")
     sys.stdout.flush()
 
@@ -86,10 +98,30 @@ def _failure(code: int, kind: str, errors) -> int:
     return code
 
 
+def _preset_spec(name: str) -> dict:
+    """`scan --preset NAME` (9.1.0): a saved preset as it stands, no spec file."""
+    from . import runspec
+    return {"spec_version": runspec.SPEC_VERSION, "base": {"preset": name}}
+
+
+def _preset_out(name: str) -> Path:
+    import re
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") or "preset"
+    return Path.cwd() / f"{stem}_results.csv"
+
+
 def cmd_scan(args) -> int:
     from . import runspec
-    spec_path = Path(args.spec)
+    spec_path = Path(args.spec) if args.spec else None
     try:
+        if spec_path is None:
+            spec = _preset_spec(args.preset)
+            out_path = Path(args.out) if args.out else _preset_out(args.preset)
+            say = (lambda _l: None) if args.quiet else _err
+            out = runspec.run_spec(spec, allow_writes=args.allow_writes,
+                                   out_path=out_path, progress=_Progress(args.quiet),
+                                   say=say)
+            return _scan_done(args, out)
         spec = runspec.read_spec_file(spec_path)
         out_path = Path(args.out) if args.out else None
         if out_path is None and isinstance(spec, dict):
@@ -112,6 +144,10 @@ def cmd_scan(args) -> int:
     except Exception as exc:                      # noqa: BLE001
         _err(traceback.format_exc())
         return _failure(runspec.EXIT_ERROR, "error", [f"{type(exc).__name__}: {exc}"])
+    return _scan_done(args, out)
+
+
+def _scan_done(args, out) -> int:
     if not args.quiet:
         for lbl in out.period_order:
             _err(f"{lbl}: {len(out.frames.get(lbl, ())):,} result(s)")
@@ -140,6 +176,9 @@ def cmd_validate(args) -> int:
         return _failure(runspec.EXIT_ERROR, "error", [f"{type(exc).__name__}: {exc}"])
     st = res.settings
     writes = bool(st.refresh_revisions_passers)
+    # 9.1.0: would a writing run be refused right now? (probe only)
+    from . import config, single_instance
+    blocked = writes and single_instance.held_elsewhere(config.DATA_DIR)
     _emit({
         "ok": True, "exit_code": runspec.EXIT_OK, "version": __version__,
         "spec_version": runspec.SPEC_VERSION,
@@ -151,6 +190,7 @@ def cmd_validate(args) -> int:
         "sequenced": res.sequenced,
         "writes": writes,
         "needs_allow_writes": writes,
+        "writes_blocked_by_open_app": bool(blocked),
         "warnings": list(res.warnings),
         "resolved": runspec.spec_from_state(st, res.rows),
     })
@@ -199,6 +239,90 @@ def cmd_backtest(args) -> int:
     return runspec.EXIT_OK
 
 
+def _job_line(row: dict) -> str:
+    last = row.get("last_run") or {}
+    when = (last.get("started") or "").replace("T", " ")
+    tail = f"last {when}: {last.get('summary')}" if last else "not run yet"
+    state = "on" if row["enabled"] else "off"
+    if row.get("registered") is False:
+        state += ", task missing (run: schedule sync)"
+    return (f"  {row['name']}  [{row['time']} {row['days']}, {state}]\n"
+            f"      {row['command']}\n      next {row.get('next_run') or '-'}; {tail}")
+
+
+def cmd_schedule(args) -> int:
+    """9.1.0: scheduled jobs through Windows Task Scheduler (see jobs.py)."""
+    from . import jobs, runspec
+    act = args.action
+    try:
+        if act == "add":
+            job = jobs.add_job(args.name, list(args.cmd), at=args.at, days=args.days,
+                               enabled=not args.disabled,
+                               replace=args.name if args.replace else None)
+            _err(f"scheduled '{job.name}': {job.time} {job.days_text()} -> "
+                 f"Trade_Scanner_CLI {job.command_line()}")
+            _emit({"ok": True, "exit_code": 0, "job": job.to_dict(),
+                   "task": jobs.task_path(job.name)})
+        elif act == "list":
+            rows = jobs.status()
+            if not args.quiet:
+                _err(f"{len(rows)} scheduled job(s) for {jobs._config().DATA_DIR}")
+                for r in rows:
+                    _err(_job_line(r))
+            _emit({"ok": True, "exit_code": 0, "task_folder": jobs.task_folder(),
+                   "jobs": rows})
+        elif act == "remove":
+            if args.all:
+                gone = jobs.remove_all()
+                _err(f"removed {len(gone)} job(s)/task(s)")
+                _emit({"ok": True, "exit_code": 0, "removed": gone})
+            else:
+                if not args.name:
+                    raise jobs.JobError("give the job's name, or --all")
+                job = jobs.remove_job(args.name)
+                _err(f"removed '{job.name}' (its run records stay in "
+                     f"{jobs.runs_dir(job.name)})")
+                _emit({"ok": True, "exit_code": 0, "removed": [job.name]})
+        elif act in ("enable", "disable"):
+            job = jobs.set_enabled(args.name, act == "enable")
+            _emit({"ok": True, "exit_code": 0, "job": job.to_dict()})
+        elif act == "run":
+            job = jobs.run_now(args.name)
+            _err(f"started '{job.name}' through Task Scheduler; its toast and "
+                 f"record (schedule runs) follow when it finishes")
+            _emit({"ok": True, "exit_code": 0, "started": job.name})
+        elif act == "runs":
+            if jobs.find(jobs.load_jobs(), args.name) is None:
+                raise jobs.JobError(f"no job named {args.name!r}")
+            recs = jobs.recent_runs(args.name, args.last)
+            if not args.quiet:
+                for r in recs:
+                    _err(f"  {r.get('started')}  exit {r.get('exit_code')}  "
+                         f"{r.get('summary')}")
+            _emit({"ok": True, "exit_code": 0, "runs": recs})
+        elif act == "sync":
+            res = jobs.sync()
+            _err(f"registered {len(res['registered'])} job(s); removed "
+                 f"{len(res['removed_orphans'])} task(s) no job owns")
+            _emit({"ok": True, "exit_code": 0, **res})
+    except jobs.JobError as exc:
+        return _failure(runspec.EXIT_INVALID, "schedule", exc.errors)
+    except Exception as exc:                      # noqa: BLE001
+        _err(traceback.format_exc())
+        return _failure(runspec.EXIT_ERROR, "error", [f"{type(exc).__name__}: {exc}"])
+    return 0
+
+
+def _toast_label(args) -> str:
+    if getattr(args, "label", None):
+        return args.label
+    for attr in ("preset", "spec", "config"):
+        v = getattr(args, attr, None)
+        if v:
+            return v if attr == "preset" else Path(v).stem
+    return args.command
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog=PROG,
@@ -208,15 +332,20 @@ def build_parser() -> argparse.ArgumentParser:
                "4 store cannot serve the run. See docs/run_spec.md.")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
-    s = sub.add_parser("scan", help="run a spec and write its results + report")
-    s.add_argument("--spec", required=True, help="the run spec (JSON)")
+    s = sub.add_parser("scan", help="run a spec (or a saved preset) and write its "
+                                    "results + report")
+    which = s.add_mutually_exclusive_group(required=True)
+    which.add_argument("--spec", help="the run spec (JSON)")
+    which.add_argument("--preset", help="a saved preset, run as it stands (no spec "
+                                        "file needed)")
     s.add_argument("--out", help="results file (.csv .xlsx .parquet .json); "
                                  "overrides output.path")
     s.add_argument("--allow-writes", action="store_true",
                    help='allow refresh.revisions = "passers" (fetches and '
-                        "writes estimate revisions)")
+                        "writes estimate revisions; refused while the app is open)")
     s.add_argument("--quiet", action="store_true",
                    help="no progress; the report still goes to stdout")
+    _toast_args(s)
     s.set_defaults(func=cmd_scan)
     v = sub.add_parser("validate", help="resolve and check a spec without scanning")
     v.add_argument("--spec", required=True)
@@ -230,20 +359,108 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--config", required=True, help="the backtest config (JSON)")
     b.add_argument("--out", help="output folder; overrides the config's output")
     b.add_argument("--quiet", action="store_true", help="no progress lines")
+    _toast_args(b)
     b.set_defaults(func=cmd_backtest)
+
+    sc = sub.add_parser(
+        "schedule", help="run any of the commands above at set times, through "
+                         "Windows Task Scheduler (with a toast)",
+        description="Scheduled jobs run through Windows Task Scheduler whether or "
+                    "not the app is open, while you are logged on. Each run shows "
+                    "a toast and keeps a record (schedule runs NAME).")
+    ss = sc.add_subparsers(dest="action", required=True)
+    a = ss.add_parser("add", help="add (or with --replace, change) a job",
+                      usage="%(prog)s NAME --at HH:MM [--days DAYS] [--disabled] "
+                            "[--replace] COMMAND ...",
+                      epilog='example: schedule add "Momo sweep" --at 17:30 '
+                             '--days mon-fri scan --preset "breakout"')
+    a.add_argument("name", help="the job's name (shown in the toast)")
+    a.add_argument("--at", required=True, help="local time, 24-hour HH:MM")
+    a.add_argument("--days", default="mon-fri",
+                   help="mon-fri (default), daily, weekdays, weekends, "
+                        "mon,wed,fri, ...")
+    a.add_argument("--disabled", action="store_true", help="add it switched off")
+    a.add_argument("--replace", action="store_true",
+                   help="change the existing job of this name")
+    a.set_defaults(cmd=[])     # COMMAND ... is split off by `split_job_command`
+    lst = ss.add_parser("list", help="every job, its next start and last result")
+    lst.add_argument("--quiet", action="store_true", help="JSON only")
+    rm = ss.add_parser("remove", help="remove a job and its task (or --all)")
+    rm.add_argument("name", nargs="?")
+    rm.add_argument("--all", action="store_true",
+                    help="every job and task of this data folder")
+    for act, text in (("enable", "switch a job on"), ("disable", "switch a job off"),
+                      ("run", "start a job now, through Task Scheduler")):
+        x = ss.add_parser(act, help=text)
+        x.add_argument("name")
+    rr = ss.add_parser("runs", help="a job's recent runs")
+    rr.add_argument("name")
+    rr.add_argument("--last", type=int, default=10)
+    rr.add_argument("--quiet", action="store_true", help="JSON only")
+    ss.add_parser("sync", help="re-register every job (e.g. after moving the app "
+                               "folder) and remove tasks no job owns")
+    sc.set_defaults(func=cmd_schedule)
     return p
+
+
+_ADD_VALUE_OPTS = ("--at", "--days")
+
+
+def split_job_command(argv: list) -> tuple:
+    """`schedule add NAME [options] COMMAND ...`: return (argv without the
+    job's command, the job's command or None). The command starts at `--`,
+    else at the first plain word after the job's name, so its own options
+    (--out, --quiet...) never reach the `add` parser. argparse's REMAINDER
+    cannot do this: it swallows `--at` whenever it follows the name."""
+    if argv[:2] != ["schedule", "add"]:
+        return list(argv), None
+    head, seen_name, i = argv[:2], False, 2
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            return head, argv[i + 1:]
+        if tok in _ADD_VALUE_OPTS:
+            head += argv[i:i + 2]
+            i += 2
+            continue
+        if tok.startswith("-"):
+            head.append(tok)
+        elif not seen_name:
+            head.append(tok)
+            seen_name = True
+        else:
+            return head, argv[i:]
+        i += 1
+    return head, []
+
+
+def _toast_args(p) -> None:
+    p.add_argument("--toast", action="store_true",
+                   help="show a Windows notification with the result when done "
+                        "(keeps the command open a few seconds while it shows)")
+    p.add_argument("--label", help="the name the notification uses (default: the "
+                                   "spec, preset or config name)")
 
 
 def main(argv=None) -> int:
     _streams()
+    argv, job_cmd = split_job_command(list(sys.argv[1:] if argv is None else argv))
     args = build_parser().parse_args(argv)
+    if job_cmd is not None:
+        args.cmd = job_cmd
     # A backtest runs hundreds of scans: their per-scan INFO lines would bury
     # its own progress, so it logs warnings only.
     _logging(getattr(args, "quiet", False) or args.command == "backtest")
     t0 = time.time()
+    _LAST.clear()
     code = args.func(args)
     if not getattr(args, "quiet", False) and args.command == "scan":
         _err(f"done in {time.time() - t0:.1f}s (exit {code})")
+    if getattr(args, "toast", False):
+        from . import notify
+        text, warning = notify.summary_for(args.command, _toast_label(args),
+                                           _LAST.get("payload"), code)
+        notify.toast(text, warning=warning)
     return code
 
 

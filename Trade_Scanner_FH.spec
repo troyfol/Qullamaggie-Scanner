@@ -147,6 +147,11 @@ a = Analysis(
         'trade_scanner_fh.lookup_core', 'trade_scanner_fh.skiplists',
         'trade_scanner_fh.export_safety', 'trade_scanner_fh.cli',
         'trade_scanner_fh.gui.run_spec_actions',
+        # 9.1.0: scheduled jobs. A Task Scheduler task starts THIS exe with
+        # --run-job (launch_scanner.py branches before Qt), so the runner,
+        # the CLI it calls and the Qt-free toast are bundled here too.
+        'trade_scanner_fh.jobs', 'trade_scanner_fh.notify',
+        'trade_scanner_fh.single_instance', 'trade_scanner_fh.gui.jobs_tab',
         # v9.0.0 Phase 9: the backtest harness (CLI `backtest`, Python API).
         'trade_scanner_fh.backtest',
         # v9.0.0 Phase 11: its statistics (Scorecard, ledger, extras).
@@ -276,6 +281,9 @@ b = Analysis(
         'trade_scanner_fh.revisions_metrics', 'trade_scanner_fh.finviz_fill',
         'trade_scanner_fh.finviz_client', 'trade_scanner_fh.earnings_sources',
         'trade_scanner_fh.filters', 'trade_scanner_fh.filters.registry',
+        # 9.1.0: `schedule` + `--toast` (Qt-free) and the writes guard.
+        'trade_scanner_fh.jobs', 'trade_scanner_fh.notify',
+        'trade_scanner_fh.single_instance',
     ],
     hookspath=[],
     hooksconfig={},

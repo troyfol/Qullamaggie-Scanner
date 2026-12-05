@@ -1,0 +1,779 @@
+"""Scheduled command-line jobs (9.1.0).
+
+Any command the CLI can run (`scan`, `validate`, `describe`, `backtest`) can
+be scheduled to run at a set time on set days, through Windows Task Scheduler,
+so jobs run whether or not the app is open (while you are logged on: the
+toast needs your desktop). Each run shows a toast with its result and keeps a
+record.
+
+Where things live:
+
+* the job list: ``scanner_data/scheduled_jobs.json`` (written by `schedule`
+  and the app's Scans > Schedule... "Background jobs" tab; never by a run);
+* one task per job in Task Scheduler, in a folder per data folder:
+  ``\\Trade Scanner FH\\store-<hash>\\<job name>``, so a second install (or a
+  dev store) never touches another's tasks;
+* each run's record, log and the command's JSON output:
+  ``scanner_data/job_runs/<job>/`` (the newest `KEEP_RUNS` kept);
+* a scheduled preset scan's results, when no --out is given:
+  ``job_results/`` BESIDE scanner_data (the CLI never writes inside it).
+
+A task starts the app exe with a hidden switch (``Trade_Scanner_FH.exe
+--run-job NAME``). The app exe has no console window, and the switch branches
+off before Qt loads and before the app's one-copy guard, so a job runs beside
+an open app. A job that writes (``scan --allow-writes``) takes that guard
+itself and is refused while the app is open (see `single_instance.hold`).
+
+Qt-free; `config` is imported lazily so the source-mode runner can point
+TRADE_SCANNER_FH_DATA_DIR at its store before anything reads it.
+"""
+from __future__ import annotations
+
+import contextlib
+import csv
+import hashlib
+import io
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import traceback
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Optional
+from xml.sax.saxutils import escape
+
+log = logging.getLogger("scanner.jobs")
+
+JOBS_FILE = "scheduled_jobs.json"
+JOBS_VERSION = 1
+RUNS_DIR = "job_runs"
+RESULTS_DIR = "job_results"
+TASK_ROOT = "\\Trade Scanner FH"
+KEEP_RUNS = 30
+SCHEDULABLE = ("scan", "validate", "describe", "backtest")
+EXECUTION_LIMIT = "PT24H"        # a stuck run is stopped after a day
+RUN_SWITCH = "--run-job"
+APP_EXE = "Trade_Scanner_FH.exe"
+CREATE_NO_WINDOW = 0x08000000
+
+DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+DAY_LABELS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_DAY_XML = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+            "Saturday", "Sunday")
+_BAD_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+MAX_NAME = 60
+
+
+class JobError(ValueError):
+    """A job definition, or a Task Scheduler call, that cannot go ahead."""
+
+    def __init__(self, errors):
+        self.errors = [errors] if isinstance(errors, str) else list(errors)
+        super().__init__("; ".join(self.errors))
+
+
+@dataclass
+class Job:
+    name: str
+    argv: list
+    time: str = "17:30"
+    days: list = field(default_factory=lambda: [0, 1, 2, 3, 4])
+    enabled: bool = True
+    created: str = ""
+
+    def to_dict(self) -> dict:
+        return {"name": self.name, "argv": list(self.argv), "time": self.time,
+                "days": sorted(set(self.days)), "enabled": bool(self.enabled),
+                "created": self.created}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Job":
+        days = [int(x) for x in d.get("days", []) if str(x).lstrip("-").isdigit()
+                and 0 <= int(x) <= 6]
+        return cls(name=str(d.get("name", "")), argv=[str(a) for a in d.get("argv", [])],
+                   time=str(d.get("time", "17:30")), days=sorted(set(days)),
+                   enabled=bool(d.get("enabled", True)),
+                   created=str(d.get("created", "")))
+
+    @property
+    def command(self) -> str:
+        return self.argv[0] if self.argv else ""
+
+    def command_line(self) -> str:
+        return subprocess.list2cmdline(self.argv)
+
+    def days_text(self) -> str:
+        return days_text(self.days)
+
+
+# ── paths ──────────────────────────────────────────────────────────────────
+
+def _config():
+    from . import config
+    return config
+
+
+def jobs_path() -> Path:
+    return Path(_config().DATA_DIR) / JOBS_FILE
+
+
+def runs_root() -> Path:
+    return Path(_config().DATA_DIR) / RUNS_DIR
+
+
+def default_results_dir() -> Path:
+    return Path(_config().DATA_DIR).parent / RESULTS_DIR
+
+
+def store_key(data_dir=None) -> str:
+    d = data_dir if data_dir is not None else _config().DATA_DIR
+    key = str(Path(d).resolve()).lower().encode("utf-8")
+    return hashlib.sha1(key).hexdigest()[:8]
+
+
+def task_folder() -> str:
+    return f"{TASK_ROOT}\\store-{store_key()}"
+
+
+def task_path(name: str) -> str:
+    return f"{task_folder()}\\{name}"
+
+
+def slug(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") or "job"
+
+
+def runs_dir(name: str) -> Path:
+    return runs_root() / slug(name)
+
+
+# ── the job list ───────────────────────────────────────────────────────────
+
+def load_jobs(path: Optional[Path] = None) -> list:
+    """The saved jobs. A missing file is an empty list; an unreadable one is
+    an error (saving over it would silently drop every job in it)."""
+    p = path if path is not None else jobs_path()
+    try:
+        raw = p.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise JobError(f"cannot read {p}: {exc}") from exc
+    try:
+        data = json.loads(raw)
+        entries = data["jobs"]
+        if not isinstance(entries, list):
+            raise TypeError("'jobs' is not a list")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise JobError(f"{p} is not a valid job list ({exc}); fix or delete it") from exc
+    return [Job.from_dict(e) for e in entries if isinstance(e, dict)]
+
+
+def save_jobs(jobs: list, path: Optional[Path] = None) -> None:
+    p = path if path is not None else jobs_path()
+    _config().atomic_write_text(
+        p, json.dumps({"version": JOBS_VERSION,
+                       "jobs": [j.to_dict() for j in jobs]}, indent=1))
+
+
+def find(jobs: list, name: str) -> Optional[Job]:
+    key = name.strip().lower()
+    return next((j for j in jobs if j.name.lower() == key), None)
+
+
+# ── parsing what the user typed ────────────────────────────────────────────
+
+def check_name(name: str) -> str:
+    n = " ".join(str(name).split())
+    if not n:
+        raise JobError("the job needs a name")
+    if len(n) > MAX_NAME:
+        raise JobError(f"job names are at most {MAX_NAME} characters")
+    if _BAD_NAME.search(n):
+        raise JobError('a job name cannot contain \\ / : * ? " < > |')
+    if n.strip(". ") != n:
+        raise JobError("a job name cannot start or end with a dot")
+    return n
+
+
+def parse_time(text: str) -> str:
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", str(text))
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        raise JobError(f"time {text!r}: use 24-hour HH:MM, e.g. 17:30")
+    return f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
+
+
+def _day(token: str) -> int:
+    t = token.strip().lower()[:3]
+    if t not in DAY_NAMES:
+        raise JobError(f"day {token!r}: use mon tue wed thu fri sat sun, a range "
+                       f"like mon-fri, or daily / weekdays / weekends")
+    return DAY_NAMES.index(t)
+
+
+def parse_days(text: str) -> list:
+    """'mon-fri', 'daily', 'weekdays', 'weekends', 'mon,wed,fri', 'fri-mon'."""
+    out: set = set()
+    for token in re.split(r"[,\s]+", str(text).strip()):
+        if not token:
+            continue
+        t = token.lower()
+        if t in ("daily", "everyday", "all"):
+            out.update(range(7))
+        elif t in ("weekdays", "weekday"):
+            out.update(range(5))
+        elif t in ("weekends", "weekend"):
+            out.update((5, 6))
+        elif "-" in t:
+            a, b = (_day(x) for x in t.split("-", 1))
+            i = a
+            while True:
+                out.add(i)
+                if i == b:
+                    break
+                i = (i + 1) % 7
+        else:
+            out.add(_day(t))
+    if not out:
+        raise JobError("pick at least one day")
+    return sorted(out)
+
+
+def days_text(days) -> str:
+    d = sorted(set(days))
+    if d == list(range(7)):
+        return "Daily"
+    if d == list(range(5)):
+        return "Mon-Fri"
+    if d == [5, 6]:
+        return "Sat-Sun"
+    return ", ".join(DAY_LABELS[i] for i in d)
+
+
+def _cli_parse(argv: list):
+    """Parse a job's command with the CLI's own parser; its usage message
+    becomes the error."""
+    from . import cli
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):
+            return cli.build_parser().parse_args(argv)
+    except SystemExit:
+        lines = [ln for ln in err.getvalue().splitlines() if ln.strip()]
+        raise JobError(lines[-1] if lines else "the command is not valid") from None
+
+
+def _abs(p) -> str:
+    return str(Path(p).expanduser().resolve())
+
+
+def normalize_argv(argv: list, *, name: str) -> list:
+    """Check a job's command and make it safe to run unattended: every path
+    absolute (a task starts in the app's folder, not where you typed), the
+    files it names present, --toast / --label removed (a job always toasts,
+    under its own name), and a preset scan given an output file."""
+    argv = [str(a) for a in argv]
+    if argv and argv[0] == "--":
+        argv = argv[1:]
+    if not argv:
+        raise JobError("give the command to run, e.g. scan --preset \"my preset\"")
+    if argv[0] not in SCHEDULABLE:
+        raise JobError(f"{argv[0]!r} cannot be scheduled; choose one of: "
+                       + ", ".join(SCHEDULABLE))
+    a = _cli_parse(argv)
+    cmd = argv[0]
+    out: list = [cmd]
+    cfg = _config()
+    if cmd in ("scan", "validate"):
+        if getattr(a, "spec", None):
+            spec = Path(_abs(a.spec))
+            if not spec.is_file():
+                raise JobError(f"spec file not found: {spec}")
+            from . import runspec
+            try:
+                errors = runspec.validate(runspec.read_spec_file(spec))
+            except runspec.SpecError as exc:
+                errors = exc.errors
+            if errors:
+                raise JobError([f"{spec.name}: {e}" for e in errors])
+            out += ["--spec", str(spec)]
+        else:
+            preset = a.preset.strip()
+            if not (Path(cfg.DATA_DIR) / "presets" / f"{preset}.json").is_file():
+                raise JobError(f"no saved preset named {preset!r}")
+            out += ["--preset", preset]
+    if cmd == "scan":
+        if a.out:
+            out += ["--out", _abs(a.out)]
+        elif not getattr(a, "spec", None):
+            out += ["--out", str(default_results_dir() / f"{slug(name)}.csv")]
+        if a.allow_writes:
+            out.append("--allow-writes")
+        if a.quiet:
+            out.append("--quiet")
+    elif cmd == "backtest":
+        conf = Path(_abs(a.config))
+        if not conf.is_file():
+            raise JobError(f"backtest config not found: {conf}")
+        out += ["--config", str(conf)]
+        if a.out:
+            out += ["--out", _abs(a.out)]
+        if a.quiet:
+            out.append("--quiet")
+    elif cmd == "describe":
+        if a.out:
+            out += ["--out", _abs(a.out)]
+    return out
+
+
+# ── when it runs next ──────────────────────────────────────────────────────
+
+def next_run(job: Job, now: Optional[datetime] = None) -> Optional[datetime]:
+    if not job.enabled or not job.days:
+        return None
+    now = now or datetime.now()
+    hh, mm = (int(x) for x in job.time.split(":"))
+    for add in range(8):
+        day = now.date() + timedelta(days=add)
+        at = datetime(day.year, day.month, day.day, hh, mm)
+        if day.weekday() in job.days and at > now:
+            return at
+    return None
+
+
+# ── Task Scheduler ─────────────────────────────────────────────────────────
+
+def runner_command(job: Job) -> tuple:
+    """(command, arguments, working folder) the task starts. Frozen: the app
+    exe beside this one (no console window). From source: pythonw with the
+    data folder passed explicitly (a task cannot carry environment)."""
+    cfg = _config()
+    if getattr(sys, "frozen", False):
+        exe = Path(sys.executable).resolve().with_name(APP_EXE)
+        return str(exe), subprocess.list2cmdline([RUN_SWITCH, job.name]), str(exe.parent)
+    py = Path(sys.executable)
+    pyw = py.with_name("pythonw.exe")
+    root = Path(__file__).resolve().parent.parent
+    args = ["-m", "trade_scanner_fh.jobs", "--data-dir", str(Path(cfg.DATA_DIR).resolve()),
+            RUN_SWITCH, job.name]
+    return (str(pyw if pyw.exists() else py), subprocess.list2cmdline(args), str(root))
+
+
+def task_xml(job: Job, *, command: str, arguments: str, workdir: str,
+             start: Optional[datetime] = None) -> str:
+    hh, mm = (int(x) for x in job.time.split(":"))
+    start = (start or datetime.now()).replace(hour=hh, minute=mm, second=0,
+                                              microsecond=0)
+    days = "".join(f"<{_DAY_XML[d]}/>" for d in sorted(set(job.days)))
+    desc = (f"Trade Scanner FH scheduled job '{job.name}': "
+            f"Trade_Scanner_CLI {job.command_line()}. Data folder: "
+            f"{_config().DATA_DIR}. Managed by the app (Scans > Schedule...) and "
+            f"by 'Trade_Scanner_CLI schedule'.")
+    enabled = "true" if job.enabled else "false"
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>Trade Scanner FH</Author>
+    <Description>{escape(desc)}</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <CalendarTrigger>
+      <StartBoundary>{start.isoformat()}</StartBoundary>
+      <Enabled>true</Enabled>
+      <ScheduleByWeek>
+        <DaysOfWeek>{days}</DaysOfWeek>
+        <WeeksInterval>1</WeeksInterval>
+      </ScheduleByWeek>
+    </CalendarTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>{enabled}</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>{EXECUTION_LIMIT}</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{escape(command)}</Command>
+      <Arguments>{escape(arguments)}</Arguments>
+      <WorkingDirectory>{escape(workdir)}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"""
+
+
+class SchtasksBackend:
+    """Task Scheduler through schtasks.exe (built in; no window: the app's
+    dialog calls it too). Folder clean-up goes through the Schedule.Service
+    COM object, which schtasks cannot do."""
+
+    def _run(self, *args) -> subprocess.CompletedProcess:
+        return subprocess.run(["schtasks", *args], capture_output=True, text=True,
+                              creationflags=CREATE_NO_WINDOW)
+
+    @staticmethod
+    def _why(r) -> str:
+        return " ".join((r.stderr or r.stdout or "").split()) or f"exit {r.returncode}"
+
+    def create(self, path: str, xml: str) -> None:
+        fd, tmp = tempfile.mkstemp(suffix=".xml", prefix="tsfh_task_")
+        os.close(fd)
+        try:
+            Path(tmp).write_text(xml, encoding="utf-16")
+            r = self._run("/Create", "/TN", path, "/XML", tmp, "/F")
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+        if r.returncode != 0:
+            raise JobError(f"Task Scheduler refused {path}: {self._why(r)}")
+
+    def delete(self, path: str) -> None:
+        r = self._run("/Delete", "/TN", path, "/F")
+        if r.returncode != 0 and self.exists(path):
+            raise JobError(f"could not delete the task {path}: {self._why(r)}")
+
+    def run(self, path: str) -> None:
+        r = self._run("/Run", "/TN", path)
+        if r.returncode != 0:
+            raise JobError(f"could not start {path}: {self._why(r)}")
+
+    def set_enabled(self, path: str, enabled: bool) -> None:
+        r = self._run("/Change", "/TN", path, "/ENABLE" if enabled else "/DISABLE")
+        if r.returncode != 0:
+            raise JobError(f"could not change {path}: {self._why(r)}")
+
+    def exists(self, path: str) -> bool:
+        return self._run("/Query", "/TN", path).returncode == 0
+
+    def task_command(self, path: str) -> Optional[str]:
+        """The program a registered task starts (None when there is no such
+        task, or it can't be read)."""
+        r = self._run("/Query", "/TN", path, "/XML", "ONE")
+        if r.returncode != 0:
+            return None
+        m = re.search(r"<Command>(.*?)</Command>", r.stdout or "", re.S)
+        if not m:
+            return None
+        from xml.sax.saxutils import unescape
+        return unescape(m.group(1).strip())
+
+    def list_folder(self, folder: str) -> list:
+        """Names of the tasks directly in `folder` (the first CSV column is the
+        full task path in every Windows language)."""
+        r = self._run("/Query", "/FO", "CSV", "/NH")
+        names = []
+        prefix = folder.rstrip("\\").lower() + "\\"
+        for row in csv.reader(io.StringIO(r.stdout or "")):
+            if not row:
+                continue
+            full = row[0].strip()
+            if full.lower().startswith(prefix) and "\\" not in full[len(prefix):]:
+                leaf = full[len(prefix):]
+                if leaf not in names:
+                    names.append(leaf)
+        return names
+
+    def remove_folder(self, folder: str) -> None:
+        """Remove `folder`, then TASK_ROOT, when empty. Best effort."""
+        parent, _sep, leaf = folder.rstrip("\\").rpartition("\\")
+        root_parent, _s, root_leaf = TASK_ROOT.rpartition("\\")
+        ps = ("$ErrorActionPreference='SilentlyContinue';"
+              "$s=New-Object -ComObject Schedule.Service;$s.Connect();"
+              f"$s.GetFolder('{parent or chr(92)}').DeleteFolder('{leaf}',0);"
+              f"$r=$s.GetFolder('{TASK_ROOT}');"
+              "if($r.GetFolders(0).Count -eq 0 -and $r.GetTasks(1).Count -eq 0)"
+              f"{{$s.GetFolder('{root_parent or chr(92)}').DeleteFolder('{root_leaf}',0)}}")
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                       capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
+
+
+_BACKEND = None
+
+
+def backend():
+    return _BACKEND if _BACKEND is not None else SchtasksBackend()
+
+
+def register(job: Job) -> None:
+    command, arguments, workdir = runner_command(job)
+    backend().create(task_path(job.name),
+                     task_xml(job, command=command, arguments=arguments, workdir=workdir))
+
+
+# ── operations (the CLI `schedule` command and the app's dialog) ───────────
+
+def add_job(name: str, argv: list, *, at: str, days, enabled: bool = True,
+            replace: Optional[str] = None) -> Job:
+    """Create a job (or, with `replace`, change the job of that name; it may
+    be renamed). The task is registered first, so a refusal from Task
+    Scheduler leaves the job list as it was."""
+    jobs = load_jobs()
+    name = check_name(name)
+    old = find(jobs, replace) if replace else None
+    if replace and old is None:
+        raise JobError(f"no job named {replace!r}")
+    clash = find(jobs, name)
+    if clash is not None and clash is not old:
+        raise JobError(f"a job named {clash.name!r} already exists")
+    job = Job(name=name, argv=normalize_argv(argv, name=name), time=parse_time(at),
+              days=parse_days(days) if isinstance(days, str) else sorted(set(days)),
+              enabled=bool(enabled),
+              created=(old.created if old else datetime.now().isoformat(timespec="seconds")))
+    if not job.days:
+        raise JobError("pick at least one day")
+    register(job)
+    if old is not None and old.name.lower() != job.name.lower():
+        backend().delete(task_path(old.name))
+    if old is not None:                   # an edit keeps its place in the list
+        jobs = [job if j is old else j for j in jobs]
+    else:
+        jobs.append(job)
+    save_jobs(jobs)
+    return job
+
+
+def remove_job(name: str) -> Job:
+    jobs = load_jobs()
+    job = find(jobs, name)
+    if job is None:
+        raise JobError(f"no job named {name!r}")
+    backend().delete(task_path(job.name))
+    save_jobs([j for j in jobs if j is not job])
+    return job
+
+
+def remove_all() -> list:
+    """Every job of this data folder, and every task in its Task Scheduler
+    folder (including any the list no longer knows about)."""
+    jobs = load_jobs()
+    be = backend()
+    names = {j.name for j in jobs} | set(be.list_folder(task_folder()))
+    for n in sorted(names):
+        be.delete(task_path(n))
+    save_jobs([])
+    be.remove_folder(task_folder())
+    return sorted(names)
+
+
+def set_enabled(name: str, enabled: bool) -> Job:
+    jobs = load_jobs()
+    job = find(jobs, name)
+    if job is None:
+        raise JobError(f"no job named {name!r}")
+    backend().set_enabled(task_path(job.name), enabled)
+    job.enabled = bool(enabled)
+    save_jobs(jobs)
+    return job
+
+
+def run_now(name: str) -> Job:
+    """Start a job now, through Task Scheduler (exactly as a scheduled start)."""
+    job = find(load_jobs(), name)
+    if job is None:
+        raise JobError(f"no job named {name!r}")
+    be = backend()
+    if not be.exists(task_path(job.name)):
+        register(job)
+    be.run(task_path(job.name))
+    return job
+
+
+def sync() -> dict:
+    """Re-register every job (after the app folder moved, or the list was
+    edited by hand) and delete tasks in this data folder's Task Scheduler
+    folder that no job owns."""
+    jobs = load_jobs()
+    be = backend()
+    for job in jobs:
+        register(job)
+    known = {j.name.lower() for j in jobs}
+    orphans = [n for n in be.list_folder(task_folder()) if n.lower() not in known]
+    for n in orphans:
+        be.delete(task_path(n))
+    return {"registered": [j.name for j in jobs], "removed_orphans": orphans}
+
+
+def app_moved() -> bool:
+    """True when this data folder's tasks start a different program than this
+    install would: the app folder was moved or copied, so every task points at
+    an exe that is no longer there. The app checks it at launch and re-syncs.
+    A task deleted by hand is NOT a reason: that shows as "task missing" and
+    is put back only on request (sync / Refresh), never silently."""
+    be = backend()
+    for job in load_jobs():
+        have = be.task_command(task_path(job.name))
+        if have:
+            return have.strip().lower() != runner_command(job)[0].lower()
+    return False
+
+
+# ── run records ────────────────────────────────────────────────────────────
+
+def last_run(name: str) -> Optional[dict]:
+    folder = runs_dir(name)
+    try:
+        recs = sorted(folder.glob("*.json"))
+    except OSError:
+        return None
+    for p in reversed(recs):
+        if p.name.endswith(".out.json"):
+            continue
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def recent_runs(name: str, n: int = 10) -> list:
+    folder = runs_dir(name)
+    out = []
+    for p in sorted(folder.glob("*.json"), reverse=True) if folder.exists() else []:
+        if p.name.endswith(".out.json"):
+            continue
+        try:
+            out.append(json.loads(p.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+        if len(out) >= n:
+            break
+    return out
+
+
+def status(now: Optional[datetime] = None) -> list:
+    """Every job with whether its task exists, its next start and last run."""
+    jobs = load_jobs()
+    present = None
+    with contextlib.suppress(Exception):
+        present = {n.lower() for n in backend().list_folder(task_folder())}
+    rows = []
+    for j in jobs:
+        nxt = next_run(j, now)
+        rows.append({
+            "name": j.name, "command": j.command_line(), "argv": list(j.argv),
+            "time": j.time, "days": j.days_text(), "enabled": j.enabled,
+            "registered": None if present is None else j.name.lower() in present,
+            "next_run": nxt.isoformat(timespec="minutes") if nxt else None,
+            "last_run": last_run(j.name),
+        })
+    return rows
+
+
+def _prune(folder: Path) -> None:
+    stamps = sorted({p.name.split(".", 1)[0] for p in folder.glob("*.json")
+                     if not p.name.endswith(".out.json")})
+    for stamp in stamps[:-KEEP_RUNS] if len(stamps) > KEEP_RUNS else []:
+        for p in folder.glob(f"{stamp}.*"):
+            with contextlib.suppress(OSError):
+                p.unlink()
+
+
+# ── the runner (what a task starts) ────────────────────────────────────────
+
+def run_job(name: str, *, toast: bool = True) -> int:
+    """Run one job in this process: the CLI command, its record, the toast.
+    Returns the command's exit code (Task Scheduler shows it as the result)."""
+    from . import notify
+    started = datetime.now()
+    try:
+        job = find(load_jobs(), name)
+    except JobError as exc:
+        if toast:
+            notify.toast(f"Scheduled job '{name}' could not start: {exc}", warning=True)
+        return 1
+    if job is None:
+        if toast:
+            notify.toast(f"Scheduled job '{name}' no longer exists - run "
+                         f"'Trade_Scanner_CLI schedule sync' to remove its task.",
+                         warning=True)
+        return 2
+    folder = runs_dir(job.name)
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = started.strftime("%Y%m%d-%H%M%S")
+    log_path = folder / f"{stamp}.log"
+    out_path = folder / f"{stamp}.out.json"
+    captured = io.StringIO()
+    code = 1
+    from . import cli
+    with open(log_path, "w", encoding="utf-8") as err:
+        err.write(f"Scheduled job '{job.name}' started {started.isoformat(timespec='seconds')}\n"
+                  f"Trade_Scanner_CLI {job.command_line()}\n\n")
+        err.flush()
+        try:
+            with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(err):
+                try:
+                    code = int(cli.main(list(job.argv)) or 0)
+                except SystemExit as exc:            # argparse
+                    code = exc.code if isinstance(exc.code, int) else 2
+                except Exception:                    # noqa: BLE001
+                    traceback.print_exc()
+                    code = 1
+        finally:
+            scanner_log = logging.getLogger("scanner")
+            for h in list(scanner_log.handlers):     # cli.main pointed them at `err`
+                if getattr(h, "stream", None) is err:
+                    scanner_log.removeHandler(h)
+    text_out = captured.getvalue()
+    payload = None
+    with contextlib.suppress(ValueError):
+        payload = json.loads(text_out) if text_out.strip() else None
+    with contextlib.suppress(OSError):
+        out_path.write_text(text_out, encoding="utf-8")
+    summary, warning = notify.summary_for(job.command, job.name, payload, code)
+    finished = datetime.now()
+    record = {"job": job.name, "argv": list(job.argv),
+              "started": started.isoformat(timespec="seconds"),
+              "finished": finished.isoformat(timespec="seconds"),
+              "seconds": round((finished - started).total_seconds(), 1),
+              "exit_code": code, "ok": code == 0 and not warning,
+              "summary": summary, "log": str(log_path), "output": str(out_path)}
+    if isinstance(payload, dict) and payload.get("outputs"):
+        record["results"] = payload["outputs"]
+    # Whether Windows accepted the toast goes in the record, so a run whose
+    # notification never appeared can be told apart from one that never ran.
+    record["toast_shown"] = bool(notify.toast(summary, warning=warning)) if toast else None
+    with contextlib.suppress(OSError):
+        _config().atomic_write_text(folder / f"{stamp}.json",
+                                    json.dumps(record, indent=1, default=str))
+        _prune(folder)
+    return code
+
+
+def runner_main(argv=None) -> int:
+    """Entry for a task: ``[--data-dir DIR] --run-job NAME`` (from source),
+    or ``NAME`` (the app exe has already consumed --run-job)."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    if len(args) >= 2 and args[0] == "--data-dir":
+        if not getattr(sys, "frozen", False):
+            os.environ["TRADE_SCANNER_FH_DATA_DIR"] = args[1]
+        args = args[2:]
+    if args and args[0] == RUN_SWITCH:
+        args = args[1:]
+    if len(args) != 1:
+        return 2
+    return run_job(args[0])
+
+
+if __name__ == "__main__":
+    sys.exit(runner_main())

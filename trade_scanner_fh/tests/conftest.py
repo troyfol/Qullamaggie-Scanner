@@ -113,6 +113,22 @@ def _isolate_main_window(monkeypatch, tmp_path_factory):
                             lambda: state_dir / "filter_favorites.json")
     except ImportError:
         pass
+    # 9.1.0: no test may show a real Windows notification or touch the real
+    # Task Scheduler. Tests of either stand in their own fake.
+    from trade_scanner_fh import jobs as _jobs
+    from trade_scanner_fh import notify as _notify
+
+    class _NoWin32:
+        def __init__(self):
+            raise RuntimeError("tests never show a real toast")
+
+    class _NoTaskScheduler:
+        def __getattr__(self, name):
+            raise AssertionError(
+                f"a test reached the real Task Scheduler ({name}); "
+                f"install a fake backend with monkeypatch")
+    monkeypatch.setattr(_notify, "_Win32", _NoWin32)
+    monkeypatch.setattr(_jobs, "_BACKEND", _NoTaskScheduler())
     try:
         from trade_scanner_fh.gui import main_window as _mw
         from trade_scanner_fh.gui import earnings_coordinator as _ec

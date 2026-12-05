@@ -1063,6 +1063,32 @@ def run_spec(spec, *, allow_writes: bool = False, out_path=None,
     latest = periods.latest_data_date(cached_syms)
     resolved = resolve(spec, latest=latest, presets_folder=presets_folder)
     check_writes(resolved, allow_writes)
+    args = (spec, resolved, universe, cached_syms, cached, latest)
+    kw = dict(out_path=out_path, spec_path=spec_path, progress=progress,
+              say=say, should_stop=should_stop, t0=t0, started=started)
+    if not resolved.settings.refresh_revisions_passers:
+        return _run_resolved(*args, **kw)
+    # 9.1.0: a writing run takes the app's one-copy guard for its whole run.
+    # The store's write locks are per process, so a run beside the open app
+    # could race the app's own revisions writes.
+    from . import single_instance
+    with single_instance.hold(config.DATA_DIR) as ours:
+        if not ours:
+            raise WritesRefused(app_open_message())
+        return _run_resolved(*args, **kw)
+
+
+def app_open_message() -> str:
+    return (f"Trade Scanner FH (or another run that writes) is using this data "
+            f"folder: {config.DATA_DIR}. A run that writes estimate revisions "
+            f"cannot share the store with it - close the app and run again, or "
+            f"set refresh.revisions to \"none\".")
+
+
+def _run_resolved(spec, resolved, universe, cached_syms, cached, latest, *,
+                  out_path, spec_path, progress, say, should_stop, t0,
+                  started) -> RunOutput:
+    """The run itself, once the spec is resolved and its writes are cleared."""
     out_cfg = output_settings(
         spec, out_path=out_path,
         base_dir=Path(spec_path).parent if spec_path is not None else None)
@@ -1148,6 +1174,8 @@ def run_spec(spec, *, allow_writes: bool = False, out_path=None,
                     report=report, exit_code=exit_code, resolved=resolved,
                     result=res)
     if out_cfg["path"] is not None:
+        if out_cfg["report"] is not None:
+            mark_new(report, previous_symbols(out_cfg["report"]))
         out.files = write_outputs(out, out_cfg)
         report["outputs"] = {k: str(v) for k, v in out.files.items()}
         if out_cfg["report"] is not None:
@@ -1191,6 +1219,7 @@ def build_report(resolved: Resolved, res, frames, *, symbols, cached_count,
             "start": s.isoformat() if s else None,
             "end": e.isoformat() if e else None,
             "rows": int(len(frames.get(lbl, ()))),
+            "symbols": _symbols(frames.get(lbl)),
             "funnel": [{"stage": n, "before": int(b), "passed": int(p)}
                        for n, p, b in rep.get("funnel", [])],
             "notes": list(rep.get("notes", [])),
@@ -1242,6 +1271,36 @@ def build_report(resolved: Resolved, res, frames, *, symbols, cached_count,
                 notes=notes, intra_run_omit=omit_intra),
         }
     return report
+
+
+def _symbols(df) -> list:
+    """A period's tickers, in result order (9.1.0)."""
+    if df is None or getattr(df, "empty", True) or "symbol" not in df.columns:
+        return []
+    return [str(s) for s in df["symbol"].tolist()]
+
+
+def previous_symbols(report_path) -> Optional[dict]:
+    """{period label: set of tickers} from the report a previous run wrote at
+    `report_path`, or None when there is none to compare with (no file, an
+    unreadable one, or one written before reports listed their tickers)."""
+    try:
+        old = json.loads(Path(report_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    prev = {p.get("label"): set(p["symbols"]) for p in old.get("periods") or []
+            if isinstance(p, dict) and isinstance(p.get("symbols"), list)}
+    return prev or None
+
+
+def mark_new(report: dict, prev: Optional[dict]) -> None:
+    """Each period's `new`: its tickers that the previous run's same period
+    did not have (9.1.0; the CLI toast's "N new"). None when there is nothing
+    to compare with - a first run is not "all new"."""
+    for p in report.get("periods") or []:
+        before = prev.get(p.get("label")) if prev else None
+        p["new"] = (None if before is None
+                    else [s for s in p.get("symbols", []) if s not in before])
 
 
 def _non_pit_live(resolved: Resolved) -> set:

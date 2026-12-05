@@ -1099,10 +1099,13 @@ class MainWindow(QMainWindow):
 
         self.act_schedule_scans = QAction("Schedule…", self)
         self.act_schedule_scans.setToolTip(
-            "Manage scheduled scans. Each entry loads a saved preset "
-            "and runs a scan at the configured time on the configured "
-            "weekdays (at most once per day), then auto Quick-Exports "
-            "the results and shows a Windows toast."
+            "Manage scheduled scans. In-app scans load a saved preset "
+            "and run a scan at the configured time on the configured "
+            "weekdays (at most once per day) while the app is open, then "
+            "auto Quick-Export the results and show a Windows toast. "
+            "Background jobs run anything the command line can (preset or "
+            "spec scans, backtests...) through Windows Task Scheduler, even "
+            "with the app closed."
         )
         self.act_schedule_scans.triggered.connect(self._open_schedule_dialog)
         scans_menu.addAction(self.act_schedule_scans)
@@ -1957,6 +1960,8 @@ class MainWindow(QMainWindow):
             # v9.0.0 (Phase 5): the weekly estimate-revisions offer, after the
             # attribute one so the two dialogs never stack.
             QTimer.singleShot(25_000, self._maybe_prompt_revisions_sweep)
+            # 9.1.0: background jobs follow the app if its folder moved.
+            QTimer.singleShot(30_000, self._maybe_resync_jobs)
         except Exception as exc:
             log.debug("Could not schedule the finviz sweep due-check: %s", exc)
         # Audit 2026-08-12 (SEC-2): main() logs the rejected data-dir override
@@ -8178,6 +8183,34 @@ class MainWindow(QMainWindow):
         from .scheduler import ScheduleDialog
         ScheduleDialog(self._scheduler, parent=self).exec()
 
+    def _maybe_resync_jobs(self):
+        """9.1.0: when this install has background jobs and its folder was
+        moved since they were registered, point their tasks at this exe.
+
+        Nothing happens without a job list (no Task Scheduler call at all).
+        The check runs on a thread: schtasks takes about a second. A task the
+        user deleted by hand is left alone (the Background jobs tab shows it as
+        missing); only "every task starts an exe that is gone" is repaired."""
+        try:
+            from .. import jobs
+            if not jobs.jobs_path().exists():
+                return
+        except Exception as exc:                     # noqa: BLE001
+            log.debug("background jobs check skipped: %s", exc)
+            return
+
+        def work():
+            try:
+                if jobs.app_moved():
+                    res = jobs.sync()
+                    log.info("Background jobs: the app folder moved - re-registered "
+                             "%d job(s) with Task Scheduler.", len(res["registered"]))
+            except Exception as exc:                 # noqa: BLE001
+                log.warning("Background jobs: could not check Task Scheduler: %s", exc)
+
+        import threading
+        threading.Thread(target=work, name="jobs-resync", daemon=True).start()
+
     # ── Watchlist Bridge (Phase 4) ───────────────────────────────────
 
     def _send_to_watchlist(self):
@@ -9252,7 +9285,10 @@ def main():
             "Trade Scanner FH is already running with this data folder:\n"
             f"{config.DATA_DIR}\n\n"
             "Switch to the open window, or close it before starting another "
-            "copy. Two copies would both write to the same files.",
+            "copy. Two copies would both write to the same files.\n\n"
+            "If no window is open, a command-line or scheduled run that "
+            "writes to the store is in progress; start the app when it "
+            "finishes.",
         )
         return
 

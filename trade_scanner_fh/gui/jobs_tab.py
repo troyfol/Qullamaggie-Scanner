@@ -1,0 +1,446 @@
+"""Scans > Schedule... > "Background jobs" (9.1.0).
+
+The app's face on `jobs.py`: a table of the scheduled command-line jobs of
+this data folder, with Add / Edit / Remove / Run now / Open log and an
+in-place Enabled checkbox. Every change goes through the same `jobs`
+functions as `Trade_Scanner_CLI schedule`, so the two can never disagree, and
+a refusal (a bad spec path, Task Scheduler saying no) is shown, not hidden.
+
+Unlike the "In-app scans" tab, these run through Windows Task Scheduler,
+whether or not the app is open.
+"""
+from __future__ import annotations
+
+import logging
+import shlex
+import subprocess
+from pathlib import Path
+from typing import Optional
+
+from PyQt6.QtCore import QTime, QUrl, Qt
+from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
+    QPushButton, QStackedWidget, QTableWidget, QTableWidgetItem, QTimeEdit,
+    QVBoxLayout, QWidget,
+)
+
+from .. import config, jobs
+
+log = logging.getLogger("scanner.gui")
+
+# (key, label) of what a job can run; the key picks the form's fields.
+KINDS = (
+    ("preset", "Scan a saved preset"),
+    ("spec", "Scan a run-spec file"),
+    ("backtest", "Run a backtest config"),
+    ("validate", "Validate a run-spec file"),
+    ("describe", "Describe (write the filter list)"),
+    ("custom", "Custom command line"),
+)
+
+
+def kind_of(argv: list) -> str:
+    """Which form a saved job's command belongs to (custom if none fits)."""
+    if not argv:
+        return "custom"
+    cmd = argv[0]
+    if cmd == "scan":
+        return "preset" if "--preset" in argv else "spec"
+    if cmd in ("backtest", "validate", "describe"):
+        return cmd
+    return "custom"
+
+
+def _opt(argv: list, flag: str) -> str:
+    try:
+        return argv[argv.index(flag) + 1]
+    except (ValueError, IndexError):
+        return ""
+
+
+def build_argv(kind: str, *, preset="", path="", out="", allow_writes=False,
+               custom="") -> list:
+    """The CLI command a form describes (checked later by jobs.normalize_argv)."""
+    if kind == "preset":
+        argv = ["scan", "--preset", preset]
+    elif kind == "spec":
+        argv = ["scan", "--spec", path]
+    elif kind == "backtest":
+        argv = ["backtest", "--config", path]
+    elif kind == "validate":
+        argv = ["validate", "--spec", path]
+    elif kind == "describe":
+        argv = ["describe"]
+    else:
+        try:
+            return [t.strip('"') for t in shlex.split(custom, posix=False)]
+        except ValueError:
+            return custom.split()
+    if out and kind != "validate":
+        argv += ["--out", out]
+    if allow_writes and kind in ("preset", "spec"):
+        argv.append("--allow-writes")
+    return argv
+
+
+class JobEntryDialog(QDialog):
+    """Add / Edit one background job."""
+
+    def __init__(self, presets: list, job: Optional[jobs.Job] = None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Edit Background Job" if job else "Add Background Job")
+        self.setModal(True)
+        self.setMinimumWidth(620)
+        self._orig = job
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self.edit_name = QLineEdit()
+        self.edit_name.setPlaceholderText("e.g. Evening breakout sweep (shown in the toast)")
+        form.addRow("Name:", self.edit_name)
+
+        self.combo_kind = QComboBox()
+        for key, label in KINDS:
+            self.combo_kind.addItem(label, key)
+        form.addRow("Runs:", self.combo_kind)
+
+        self.combo_preset = QComboBox()
+        self.combo_preset.addItems(presets)
+        self.combo_preset.setMinimumWidth(260)
+        form.addRow("Preset:", self.combo_preset)
+
+        self.edit_path = QLineEdit()
+        btn_path = QPushButton("Browse…")
+        btn_path.clicked.connect(self._browse_path)
+        row_path = QHBoxLayout()
+        row_path.addWidget(self.edit_path)
+        row_path.addWidget(btn_path)
+        self._path_row = QWidget()
+        self._path_row.setLayout(row_path)
+        row_path.setContentsMargins(0, 0, 0, 0)
+        form.addRow("File:", self._path_row)
+
+        self.edit_out = QLineEdit()
+        btn_out = QPushButton("Browse…")
+        btn_out.clicked.connect(self._browse_out)
+        row_out = QHBoxLayout()
+        row_out.addWidget(self.edit_out)
+        row_out.addWidget(btn_out)
+        row_out.setContentsMargins(0, 0, 0, 0)
+        self._out_row = QWidget()
+        self._out_row.setLayout(row_out)
+        form.addRow("Output:", self._out_row)
+
+        self.chk_writes = QCheckBox(
+            "Allow writes (refresh estimate revisions for passers; refused while "
+            "the app is open)")
+        form.addRow("", self.chk_writes)
+
+        self.edit_custom = QLineEdit()
+        self.edit_custom.setPlaceholderText(
+            'e.g. scan --spec "C:\\specs\\momo.json" --out "C:\\results\\momo.xlsx"')
+        form.addRow("Command:", self.edit_custom)
+
+        self.time_edit = QTimeEdit()
+        self.time_edit.setDisplayFormat("HH:mm")
+        self.time_edit.setTime(QTime(17, 30))
+        form.addRow("Time (local):", self.time_edit)
+
+        days = QHBoxLayout()
+        self.day_checks = []
+        for i, name in enumerate(jobs.DAY_LABELS):
+            chk = QCheckBox(name)
+            chk.setChecked(i < 5)
+            self.day_checks.append(chk)
+            days.addWidget(chk)
+        days.addStretch()
+        form.addRow("Days:", days)
+
+        self.chk_enabled = QCheckBox("Enabled")
+        self.chk_enabled.setChecked(True)
+        form.addRow("", self.chk_enabled)
+        lay.addLayout(form)
+
+        self.preview = QLabel()
+        self.preview.setWordWrap(True)
+        self.preview.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.preview.setStyleSheet("color: #9e9e9e; font-size: 11px;")
+        lay.addWidget(self.preview)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                                   | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+        self._form = form
+
+        if job is not None:
+            self._load(job)
+        for w in (self.edit_name, self.edit_path, self.edit_out, self.edit_custom):
+            w.textChanged.connect(self._refresh)
+        self.combo_kind.currentIndexChanged.connect(self._refresh)
+        self.combo_preset.currentIndexChanged.connect(self._refresh)
+        self.chk_writes.toggled.connect(self._refresh)
+        self._refresh()
+
+    # ── state ────────────────────────────────────────────────────────────
+
+    def _load(self, job: jobs.Job):
+        self.edit_name.setText(job.name)
+        kind = kind_of(job.argv)
+        self.combo_kind.setCurrentIndex([k for k, _l in KINDS].index(kind))
+        if kind == "custom":
+            self.edit_custom.setText(job.command_line())
+        else:
+            preset = _opt(job.argv, "--preset")
+            if preset:
+                if self.combo_preset.findText(preset) < 0:
+                    self.combo_preset.insertItem(0, preset)
+                self.combo_preset.setCurrentText(preset)
+            self.edit_path.setText(_opt(job.argv, "--spec") or _opt(job.argv, "--config"))
+            self.edit_out.setText(_opt(job.argv, "--out"))
+            self.chk_writes.setChecked("--allow-writes" in job.argv)
+        hh, mm = (int(x) for x in job.time.split(":"))
+        self.time_edit.setTime(QTime(hh, mm))
+        for i, chk in enumerate(self.day_checks):
+            chk.setChecked(i in job.days)
+        self.chk_enabled.setChecked(job.enabled)
+
+    def kind(self) -> str:
+        return self.combo_kind.currentData()
+
+    def argv(self) -> list:
+        return build_argv(self.kind(), preset=self.combo_preset.currentText().strip(),
+                          path=self.edit_path.text().strip(),
+                          out=self.edit_out.text().strip(),
+                          allow_writes=self.chk_writes.isChecked(),
+                          custom=self.edit_custom.text().strip())
+
+    def days(self) -> list:
+        return [i for i, c in enumerate(self.day_checks) if c.isChecked()]
+
+    def at(self) -> str:
+        t = self.time_edit.time()
+        return f"{t.hour():02d}:{t.minute():02d}"
+
+    def _refresh(self):
+        k = self.kind()
+        show = {
+            "preset": (self.combo_preset, self._out_row, self.chk_writes),
+            "spec": (self._path_row, self._out_row, self.chk_writes),
+            "backtest": (self._path_row, self._out_row),
+            "validate": (self._path_row,),
+            "describe": (self._out_row,),
+            "custom": (self.edit_custom,),
+        }[k]
+        for w in (self.combo_preset, self._path_row, self._out_row, self.chk_writes,
+                  self.edit_custom):
+            self._form.setRowVisible(w, w in show)
+        name = self.edit_name.text().strip() or "job"
+        self.edit_out.setPlaceholderText({
+            "preset": str(jobs.default_results_dir() / f"{jobs.slug(name)}.csv"),
+            "spec": "the spec's output.path, or <spec>_results.csv beside it",
+            "backtest": "the config's output folder",
+            "describe": "none: the list goes to the run's record",
+        }.get(k, ""))
+        self.preview.setText("Runs: Trade_Scanner_CLI "
+                             + subprocess.list2cmdline(self.argv()))
+
+    # ── browse ───────────────────────────────────────────────────────────
+
+    def _browse_path(self):
+        what = "Backtest config" if self.kind() == "backtest" else "Run spec"
+        p, _ = QFileDialog.getOpenFileName(self, what, self.edit_path.text(),
+                                           "JSON (*.json);;All files (*)")
+        if p:
+            self.edit_path.setText(str(Path(p)))
+
+    def _browse_out(self):
+        if self.kind() == "backtest":
+            p = QFileDialog.getExistingDirectory(self, "Backtest output folder",
+                                                 self.edit_out.text())
+        else:
+            p, _ = QFileDialog.getSaveFileName(
+                self, "Results file", self.edit_out.text(),
+                "CSV (*.csv);;Excel (*.xlsx);;Parquet (*.parquet);;JSON (*.json)")
+        if p:
+            self.edit_out.setText(str(Path(p)))
+
+    def _on_accept(self):
+        if not self.days():
+            QMessageBox.warning(self, "Background Job", "Please check at least one day.")
+            return
+        self.accept()
+
+
+class BackgroundJobsTab(QWidget):
+    _COLS = ("Enabled", "Name", "Runs", "Time", "Days", "Next run", "Last run")
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        intro = QLabel(
+            "Background jobs run through Windows Task Scheduler at the set time on "
+            "the checked days, <b>whether or not the app is open</b> (while you are "
+            "logged on). Anything the command line can run can be scheduled: a "
+            "preset or spec scan, a backtest, validate, describe. Each run shows a "
+            "toast and keeps a record. The same jobs are managed by "
+            "<code>Trade_Scanner_CLI schedule</code>.")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        self.table = QTableWidget(0, len(self._COLS))
+        self.table.setHorizontalHeaderLabels(list(self._COLS))
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setWordWrap(False)              # full text is in each tooltip
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
+        self.table.setColumnWidth(1, 170)
+        self.table.setColumnWidth(6, 230)
+        self.table.itemChanged.connect(self._on_item_changed)
+        self.table.doubleClicked.connect(lambda _i: self._on_edit())
+        lay.addWidget(self.table)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        self.status.setStyleSheet("color: #9e9e9e; font-size: 11px;")
+        lay.addWidget(self.status)
+        row = QHBoxLayout()
+        for text, slot in (("Add…", self._on_add), ("Edit…", self._on_edit),
+                           ("Remove", self._on_remove), ("Run now", self._on_run),
+                           ("Open last log", self._on_open_log),
+                           ("Refresh", self.reload)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        row.addStretch()
+        lay.addLayout(row)
+        self.rows: list = []
+        self.reload()
+
+    # ── helpers ──────────────────────────────────────────────────────────
+
+    def _call(self, fn, *a, **k):
+        """Run a jobs operation with a wait cursor; show a refusal and return
+        None instead of raising."""
+        err = None
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            return fn(*a, **k)
+        except jobs.JobError as exc:
+            err = "\n".join(exc.errors)
+        except Exception as exc:                  # noqa: BLE001
+            log.error("background jobs: %s", exc, exc_info=True)
+            err = f"{type(exc).__name__}: {exc}"
+        finally:
+            QApplication.restoreOverrideCursor()
+            if err:
+                QMessageBox.warning(self, "Background Jobs", err)
+        return None
+
+    def reload(self):
+        rows = self._call(jobs.status)
+        self.rows = rows if rows is not None else []
+        self.table.blockSignals(True)
+        try:
+            self.table.setRowCount(len(self.rows))
+            for r, row in enumerate(self.rows):
+                chk = QTableWidgetItem()
+                chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled
+                             | Qt.ItemFlag.ItemIsSelectable)
+                chk.setCheckState(Qt.CheckState.Checked if row["enabled"]
+                                  else Qt.CheckState.Unchecked)
+                self.table.setItem(r, 0, chk)
+                last = row.get("last_run") or {}
+                last_text = (f"{(last.get('started') or '').replace('T', ' ')[:16]}  "
+                             f"{last.get('summary', '')}" if last else "not run yet")
+                nxt = (row.get("next_run") or "").replace("T", " ") or "-"
+                if row.get("registered") is False:
+                    nxt = "task missing - Refresh re-registers"
+                cells = (row["name"], row["command"], row["time"], row["days"], nxt,
+                         last_text)
+                for c, text in enumerate(cells, start=1):
+                    item = QTableWidgetItem(text)
+                    item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                    item.setToolTip(text)
+                    self.table.setItem(r, c, item)
+        finally:
+            self.table.blockSignals(False)
+        missing = [r["name"] for r in self.rows if r.get("registered") is False]
+        self.status.setText(
+            f"{len(self.rows)} job(s). Records: {jobs.runs_root()}"
+            + (f"  ·  Task missing for: {', '.join(missing)}" if missing else ""))
+
+    def _selected(self) -> Optional[dict]:
+        sel = self.table.selectionModel().selectedRows()
+        return self.rows[sel[0].row()] if sel and sel[0].row() < len(self.rows) else None
+
+    def _presets(self) -> list:
+        try:
+            return sorted(p.stem for p in (Path(config.DATA_DIR) / "presets").glob("*.json"))
+        except OSError:
+            return []
+
+    # ── actions ──────────────────────────────────────────────────────────
+
+    def _edit(self, job: Optional[jobs.Job]):
+        dlg = JobEntryDialog(self._presets(), job=job, parent=self)
+        while dlg.exec() == QDialog.DialogCode.Accepted:
+            done = self._call(jobs.add_job, dlg.edit_name.text(), dlg.argv(),
+                              at=dlg.at(), days=dlg.days(),
+                              enabled=dlg.chk_enabled.isChecked(),
+                              replace=job.name if job else None)
+            if done is not None:
+                break                    # else: the refusal was shown; edit again
+        self.reload()
+
+    def _on_add(self):
+        self._edit(None)
+
+    def _on_edit(self):
+        row = self._selected()
+        if row is None:
+            return
+        job = jobs.find(self._call(jobs.load_jobs) or [], row["name"])
+        if job is not None:
+            self._edit(job)
+
+    def _on_remove(self):
+        row = self._selected()
+        if row is None:
+            return
+        if QMessageBox.question(
+                self, "Remove Background Job",
+                f"Remove '{row['name']}' and its Task Scheduler task?\n\n"
+                f"Its run records stay in {jobs.runs_dir(row['name'])}.") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        self._call(jobs.remove_job, row["name"])
+        self.reload()
+
+    def _on_run(self):
+        row = self._selected()
+        if row is None:
+            return
+        if self._call(jobs.run_now, row["name"]) is not None:
+            self.status.setText(f"Started '{row['name']}' through Task Scheduler: a toast "
+                                f"shows when it finishes; Refresh then shows the result.")
+
+    def _on_open_log(self):
+        row = self._selected()
+        last = (row or {}).get("last_run") or {}
+        if not last.get("log"):
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(last["log"]))
+
+    def _on_item_changed(self, item: QTableWidgetItem):
+        if item.column() != 0 or not (0 <= item.row() < len(self.rows)):
+            return
+        on = item.checkState() == Qt.CheckState.Checked
+        self._call(jobs.set_enabled, self.rows[item.row()]["name"], on)
+        self.reload()

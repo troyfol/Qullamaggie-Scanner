@@ -50,7 +50,7 @@ from PyQt6.QtCore import QObject, Qt, QTime, QTimer
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QHBoxLayout,
     QLabel, QLineEdit, QMessageBox, QPushButton, QSystemTrayIcon,
-    QTableWidget, QTableWidgetItem, QTimeEdit, QVBoxLayout,
+    QTableWidget, QTableWidgetItem, QTabWidget, QTimeEdit, QVBoxLayout, QWidget,
 )
 
 from .. import config
@@ -635,14 +635,31 @@ class ScheduleDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Scheduled Scans")
         self.setModal(True)
-        self.setMinimumSize(640, 360)
+        self.setMinimumSize(780, 420)
         self.scheduler = scheduler
 
-        layout = QVBoxLayout(self)
+        # 9.1.0: two tabs. "In-app scans" is the F3 scheduler as it was;
+        # "Background jobs" (gui/jobs_tab.py) are Task Scheduler jobs for
+        # anything the command line runs. That tab is built on first view:
+        # it asks Task Scheduler for its state, which the in-app tab never
+        # needs to wait for.
+        outer = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        outer.addWidget(self.tabs)
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        self.tabs.addTab(page, "In-app scans")
+        self._jobs_page = QWidget()
+        QVBoxLayout(self._jobs_page)
+        self.jobs_tab = None
+        self.tabs.addTab(self._jobs_page, "Background jobs")
+        self.tabs.currentChanged.connect(self._on_tab)
         layout.addWidget(QLabel(
             "Each entry loads its preset and runs a scan at the set "
             "time on the checked days (at most once per day), then "
-            "Quick-Exports the results and shows a toast."
+            "Quick-Exports the results and shows a toast. These run only "
+            "while the app is open; see Background jobs for runs that "
+            "don't need it."
         ))
 
         self.table = QTableWidget(0, len(self._COLS))
@@ -668,13 +685,23 @@ class ScheduleDialog(QDialog):
         btn_remove.clicked.connect(self._on_remove)
         btn_row.addWidget(btn_remove)
         btn_row.addStretch()
+        layout.addLayout(btn_row)
+        close_row = QHBoxLayout()
+        close_row.addStretch()
         btn_close = QPushButton("Close")
         btn_close.clicked.connect(self.accept)
-        btn_row.addWidget(btn_close)
-        layout.addLayout(btn_row)
+        close_row.addWidget(btn_close)
+        outer.addLayout(close_row)
 
         self._rebuild()
         self.table.itemChanged.connect(self._on_item_changed)
+
+    def _on_tab(self, index: int):
+        if self.tabs.widget(index) is self._jobs_page and self.jobs_tab is None:
+            from .jobs_tab import BackgroundJobsTab
+            self.jobs_tab = BackgroundJobsTab(self._jobs_page)
+            self._jobs_page.layout().setContentsMargins(0, 0, 0, 0)
+            self._jobs_page.layout().addWidget(self.jobs_tab)
 
     def _rebuild(self):
         self.table.blockSignals(True)

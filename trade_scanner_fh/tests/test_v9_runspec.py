@@ -714,6 +714,116 @@ def test_the_passer_refresh_needs_allow_writes(store, tmp_path, monkeypatch, cap
     assert any("Revisions refreshed for" in n for n in out.report["notes"])
 
 
+# ── 9.1.0: a writing run takes the app's one-copy guard ───────────────────
+
+_HOLDER = (
+    "import sys; sys.path.insert(0, sys.argv[1]);"
+    "from trade_scanner_fh import single_instance as s;"
+    "print('held' if s.acquire(sys.argv[2]) else 'refused', flush=True);"
+    "sys.stdin.readline()"
+)
+_WRITING = {"spec_version": 1, "base": {"preset": "gain 1m3m"},
+            "indicators": {"rev_eps_fy": {"mode": "display"}},
+            "refresh": {"revisions": "passers"}}
+
+
+class _OtherCopy:
+    """A second process holding the guard for `data_dir` (the open app)."""
+
+    def __init__(self, data_dir):
+        self.p = subprocess.Popen(
+            [sys.executable, "-I", "-c", _HOLDER, str(ROOT), str(data_dir)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def __enter__(self):
+        assert self.p.stdout.readline().strip() == "held"
+        return self
+
+    def __exit__(self, *exc):
+        self.p.stdin.write("\n")
+        self.p.stdin.flush()
+        self.p.wait(10)
+
+
+def _probe_acquire(data_dir) -> str:
+    """What a NEW app process would get on `data_dir` right now."""
+    code = ("import sys; sys.path.insert(0, sys.argv[1]);"
+            "from trade_scanner_fh import single_instance as s;"
+            "print('held' if s.acquire(sys.argv[2]) else 'refused')")
+    return subprocess.run([sys.executable, "-I", "-c", code, str(ROOT), str(data_dir)],
+                          capture_output=True, text=True, timeout=30).stdout.strip()
+
+
+def _fake_refresh(monkeypatch, on_call=None):
+    from trade_scanner_fh import revisions_sweep as rsw
+    called = []
+    monkeypatch.setattr(rsw, "covered_symbols", lambda: set(SYMS))
+    monkeypatch.setattr(rsw, "stale_symbols", lambda pool, max_age_days: sorted(pool))
+
+    def run(syms, **k):
+        called.append(list(syms))
+        if on_call:
+            on_call()
+        return {"done": len(syms), "stopped": False, "aborted": False}
+    monkeypatch.setattr(rsw, "run_refresh", run)
+    return called
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows named mutex")
+def test_a_writing_run_is_refused_while_the_app_is_open(store, tmp_path, monkeypatch,
+                                                         capsys):
+    from trade_scanner_fh import single_instance
+    called = _fake_refresh(monkeypatch)
+    path = tmp_path / "w.json"
+    path.write_text(json.dumps(_WRITING))
+    with _OtherCopy(config.DATA_DIR):
+        assert single_instance.held_elsewhere(config.DATA_DIR) is True
+        with pytest.raises(R.WritesRefused) as ei:
+            R.run_spec(_WRITING, allow_writes=True)
+        assert "is using this data folder" in str(ei.value) and not called
+        assert cli.main(["scan", "--spec", str(path), "--allow-writes",
+                         "--quiet"]) == R.EXIT_REFUSED
+        assert json.loads(capsys.readouterr().out)["error"] == "writes refused"
+        assert cli.main(["validate", "--spec", str(path)]) == R.EXIT_OK
+        assert json.loads(capsys.readouterr().out)["writes_blocked_by_open_app"] is True
+        # A read-only run never needs the guard: it runs beside the open app.
+        out = R.run_spec({"spec_version": 1, "base": {"preset": "gain 1m3m"}})
+        assert out.exit_code == R.EXIT_OK
+    assert not called
+    assert single_instance.held_elsewhere(config.DATA_DIR) is False
+    assert cli.main(["validate", "--spec", str(path)]) == R.EXIT_OK
+    assert json.loads(capsys.readouterr().out)["writes_blocked_by_open_app"] is False
+    R.run_spec(_WRITING, allow_writes=True)
+    assert called, "once the app is closed the writing run goes ahead"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows named mutex")
+def test_a_writing_run_holds_the_guard_for_its_whole_run(store, monkeypatch):
+    from trade_scanner_fh import single_instance
+    seen = []
+    called = _fake_refresh(monkeypatch,
+                           on_call=lambda: seen.append(_probe_acquire(config.DATA_DIR)))
+    R.run_spec(_WRITING, allow_writes=True)
+    assert called and seen == ["refused"], "the app could start mid-run"
+    # Released afterwards: the app can start again.
+    assert single_instance.mutex_name(config.DATA_DIR) not in single_instance._HANDLES
+    assert _probe_acquire(config.DATA_DIR) == "held"
+
+
+def test_inside_the_app_a_writing_run_keeps_the_apps_guard(store, monkeypatch):
+    from trade_scanner_fh import single_instance
+    called = _fake_refresh(monkeypatch)
+    assert single_instance.acquire(config.DATA_DIR)          # the app's own guard
+    try:
+        R.run_spec(_WRITING, allow_writes=True)
+        assert called
+        if sys.platform == "win32":
+            assert single_instance.mutex_name(config.DATA_DIR) in single_instance._HANDLES
+            assert single_instance.held_elsewhere(config.DATA_DIR) is False
+    finally:
+        single_instance.release(config.DATA_DIR)
+
+
 def test_the_over_cap_policy(store, monkeypatch):
     from trade_scanner_fh import revisions_sweep as rsw
     monkeypatch.setattr(config, "ESTIMATE_REVISIONS_PASSER_CAP", 2)
