@@ -29,6 +29,20 @@ features at a live order-entry platform.
 
 ## Highlights
 
+- **New in v9.2.0** — see the
+  [changelog](#v920--the-command-tab-saved-runs-and-the-runs-tab-2026-12):
+  - **A Command tab** beside the Log: type the command-line commands inside
+    the app. A typed `scan` runs in the window itself, so the filter pane and
+    results show exactly what ran; backtests and other commands run in the
+    background with their progress shown.
+  - **Every run made in the app is saved** and reopens exactly as it looked
+    (red-on-fail cells, match colours, Chg) from the new **Runs tab** beside
+    Results, which also finds command-line and background-job outputs, renders
+    backtest reports, and searches by ticker. `scan --styled` (and a box in the
+    Background jobs form) gives command-line runs the same in-app file.
+  - A background job that finishes while the app is open offers to open its
+    results.
+  See [The Command and Runs tabs](#the-command-and-runs-tabs-v920).
 - **New in v9.1.0** — see the
   [changelog](#v910--scheduled-jobs-and-toasts-from-the-command-line-store-guards-2026-12):
   - **Schedule anything the command line can run** (a preset or spec scan, a
@@ -152,6 +166,7 @@ features at a live order-entry platform.
     [Sector and industry](#sector-and-industry-v900) ·
     [Composite score](#composite-score-v900) ·
     [Presets shipped with v9.0.0](#presets-shipped-with-v900)
+- [The Command and Runs tabs](#the-command-and-runs-tabs-v920)
 - [Command line, automation and working with an LLM](#command-line-automation-and-working-with-an-llm)
   - [Scheduled jobs and toasts](#scheduled-jobs-and-toasts-v910)
 - [Backtesting](#backtesting-v900)
@@ -712,6 +727,75 @@ near their highs, not as a proven return edge.
 
 ---
 
+## The Command and Runs tabs (v9.2.0)
+
+Two tabs bring the command line and past runs into the window: **Command**
+beside the Log, and **Runs** beside Results.
+
+### The Command tab
+
+Type the same commands as `Trade_Scanner_CLI`, without the exe name (pasting
+a line that starts with it also works). Up / Down walk the history, which is
+kept between sessions; Tab completes commands, options and preset names;
+`help` lists everything.
+
+| You type | What happens |
+|---|---|
+| `scan --preset "breakout 1d-6m"` or `scan --spec FILE` (a lookup too) | Runs **in the window**, through the same path as `Scans → Run From Spec…`: the filter pane, dates and results show exactly what ran, Chg and the scan history update, and the run is saved for the Runs tab. `--out` writes the same results file and report the command line would; `--styled`, `--toast` and `--label` work too. A spec that writes estimate revisions still needs `--allow-writes`. |
+| `validate --spec FILE` | Checks the spec and shows the periods it would scan. The window does not change. |
+| `backtest …`, `describe …`, `schedule …` | Run as a separate command-line process; their progress streams into the tab, so a two-hour backtest never freezes the window. **Stop** ends it. |
+| `presets`, `history`, `clear`, `version`, `help` | The tab's own. |
+
+### Saved runs
+
+Every scan or lookup that **finishes** in the app (typed in the window, from
+the Command tab, or fired by the in-app scheduler) is saved as an *in-app run
+file* in `app_runs\` beside `scanner_data\`. Stopped or failed runs are not
+saved.
+
+- **What it keeps:** every column of every period, including the hidden ones
+  behind red-on-fail cells, match colours and Chg, plus the settings it ran
+  with. It is a `.tsfh.parquet` file (any parquet reader opens it).
+- **Retention:** the newest **300 runs or 5 GB**, whichever comes first.
+  Runs marked **☆ Keep** in the Runs tab are never removed.
+- `Settings → Save Every App Run (Runs Tab)` switches saving off.
+- **Command-line and background-job runs** keep their usual outputs. Add
+  `--styled` to `scan` (or tick **Also save an in-app file** in the
+  Background jobs form) to also write `<results>.tsfh.parquet` beside the
+  results, so they open styled too.
+
+Opening a saved run shows it in the normal **Results** tab with a banner:
+*Viewing a saved run: … · Load its settings · Back to live results*. The
+filter pane is not touched until you click **Load its settings**; **Back to
+live results** restores what was on screen. A new scan replaces the view.
+
+### The Runs tab
+
+The Runs tab lists the app's saved runs, every background job's output folder,
+and any folder you add (**Add folder…**, for example where your scripts write).
+Search by name or folder, or type a **ticker** to find every run it appeared
+in. Each kind opens its own way:
+
+| Item | Opens as |
+|---|---|
+| Saved run (`.tsfh.parquet`) | The Results tab, styled exactly as it was |
+| Backtest folder | Its `summary.md` rendered (the Scorecard tables), with buttons for the signals table, `summary.xlsx` and the folder |
+| Results file (`.csv`, `.xlsx`, `.parquet`, `.json`) | A sortable table, a tab per Excel sheet; **Report** shows its run report |
+| Run report (`.report.json`) | A readable page: each period's funnel, notes and settings |
+| Markdown, logs, text | Rendered or as text |
+
+A scan's results file, its report and its in-app file are shown once. **☆
+Keep** and **Delete** work on the app's own saved runs only; nothing else is
+ever changed from this tab.
+
+### Background jobs that finish while the app is open
+
+A bar above the results says so: *Background job finished: Evening sweep: 42
+results, 7 new · Open · Dismiss*. **Open** shows the job's in-app file (with
+`--styled`) or its results in the Runs tab. It never replaces what is on
+screen by itself; `Settings → Open Finished Background Jobs Automatically`
+opens it straight away when no scan is running.
+
 ## Command line, automation and working with an LLM
 
 Since v9.0.0 every scan the window can run can also run **without the
@@ -745,7 +829,7 @@ variable at the copy.
 |---|---|---|
 | `describe [--out FILE]` | Every filter family (key, label, section, modes, each setting's type, range and default, its output columns, whether it is point-in-time, its score direction), every output column, the spec's sections and the exit codes, as JSON. | Only `--out` |
 | `validate --spec FILE` | Resolves the spec exactly as a scan would (defaults, then a base preset, then the spec's own keys) and checks it against the registry. Prints the resolved settings, the periods it would scan and the newest date in the price cache. Scans nothing. | Nothing |
-| `scan (--spec FILE \| --preset NAME) [--out FILE] [--allow-writes] [--quiet] [--toast] [--label TEXT]` | Runs the scan. Results go to `--out` (or the spec's `output.path`, else `<spec>_results.csv`) as `.csv`, `.xlsx` (a sheet per period), `.parquet` or `.json`; the run report goes to stdout and beside the results as `<results>.report.json`. **9.1.0:** `--preset` runs a saved preset as it stands, with no spec file (results default to `<preset>_results.csv` in the current folder); `--toast` shows a Windows notification with the result. | The results file and its report |
+| `scan (--spec FILE \| --preset NAME) [--out FILE] [--allow-writes] [--quiet] [--styled] [--toast] [--label TEXT]` | Runs the scan. Results go to `--out` (or the spec's `output.path`, else `<spec>_results.csv`) as `.csv`, `.xlsx` (a sheet per period), `.parquet` or `.json`; the run report goes to stdout and beside the results as `<results>.report.json`. **9.1.0:** `--preset` runs a saved preset as it stands, with no spec file (results default to `<preset>_results.csv` in the current folder); `--toast` shows a Windows notification with the result. **9.2.0:** `--styled` also writes `<results>.tsfh.parquet`, the in-app file the Runs tab opens styled. | The results file and its report (and the in-app file with `--styled`) |
 | `backtest --config FILE [--out DIR] [--quiet] [--toast] [--label TEXT]` | Runs a backtest: point-in-time scans at past dates, then what followed. See [Backtesting](#backtesting-v900). | Its output folder and the ledger beside it |
 | `schedule add\|list\|remove\|enable\|disable\|run\|runs\|sync …` | **9.1.0.** Runs any of the commands above at set times through Windows Task Scheduler. See [Scheduled jobs and toasts](#scheduled-jobs-and-toasts-v910). | Its job list (`scheduled_jobs.json`) and the Task Scheduler tasks; each run's record in `job_runs/` |
 
@@ -874,7 +958,9 @@ Trade_Scanner_CLI schedule sync                    # re-register every job (afte
   window's watch-list diff). *Background jobs* adds, edits, removes and runs
   these jobs with a form that previews the exact command, and shows each
   job's next start and last result. The tab and the command line manage the
-  same jobs.
+  same jobs. **9.2.0:** the form's *Also save an in-app file* box adds
+  `--styled` to a scan job, so its runs open styled in the Runs tab, and a job
+  that finishes while the app is open offers to open its results.
 
 **What a run does.** The task starts `Trade_Scanner_FH.exe --run-job "<name>"`.
 That switch never opens the window or loads its libraries, so there is no
@@ -1191,6 +1277,8 @@ scheduling work instead).
 | `Trade_Scanner_CLI` exits with code 3: "… is using this data folder" | A run with `--allow-writes` while the app (or another writing run) is open on the same data folder (9.1.0). Close the app and run it again, or set `refresh.revisions` to `"none"`. A scheduled job that hits this says so in its toast. |
 | The app says it is already running, but no window is open | A command-line or scheduled run that writes the store (`--allow-writes`) is in progress (9.1.0). Start the app when it finishes; `Trade_Scanner_CLI schedule runs <job>` shows what ran. |
 | A scheduled job ran but no toast appeared | Focus Assist / Do Not Disturb holds notifications back. The job's record (`schedule runs <job>`, or `scanner_data\job_runs\<job>\`) has the result and `toast_shown`. A job runs only while you are logged on. |
+| A run is missing from the Runs tab | Only finished runs are saved (not stopped or failed ones), and only while `Settings → Save Every App Run` is on. Command-line runs appear when their folder is listed (a background job's folder is listed automatically; **Add folder…** for others); they open styled only with `--styled`. Press **Refresh**. |
+| Saved runs take too much space | `app_runs\` keeps the newest 300 runs or 5 GB. Delete runs you don't need in the Runs tab, un-☆ ones you no longer want to keep, or switch saving off in Settings. |
 | A background job shows "task missing" | Its task was deleted in Task Scheduler. `Trade_Scanner_CLI schedule sync`, or Refresh in the Background jobs tab, registers it again; remove the job if you meant to stop it. |
 | `earnings_history: refused N row(s) whose quarter ends after its report date` in the log | 9.1.0's guard. A source served a quarter dated after its own report (Finnhub does this for a few weeks after a non-calendar-fiscal-year company reports, then corrects it). Nothing to do: the corrected quarter is picked up by a later fill, and another source usually has it already. |
 | `… bar(s) with a close <= 0 not written` in the OHLCV update summary | 9.1.0's guard: the provider served zero or negative prices (junk OTC listings, PADEF). Those bars are not saved; nothing to do. |
@@ -4166,7 +4254,10 @@ write into the data folder: scan results go where the spec or `--out` says
 9.1.0 a background preset scan with no `--out` writes `job_results/<job>.csv`
 beside `scanner_data/`. The exceptions inside the data folder are the job
 list and the run records above, written by `schedule` and the job runner, not
-by a scan.
+by a scan. **9.2.0:** `app_runs/` beside `scanner_data/` holds the app's saved
+runs (`<time>_<source>_<name>.tsfh.parquet`, plus `keep.json` for ☆ Keep;
+newest 300 runs or 5 GB), and `scan --styled` writes `<results>.tsfh.parquet`
+beside its results.
 
 **Skip-list format (v5.4.0).** The three per-source lists carry `ADDED_ON` and
 `REASON` under a `#` header instead of bare ticker lines. Before this they held
@@ -4652,6 +4743,8 @@ sector / industry.
 | `tickers.py`, `lookup_core.py`, `skiplists.py`, `export_safety.py` | The ticker parser, lookup report, skip-list manager and formula neutraliser, moved out of `gui/` (re-exported from their old homes) |
 | `single_instance.py` | One running app per data folder (a named mutex). 9.1.0: `hold()` (a writing command-line run takes it for its whole run) and `held_elsewhere()` (a probe that never creates it) |
 | `jobs.py` (9.1.0) | Background jobs: the job list, checking a job's command, Task Scheduler through `schtasks` (one folder per data folder), the runner a task starts (`Trade_Scanner_FH.exe --run-job NAME`, branched off in `launch_scanner.py` before Qt), run records |
+| `runfile.py` (9.2.0) | In-app run files (`.tsfh.parquet`): every column of every period, hidden ones JSON-encoded with type tags, the report and settings in the parquet metadata |
+| `runs_index.py` (9.2.0) | What the Runs tab lists: discovery, grouping a run's files, ticker search, the default folders |
 | `notify.py` (9.1.0) | Windows toasts without Qt (`Shell_NotifyIconW` through ctypes, the call Qt's tray icon makes) and the toast texts for scan / backtest / failure |
 
 **Earnings**
@@ -4679,6 +4772,11 @@ sector / industry.
 | `gui/filter_pane.py`, `gui/filter_favorites.py` | The filter pane (chips, pills) and Favorites |
 | `gui/score_dialog.py` | Score… |
 | `gui/run_spec_actions.py` | Run From Spec… / Save Run Spec… |
+| `gui/command_panel.py` (9.2.0) | The Command tab: history, completion, routing (scan in the window; validate in place; others as a CLI process) |
+| `gui/app_runs.py` (9.2.0) | Saving every finished app run, retention, ☆ Keep, the Settings switch |
+| `gui/run_view.py` (9.2.0) | Viewing a saved run in the Results tab: the banner, Load its settings, Back to live |
+| `gui/runs_tab.py` (9.2.0) | The Runs tab: folders, search, previews (rendered Markdown, tables, reports, text) |
+| `gui/job_watch.py` (9.2.0) | Noticing background jobs that finish while the app is open; the Open / Dismiss bar |
 | `gui/jobs_tab.py` (9.1.0) | Scans → Schedule… → Background jobs: the jobs table and the add / edit form (built on first view of the tab) |
 | `gui/revisions_refresh.py` | Refresh / Stop / Coverage for estimate revisions, the passer pre-pass |
 | `gui/multi_pick.py`, `gui/sector_overrides.py` | The name-list picker; Set sector / industry and the overrides list |
@@ -4716,6 +4814,32 @@ therefore refreshes that ticker's attributes at no extra cost, independently
 of whether the sweep ever runs.
 
 ## Changelog
+
+### v9.2.0 — the Command tab, saved runs and the Runs tab (2026-12)
+
+- **Command tab** beside the Log: the command-line commands inside the app,
+  with history and completion. A typed `scan` runs through the window's own
+  scan path (the filters and results show what ran, Chg and history update,
+  and `--out` / `--styled` / `--toast` still write what the command line
+  would). `validate` runs in place; `backtest`, `describe` and `schedule` run
+  as a separate process with streamed progress and Stop.
+- **Saved runs:** every scan or lookup that finishes in the app is saved to
+  `app_runs/` beside `scanner_data/` as an in-app run file (`runfile.py`):
+  every column, hidden styling columns included, and the settings. Newest 300
+  runs or 5 GB; ☆ Keep; a Settings switch. `scan --styled` (and a box in the
+  Background jobs form) writes one beside command-line results.
+- **Runs tab** beside Results: the app's runs, every background job's output
+  folder and folders you add; search by name, folder or ticker. Saved runs
+  reopen in the Results tab **cell for cell as they looked** (pinned by a
+  test that compares every cell's text, colours, fonts and tooltips) under a
+  "Viewing a saved run" banner with *Load its settings* / *Back to live
+  results*; backtest folders render their `summary.md`; results files show as
+  tables; reports as readable pages.
+- **Background jobs** that finish while the app is open show an Open /
+  Dismiss bar (or open by themselves when the window is idle, if you switch
+  that on).
+- Under the hood: the scan display code was moved out of the scan-done handler
+  into one method that both a live scan and a reopened run use.
 
 ### v9.1.0 — scheduled jobs and toasts from the command line, store guards (2026-12)
 

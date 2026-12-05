@@ -39,7 +39,7 @@ the environment variable `TRADE_SCANNER_FH_DATA_DIR` pointing at a
 
 ```text
 Trade_Scanner_CLI scan (--spec FILE | --preset NAME) [--out PATH] [--allow-writes] [--quiet]
-                       [--toast] [--label TEXT]
+                       [--styled] [--toast] [--label TEXT]
 Trade_Scanner_CLI validate --spec FILE
 Trade_Scanner_CLI describe [--out FILE]
 Trade_Scanner_CLI schedule add|list|remove|enable|disable|run|runs|sync ...
@@ -47,10 +47,13 @@ Trade_Scanner_CLI schedule add|list|remove|enable|disable|run|runs|sync ...
 
 | Command | What it does |
 |---|---|
-| `scan` | Runs the spec. Writes the results and a run report, and prints the report (JSON) to stdout. Progress goes to stderr. `--preset NAME` (9.1.0) runs a saved preset as it stands: the same as a spec that is only `{"spec_version": 1, "base": {"preset": NAME}}`, with results defaulting to `<preset>_results.csv` in the current folder. `--toast` shows a Windows notification with the result. |
+| `scan` | Runs the spec. Writes the results and a run report, and prints the report (JSON) to stdout. Progress goes to stderr. `--preset NAME` (9.1.0) runs a saved preset as it stands: the same as a spec that is only `{"spec_version": 1, "base": {"preset": NAME}}`, with results defaulting to `<preset>_results.csv` in the current folder. `--toast` shows a Windows notification with the result. `--styled` (9.2.0) also writes `<results>.tsfh.parquet` beside the results: every column, including the hidden ones behind the app's red-on-fail cells, match colours and Chg, so the app's Runs tab opens the run styled. |
 | `validate` | Resolves and checks the spec without scanning, and prints the periods it would scan and the resolved settings. |
 | `describe` | Prints every filter family, setting, range, default and output column as JSON. This is how a program (or an LLM) finds out what it can set. |
 | `schedule` | (9.1.0) Runs any of these commands (or `backtest`) at set times through Windows Task Scheduler, with a toast and a record of each run. See the README's *Scheduled jobs and toasts*. |
+
+The same commands can be typed in the app's **Command** tab (9.2.0); there a
+`scan` runs in the window itself, so its filters and results show what ran.
 
 **Where results go.** `--out PATH` wins; otherwise `output.path` in the spec;
 otherwise `<spec name>_results.csv` next to the spec. A relative path in the
