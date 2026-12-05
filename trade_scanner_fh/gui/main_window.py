@@ -9396,6 +9396,18 @@ def main():
             "finviz_backfill migration skipped: %s", exc,
         )
 
+    # 9.1.0, one-time (owner sign-off 2026-12-04): remove rows whose quarter
+    # ends after its report date, after a dedicated backup + a CSV of what was
+    # removed. New ones are refused on every save from now on.
+    try:
+        from .. import earnings_history
+        earnings_history.migrate_drop_impossible_periods()
+    except Exception as exc:
+        import logging
+        logging.getLogger("scanner.startup").warning(
+            "impossible-period pass skipped: %s", exc,
+        )
+
     # RECURRING (not one-shot): stamp `eps_flag` on rows whose EPS is
     # implausible against the price on their OWN period_ending. Alters no value
     # and writes only when a verdict changes.

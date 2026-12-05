@@ -29,6 +29,22 @@ features at a live order-entry platform.
 
 ## Highlights
 
+- **New in v9.1.0** — see the
+  [changelog](#v910--scheduled-jobs-and-toasts-from-the-command-line-store-guards-2026-12):
+  - **Schedule anything the command line can run** (a preset or spec scan, a
+    backtest, validate, describe) through Windows Task Scheduler, so it runs
+    **whether or not the app is open**. Manage jobs with
+    `Trade_Scanner_CLI schedule …` or the new **Background jobs** tab in
+    `Scans → Schedule…`. Every run shows a toast and keeps a record. See
+    [Scheduled jobs and toasts](#scheduled-jobs-and-toasts-v910).
+  - **Toasts from the command line** (`--toast`), `scan --preset NAME` (no spec
+    file needed), and run reports that list each period's tickers and which
+    are **new** since the previous run.
+  - A command-line run that writes (`--allow-writes`) is refused while the app
+    is open on the same data folder.
+  - Two store guards: earnings rows whose quarter ends after its report date
+    are refused (the ones already stored are removed once, after a backup), and
+    price bars with a close at or below zero are not written.
 - **New in v9.0.0** — the release is summarised in the
   [changelog](#v900--filter-registry-command-line-backtest-with-a-scorecard-score-estimate-revisions-sector--industry-2026-12):
   - **A command line** (`Trade_Scanner_CLI.exe`) that runs the window's exact
@@ -137,6 +153,7 @@ features at a live order-entry platform.
     [Composite score](#composite-score-v900) ·
     [Presets shipped with v9.0.0](#presets-shipped-with-v900)
 - [Command line, automation and working with an LLM](#command-line-automation-and-working-with-an-llm)
+  - [Scheduled jobs and toasts](#scheduled-jobs-and-toasts-v910)
 - [Backtesting](#backtesting-v900)
 - [Known limits and future work](#known-limits-and-future-work)
 - [Troubleshooting](#troubleshooting)
@@ -369,6 +386,7 @@ the command line never starts any of it.
 | Earnings smart refresh (finviz + Zacks) | After the calendars, for tickers due a new quarter; asks first above 1,000 tickers | Automatic |
 | Finviz attributes, sector and industry | **Offered** at launch when the last refresh is 7+ days old | Asks; never starts on its own |
 | Estimate revisions | **Offered** weekly at launch | Asks; never starts on its own |
+| Background jobs (9.1.0): scans, backtests… | At the times you set, through Windows Task Scheduler, app open or closed. They read the store; they never update it | Automatic once you add them ([Scheduled jobs](#scheduled-jobs-and-toasts-v910)) |
 | Deep OHLCV Refresh, Force OHLCV Refresh, Download Missing Tickers Only, Rebuild Tickers… | When you choose them | Manual |
 | Every Bulk / Gap / Spot earnings fill (finviz, Zacks, Finnhub) | When you choose them. **Finnhub never runs on its own** | Manual |
 | Bulk / Targeted Fill Earnings Dates, Bulk / Targeted Fill Sector Map, Gap Fill Finviz Attributes, Re-check Stale Skips, Reconcile | When you choose them | Manual |
@@ -721,14 +739,15 @@ app's reads and writes), so the exes always use the folder they sit in. To try
 something against a **copy** of your data, run from source and point the
 variable at the copy.
 
-### The four commands
+### The commands
 
 | Command | What it does | Writes |
 |---|---|---|
 | `describe [--out FILE]` | Every filter family (key, label, section, modes, each setting's type, range and default, its output columns, whether it is point-in-time, its score direction), every output column, the spec's sections and the exit codes, as JSON. | Only `--out` |
 | `validate --spec FILE` | Resolves the spec exactly as a scan would (defaults, then a base preset, then the spec's own keys) and checks it against the registry. Prints the resolved settings, the periods it would scan and the newest date in the price cache. Scans nothing. | Nothing |
-| `scan --spec FILE [--out FILE] [--allow-writes] [--quiet]` | Runs the scan. Results go to `--out` (or the spec's `output.path`, else `<spec>_results.csv`) as `.csv`, `.xlsx` (a sheet per period), `.parquet` or `.json`; the run report goes to stdout and beside the results as `<results>.report.json`. | The results file and its report |
-| `backtest --config FILE [--out DIR] [--quiet]` | Runs a backtest: point-in-time scans at past dates, then what followed. See [Backtesting](#backtesting-v900). | Its output folder and the ledger beside it |
+| `scan (--spec FILE \| --preset NAME) [--out FILE] [--allow-writes] [--quiet] [--toast] [--label TEXT]` | Runs the scan. Results go to `--out` (or the spec's `output.path`, else `<spec>_results.csv`) as `.csv`, `.xlsx` (a sheet per period), `.parquet` or `.json`; the run report goes to stdout and beside the results as `<results>.report.json`. **9.1.0:** `--preset` runs a saved preset as it stands, with no spec file (results default to `<preset>_results.csv` in the current folder); `--toast` shows a Windows notification with the result. | The results file and its report |
+| `backtest --config FILE [--out DIR] [--quiet] [--toast] [--label TEXT]` | Runs a backtest: point-in-time scans at past dates, then what followed. See [Backtesting](#backtesting-v900). | Its output folder and the ledger beside it |
+| `schedule add\|list\|remove\|enable\|disable\|run\|runs\|sync …` | **9.1.0.** Runs any of the commands above at set times through Windows Task Scheduler. See [Scheduled jobs and toasts](#scheduled-jobs-and-toasts-v910). | Its job list (`scheduled_jobs.json`) and the Task Scheduler tasks; each run's record in `job_runs/` |
 
 `--version` prints the version. Progress goes to **stderr**; the JSON result
 goes to **stdout**, so a script can parse stdout and still show progress.
@@ -740,7 +759,7 @@ goes to **stdout**, so a script can parse stdout and still show progress.
 | 0 | Success, including a scan with zero passers |
 | 1 | An unexpected error, or the scan itself crashed |
 | 2 | The spec (or backtest config) is invalid: the JSON lists every problem |
-| 3 | The spec asks for writes (`refresh.revisions = "passers"`) without `--allow-writes` |
+| 3 | The spec asks for writes (`refresh.revisions = "passers"`) without `--allow-writes`, or (9.1.0) with it while the app, or another writing run, is open on the same data folder |
 | 4 | The store cannot serve the run: no universe, nothing cached, none of the typed tickers cached |
 
 ### What a spec looks like
@@ -791,7 +810,7 @@ mode (off|filter|display); lookback (whole number 2..504, default 20); …
 | `ok`, `exit_code` | The outcome |
 | `store` | `data_dir`, `newest_ohlcv_date`, `cached_symbols`, `scanned_symbols` |
 | `resolved` | The settings that ran, as a spec: re-running it reproduces the scan |
-| `periods` | Per period: its dates, row count, **the funnel** (each stage with the rows before and after it), notes, errors, elapsed time |
+| `periods` | Per period: its dates, row count, **the funnel** (each stage with the rows before and after it), notes, errors, elapsed time. **9.1.0:** `symbols` (the tickers, in result order) and `new` (the ones the previous run that wrote the same report file did not have; `null` on a first run) |
 | `warnings`, `notes`, `errors` | What the resolver or the scan reported |
 | `non_point_in_time` | Live families whose values are today's, not as of the scan's End (finviz attributes, sector / industry) |
 | `lookup` | For a lookup: per ticker and period, passed, failed (on which stage), or not cached |
@@ -810,16 +829,101 @@ tickers that pass before scoring them), which fetches from finviz and writes
 with exit code 3 before scanning.
 
 Reading the store while the app is open is safe: every write the app makes is
-atomic, so a scan sees a file before or after a write, never half of one. Do
-**not** run an `--allow-writes` refresh while the app is open: the app's
-write lock serialises writers inside the app's own process, and the guard
-that stops a second copy of the app opening the same folder is taken by the
-app only, so the command line does not see it.
+atomic, so a scan sees a file before or after a write, never half of one.
+
+**Writes and the open app (9.1.0).** The app's write locks serialise writers
+inside one process only, so a writing run beside the open app could race the
+app's own revisions saves. An `--allow-writes` run therefore takes the app's
+one-copy guard (the lock that stops a second copy of the app opening the same
+data folder) for its whole run: while the app is open it is refused with exit
+code 3, and while it runs the app will not open (its message says a
+command-line or scheduled run is in progress). Read-only runs never take it.
+`validate` reports `writes_blocked_by_open_app` for a spec that writes.
+
+### Scheduled jobs and toasts (v9.1.0)
+
+Any command above can run on its own at a set time on set days, through
+Windows Task Scheduler: **whether or not the app is open**, as long as you
+are logged on (the toast needs your desktop). A run missed while the PC was
+off or asleep starts as soon as it can; a job never overlaps itself; a run
+still going after 24 hours is stopped.
+
+```text
+Trade_Scanner_CLI schedule add "Evening sweep" --at 17:30 --days mon-fri scan --preset "breakout 1d-6m"
+Trade_Scanner_CLI schedule add "Weekly study" --at 06:00 --days sat backtest --config C:\Scans\study.json
+Trade_Scanner_CLI schedule list                    # every job, its next start and last result
+Trade_Scanner_CLI schedule run "Evening sweep"     # start it now, exactly as a scheduled start
+Trade_Scanner_CLI schedule runs "Evening sweep"    # its recent runs
+Trade_Scanner_CLI schedule disable "Evening sweep" # (enable to switch it back on)
+Trade_Scanner_CLI schedule remove "Evening sweep"  # or: schedule remove --all
+Trade_Scanner_CLI schedule sync                    # re-register every job (after moving the folder)
+```
+
+- `--at` is local time (24-hour). `--days` takes `mon-fri` (the default),
+  `daily`, `weekdays`, `weekends`, a list (`mon,wed,fri`) or a range that
+  wraps (`fri-mon`). `--disabled` adds a job switched off; `--replace` changes
+  the job of that name. Everything after the job's name and options is the
+  command it runs (put `--` before it if you like).
+- The command is checked when you add the job: its spec or config must exist
+  and a spec must validate; a saved preset must exist. Every path is made
+  absolute, because a task does not start in the folder you typed it in. A
+  preset scan without `--out` writes to `job_results\<job name>.csv`, a folder
+  **beside** `scanner_data\` (the command line never writes inside it).
+- **In the app**: `Scans → Schedule…` has two tabs. *In-app scans* is the
+  scheduler as it was (it runs only while the app is open and keeps the
+  window's watch-list diff). *Background jobs* adds, edits, removes and runs
+  these jobs with a form that previews the exact command, and shows each
+  job's next start and last result. The tab and the command line manage the
+  same jobs.
+
+**What a run does.** The task starts `Trade_Scanner_FH.exe --run-job "<name>"`.
+That switch never opens the window or loads its libraries, so there is no
+window and no console, and it works beside an open app. It runs the command,
+then:
+
+- shows a toast with the result: `Evening sweep: 42 results, 7 new` (the
+  first period's count, the others after it; "new" once there is a previous
+  run to compare with), `Weekly study: backtest done - 136 dates, 2 of 12
+  tests significant`, or a warning with the reason when it failed;
+- keeps a record in `scanner_data\job_runs\<job>\`: `<time>.json` (the
+  summary, exit code, how long it took, where the results went, whether the
+  toast was shown), `<time>.log` (everything the command printed) and
+  `<time>.out.json` (its JSON output). The newest 30 runs are kept per job;
+- returns the command's exit code, which Task Scheduler shows as the task's
+  last result.
+
+A job that writes (`scan --allow-writes`) is refused while the app is open
+and its toast says so (see above).
+
+**In Task Scheduler** the jobs are under `\Trade Scanner FH\store-<id>\`, one
+folder per data folder, so a second copy of the app (or a copy of your data
+used from source) never touches another's jobs. If you move the app's folder,
+the app re-points the jobs at itself the next time it opens (or run
+`schedule sync`). A task you delete by hand in Task Scheduler is not put back
+silently: the job shows "task missing" until you run `schedule sync` or press
+Refresh in the tab. **Before deleting the app's folder, run
+`schedule remove --all`**, which deletes every task and the folder; tasks left
+behind would fail at their next start.
+
+**Toasts on their own.** `scan --toast` and `backtest --toast` show the same
+notification after an ordinary run; `--label` names it (default: the spec,
+preset or config name). The command stays open a few seconds while the
+notification shows, then exits. Toasts use the same Windows call as the app's
+own (no extra component). Focus Assist / Do Not Disturb can hold them back;
+the run record's `toast_shown` says whether Windows accepted one.
+
+| | In-app scans | Background jobs |
+|---|---|---|
+| Runs | Only while the app is open | App open or closed (you logged on) |
+| What | A saved preset | Anything the command line runs |
+| Results | Quick Export to `scanner_data\exports\`; the window's Chg / watch-list diff | The command's own output; `new` in the report |
+| Managed in | `Scans → Schedule…` → In-app scans | `Scans → Schedule…` → Background jobs, or `schedule` |
 
 ### Keeping the data fresh for unattended runs
 
-The command line reads whatever the store holds. **It does not update prices,
-earnings or attributes**; that is the app's launch-time update (see
+The command line, and so every background job, reads whatever the store
+holds. **It does not update prices, earnings or attributes**; that is the
+app's launch-time update (see
 [What runs automatically](#what-runs-automatically-and-what-you-start)). For
 scheduled runs:
 
@@ -827,10 +931,12 @@ scheduled runs:
    (`Scans → Schedule…`) to do the whole job inside the app.
 2. Let the launch update finish (the OHLCV label turns green, and the
    earnings bars complete).
-3. Then run the command-line job, and have it **check freshness first**:
-   `validate` reports `newest_ohlcv_date`.
+3. Schedule the job for after that. A report's `store.newest_ohlcv_date`
+   says how fresh the data was.
 
-A PowerShell job that refuses to scan a stale store, keeps dated results and
+When a run must **refuse** a stale store, use a script instead of a
+background job (a background job runs one command, not a script). A
+PowerShell job that refuses to scan a stale store, keeps dated results and
 fails loudly:
 
 ```powershell
@@ -1010,9 +1116,12 @@ attributes, sector / industry) are refused unless `allow_non_pit` is set.
 
 **Data.**
 
-- **No headless data update.** The command line scans the store as it is; prices,
-  earnings and attributes are refreshed only by the app's launch chain and its
-  menus.
+- **No headless data update.** The command line (and every background job)
+  scans the store as it is; prices, earnings and attributes are refreshed only
+  by the app's launch chain and its menus.
+- **Background jobs need you logged on** (9.1.0). They run through Task
+  Scheduler as you, so the toast can reach your desktop; a job missed while
+  the PC was off runs when it next can.
 - **History depth.** Five years of daily bars by default (`Settings →
   Advanced…`); estimate revisions only from July 2023 (finviz's history).
 - **Survivorship.** The universe is today's listed stocks; delisted tickers are
@@ -1042,7 +1151,8 @@ attributes, sector / industry) are refused unless `allow_non_pit` is set.
    6), and a survivorship-free universe (needs a data source that keeps
    delisted tickers, usually paid).
 
-**Recorded for 9.1.**
+**Recorded for a later release** (listed for 9.1 at v9.0.0; 9.1.0 shipped the
+scheduling work instead).
 
 - A real fundamentals source for operating cash flow ÷ net income and gross
   margin change year over year (the FCF / Net Income proxy reads finviz's
@@ -1051,9 +1161,6 @@ attributes, sector / industry) are refused unless `allow_non_pit` is set.
 
 **In the backlog.**
 
-- About 37 earnings rows whose fiscal period ends after their report date
-  (mostly Finnhub, an off-by-one fiscal year). Fixing them changes the stored
-  data, so it waits for its own release.
 - A test of whether estimate revisions can be put on a common split basis, so
   the per-share split guard need not look past a backdated End.
 - Candidate: a command-line data update, so a fully unattended pipeline need
@@ -1081,6 +1188,12 @@ attributes, sector / industry) are refused unless `allow_non_pit` is set.
 | `Trade_Scanner_CLI` exits with code 2 | The spec is invalid; the JSON lists every problem with the valid choices. Run `validate --spec` until it exits 0. |
 | `Trade_Scanner_CLI` exits with code 4 | The store cannot serve the run: no `universe.csv`, nothing cached, or none of a lookup's tickers cached. Check `store.data_dir` in the output. From source, `TRADE_SCANNER_FH_DATA_DIR` must point at a `scanner_data` folder. |
 | `RuntimeWarning: overflow encountered in cast` during a scan | One ticker's prices are garbage at the source (PADEF is the known one). Harmless: its Price Z is N/A and it cannot pass the price / volume gates. Add it to the blacklist to silence it. |
+| `Trade_Scanner_CLI` exits with code 3: "… is using this data folder" | A run with `--allow-writes` while the app (or another writing run) is open on the same data folder (9.1.0). Close the app and run it again, or set `refresh.revisions` to `"none"`. A scheduled job that hits this says so in its toast. |
+| The app says it is already running, but no window is open | A command-line or scheduled run that writes the store (`--allow-writes`) is in progress (9.1.0). Start the app when it finishes; `Trade_Scanner_CLI schedule runs <job>` shows what ran. |
+| A scheduled job ran but no toast appeared | Focus Assist / Do Not Disturb holds notifications back. The job's record (`schedule runs <job>`, or `scanner_data\job_runs\<job>\`) has the result and `toast_shown`. A job runs only while you are logged on. |
+| A background job shows "task missing" | Its task was deleted in Task Scheduler. `Trade_Scanner_CLI schedule sync`, or Refresh in the Background jobs tab, registers it again; remove the job if you meant to stop it. |
+| `earnings_history: refused N row(s) whose quarter ends after its report date` in the log | 9.1.0's guard. A source served a quarter dated after its own report (Finnhub does this for a few weeks after a non-calendar-fiscal-year company reports, then corrects it). Nothing to do: the corrected quarter is picked up by a later fill, and another source usually has it already. |
+| `… bar(s) with a close <= 0 not written` in the OHLCV update summary | 9.1.0's guard: the provider served zero or negative prices (junk OTC listings, PADEF). Those bars are not saved; nothing to do. |
 | RS vs Sector changed for some stocks after upgrading | Expected: finviz's sector now wins over the sector map, and RS follows the sector's ETF. Set an override (right-click → Set sector / industry…) to choose your own. |
 | Industry is blank for most stocks | Run `Data → Refresh Finviz Attributes…` once (or accept the launch offer): it fetches every ticker with no sector / industry yet. |
 
@@ -4008,12 +4121,12 @@ never touched by a rebuild.
 
 | Path | Type | Source | Purpose |
 |------|------|--------|---------|
-| `ohlcv/{TICKER}.parquet` | DataFrame | yfinance (or polygon if added) | Daily OHLCV cache, `OHLCV_HISTORY_YEARS` (default 5, Advanced-configurable). A split **or a dividend** in an incremental pull re-anchors the full history (v5.4.0) — `auto_adjust=True` back-adjusts for both, so before this every ex-dividend date left a permanent price discontinuity inside the file |
+| `ohlcv/{TICKER}.parquet` | DataFrame | yfinance (or polygon if added) | Daily OHLCV cache, `OHLCV_HISTORY_YEARS` (default 5, Advanced-configurable). A split **or a dividend** in an incremental pull re-anchors the full history (v5.4.0) — `auto_adjust=True` back-adjusts for both, so before this every ex-dividend date left a permanent price discontinuity inside the file. **9.1.0:** an incoming bar with a close at or below zero is not written (bars already on disk are never removed by this; there is no upper bound, because a serial reverse-splitter's adjusted history is legitimately huge) |
 | `universe.csv` | CSV | NASDAQ FTP + GitHub + SEC | Ticker universe with metadata |
 | `sector_map.parquet` | DataFrame | Finnhub `/stock/profile2` (with FinanceDatabase + yfinance fallback) | ticker → (sector, sector_etf); 56-key SECTOR_ETF_MAP routes Finnhub sub-industries to SPDR ETFs |
 | `earnings_dates.parquet` | DataFrame | Reconcile output (`nasdaq > yahoo > finviz > zacks > finnhub` priority chain) | last/next earnings dates per ticker (1:1 with ticker). Carries `last_source` / `next_source` — the IMMUTABLE per-position origins — alongside the compound, rewritten `source` label (v5.4.0) |
 | `earnings_dates_by_source.parquet` | DataFrame | `nasdaq_fill`, `yahoo_fill`, finviz's forward-date flush | **v6.0.0.** Each date source's own observation, keyed `(ticker, source)`. Before it, all three wrote into the single row above, so the last fill to run won and the priority chain never applied to the date-backed sources. The reconciler reads this and still writes the 1:1 consumer file, so readers are unaffected |
-| `earnings_history.parquet` | DataFrame | Finviz scrape + Zacks scraper + Finnhub `/stock/earnings` | Per-quarter EPS / revenue history (`EARNINGS_HISTORY_YEARS`, default 10); per-slot priority dedup (finviz > zacks > finnhub), with reported actuals merged across sources and estimate/surprise figures finviz-only (v6.0.0) |
+| `earnings_history.parquet` | DataFrame | Finviz scrape + Zacks scraper + Finnhub `/stock/earnings` | Per-quarter EPS / revenue history (`EARNINGS_HISTORY_YEARS`, default 10); per-slot priority dedup (finviz > zacks > finnhub), with reported actuals merged across sources and estimate/surprise figures finviz-only (v6.0.0). **9.1.0:** a row whose quarter ends after its report date is refused on every save, from any source |
 | `earnings_raw/{source}/<run_id>.parquet` | DataFrame | Each fill's raw response | Append-only audit/replay layer. **v6.0.0:** 365 d for every source (`RAW_RETENTION_DAYS`) plus a keep-newest-N floor (`RAW_MIN_RUNS_KEPT`, 5) that survives any quiet stretch. finviz/zacks were on 30 d, which is where the truncation guard falls back — and an age-only rule empties the directory exactly when the store has sat untouched |
 | `earnings_disagreements.csv` | CSV | `report_cross_source_disagreements` (merged at every canonical history save) | Report-only cross-source EPS disagreement findings. **v6.3.0:** a standing record, not a snapshot — each save rewrites only the slots it could actually compare, so two sources finalizing in the same refresh no longer blank each other's findings. **v6.3.1:** gated on absolute **and** relative difference, and carries `rel_eps` plus a per-ticker `structure` score (lag-1 autocorrelation of the log-ratio) separating a basis difference from vendor noise |
 | `{zacks,finviz,finnhub}_failures.csv` | CSV | `earnings_history.write_source_failures` (end of each fill) | **v6.3.2.** One run's per-ticker failures for that source — `ticker, kind, group, detail, run_at`. Replaced in full each run (a failure is an event, not a standing property), so an empty run clears the file. Read back by `Show Last <Source> Failures…` when the session has not run that source |
@@ -4042,11 +4155,18 @@ never touched by a rebuild.
 | `sector_industry.parquet` | DataFrame | finviz quote-page header (attribute sweep, earnings fills, revisions sweep) | **v9.0.0.** `symbol, sector, industry, fetched_at`; newest wins; a row with neither is a "checked, none listed" marker (funds) that never erases known values |
 | `sector_overrides.csv` | CSV | You (right-click → Set sector / industry…, Data → Sector / Industry Overrides…, or by hand) | **v9.0.0.** `ticker,sector,industry` (blank = keep the scraped value; `#` comments allowed). Wins over every scraped value; global, never in a preset, never written by a fill |
 | `filter_favorites.json` | JSON | The ☆ on a filter row | **v9.0.0.** Favorite row keys, shared by every preset and never saved in one |
+| `scheduled_jobs.json` | JSON | `jobs.py` (`Trade_Scanner_CLI schedule`, Scans → Schedule… → Background jobs) | **9.1.0.** The background jobs of this data folder: name, the command (`argv`), time, days, on / off. An unreadable file is reported, never silently replaced. Each job is a Task Scheduler task under `\Trade Scanner FH\store-<id>\` |
+| `job_runs/<job>/<time>.{json,log,out.json}` | JSON / text | Each background job run | **9.1.0.** The run's record (summary, exit code, seconds, results paths, `toast_shown`), everything it printed, and the command's JSON output. Newest 30 runs kept per job |
+| `earnings_history.parquet.pre_impossible_periods_v1`, `impossible_period_rows_removed_v1.csv`, `.impossible_periods_v1.done` | parquet / CSV / sentinel | 9.1.0's one-time launch pass | The store as it was before the rows whose quarter ends after its report date were removed, the list of those rows, and the marker. Never overwritten |
 
 **Outside `scanner_data/` (v9.0.0).** The command line and the backtest never
 write into the data folder: scan results go where the spec or `--out` says
 (refused inside the data folder), and a backtest writes its output folder plus
-`backtest_ledger.json` beside it (also refused inside the data folder).
+`backtest_ledger.json` beside it (also refused inside the data folder). Since
+9.1.0 a background preset scan with no `--out` writes `job_results/<job>.csv`
+beside `scanner_data/`. The exceptions inside the data folder are the job
+list and the run records above, written by `schedule` and the job runner, not
+by a scan.
 
 **Skip-list format (v5.4.0).** The three per-source lists carry `ADDED_ON` and
 `REASON` under a `#` header instead of bare ticker lines. Before this they held
@@ -4530,7 +4650,9 @@ sector / industry.
 | `runspec.py` | Run spec: validation from the registry, resolution (defaults → base preset → spec), `run_spec()`, outputs, `describe()` |
 | `cli.py` + `launch_cli.py` | `Trade_Scanner_CLI`: scan / validate / describe / backtest |
 | `tickers.py`, `lookup_core.py`, `skiplists.py`, `export_safety.py` | The ticker parser, lookup report, skip-list manager and formula neutraliser, moved out of `gui/` (re-exported from their old homes) |
-| `single_instance.py` | One running app per data folder (a named mutex) |
+| `single_instance.py` | One running app per data folder (a named mutex). 9.1.0: `hold()` (a writing command-line run takes it for its whole run) and `held_elsewhere()` (a probe that never creates it) |
+| `jobs.py` (9.1.0) | Background jobs: the job list, checking a job's command, Task Scheduler through `schtasks` (one folder per data folder), the runner a task starts (`Trade_Scanner_FH.exe --run-job NAME`, branched off in `launch_scanner.py` before Qt), run records |
+| `notify.py` (9.1.0) | Windows toasts without Qt (`Shell_NotifyIconW` through ctypes, the call Qt's tray icon makes) and the toast texts for scan / backtest / failure |
 
 **Earnings**
 
@@ -4557,6 +4679,7 @@ sector / industry.
 | `gui/filter_pane.py`, `gui/filter_favorites.py` | The filter pane (chips, pills) and Favorites |
 | `gui/score_dialog.py` | Score… |
 | `gui/run_spec_actions.py` | Run From Spec… / Save Run Spec… |
+| `gui/jobs_tab.py` (9.1.0) | Scans → Schedule… → Background jobs: the jobs table and the add / edit form (built on first view of the tab) |
 | `gui/revisions_refresh.py` | Refresh / Stop / Coverage for estimate revisions, the passer pre-pass |
 | `gui/multi_pick.py`, `gui/sector_overrides.py` | The name-list picker; Set sector / industry and the overrides list |
 | `gui/source_fills.py`, `gui/earnings_diagnostics.py` | Per-source fill menus and workers; the diagnostics dialogs (moved out of `main_window.py`) |
@@ -4593,6 +4716,62 @@ therefore refreshes that ticker's attributes at no extra cost, independently
 of whether the sweep ever runs.
 
 ## Changelog
+
+### v9.1.0 — scheduled jobs and toasts from the command line, store guards (2026-12)
+
+**Scheduled jobs for anything the command line runs.**
+
+- `Trade_Scanner_CLI schedule add|list|remove|enable|disable|run|runs|sync`
+  registers a job with Windows Task Scheduler, so it runs whether or not the
+  app is open (while you are logged on). A task starts
+  `Trade_Scanner_FH.exe --run-job NAME`, which runs the command with no
+  window, beside an open app if need be.
+- Every run shows a toast and keeps a record, a log and the command's output
+  in `scanner_data/job_runs/`.
+- `Scans → Schedule…` gains a **Background jobs** tab that manages the same
+  jobs; the in-app scheduler is unchanged.
+- One Task Scheduler folder per data folder. The app re-points its jobs at
+  itself if its folder moved.
+- See [Scheduled jobs and toasts](#scheduled-jobs-and-toasts-v910).
+
+**Command line.**
+
+- `--toast` (and `--label`) on `scan` and `backtest`: a Windows
+  notification with the result, made without Qt.
+- `scan --preset NAME` runs a saved preset as it stands, with no spec file.
+- A run report's periods list their tickers (`symbols`) and the ones `new`
+  since the previous run that wrote the same report file.
+- **Fix:** `--allow-writes` now takes the app's one-copy guard for the
+  whole run. It is refused (exit 3) while the app is open on the same data
+  folder, and the app cannot open halfway through it; before, both could
+  write estimate revisions at once. `validate` reports
+  `writes_blocked_by_open_app`.
+
+**Store guards** (both changes to what is stored, signed off before they were
+built).
+
+- **Earnings rows whose quarter ends after its report date** are refused on
+  every save, from any source, and at Finnhub ingest.
+  - The cause, measured in the raw Finnhub captures: for a few weeks after a
+    company with a non-calendar fiscal year reports, Finnhub's own `period`
+    is its fiscal label read as a calendar quarter. STE's quarter to
+    September 2026 came back as June 2027. Finnhub corrects it later.
+  - Such a row sat in a slot no scan could use, so that ticker's newest
+    quarter read as missing.
+  - A one-time launch pass removes the ones already stored. It first copies
+    the store to `earnings_history.parquet.pre_impossible_periods_v1` and
+    lists every removed row in `impossible_period_rows_removed_v1.csv`. YoY is
+    recomputed only for the affected tickers.
+  - On the author's store that was 22 rows: 12 from Finnhub (8 of them
+    duplicates of a quarter Zacks or finviz already held) and 10 old finviz /
+    Zacks one-offs, such as a 2025 quarter with a 2017 report date.
+- **Price bars with a close at or below zero** are not written. Measured on
+  a 2026-11-06 store: 77 tickers carried negative closes (PADEF and junk
+  foreign OTC listings) and 5 carried zero closes.
+  - Incoming bars only: a cached file is never shrunk.
+  - No upper bound was added. Eleven tickers have closes above 1e9, but
+    eight of them are real serial reverse-splitters (BINI, WHLR, ADTX…) whose
+    adjusted history is legitimately enormous.
 
 ### v9.0.0 — filter registry, command line, backtest with a Scorecard, score, estimate revisions, sector / industry (2026-12)
 

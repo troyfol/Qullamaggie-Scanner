@@ -308,6 +308,82 @@ def migrate_backfill_finviz_history_from_raw(*, force: bool = False) -> tuple[in
     return (before, after)
 
 
+# ──────────────────────────────────────────────────────────────────────
+# 9.1.0: one-time removal of rows whose quarter ends after its report date
+# ──────────────────────────────────────────────────────────────────────
+
+_IMPOSSIBLE_PERIODS_FLAG_NAME = ".impossible_periods_v1.done"
+IMPOSSIBLE_PERIODS_BACKUP_NAME = "earnings_history.parquet.pre_impossible_periods_v1"
+IMPOSSIBLE_PERIODS_CSV_NAME = "impossible_period_rows_removed_v1.csv"
+
+
+def _impossible_periods_flag_path() -> Path:
+    return config.DATA_DIR / _IMPOSSIBLE_PERIODS_FLAG_NAME
+
+
+def migrate_drop_impossible_periods(*, force: bool = False) -> int:
+    """Remove, once, every stored row whose quarter ends after its report
+    date (see ``store.impossible_period_mask``). Returns the number removed.
+
+    Signed off by the owner (2026-12-04) as a store change. Before anything
+    is written, the parquet is copied to ``IMPOSSIBLE_PERIODS_BACKUP_NAME``
+    (never overwritten if it already exists) and every removed row is listed
+    in ``IMPOSSIBLE_PERIODS_CSV_NAME``, both in the data folder. Only those
+    rows change; the YoY columns are recomputed because a removed row can be
+    a neighbour's prior-year quarter. `save_earnings_history` refuses new ones
+    from then on, so this never needs to run again.
+
+    Not stamped when there is no readable history (the INT-9 rule: never
+    consume a one-shot migration against an empty or unreadable store)."""
+    from .store import history_read_failed, impossible_period_mask
+    flag = _impossible_periods_flag_path()
+    if flag.exists() and not force:
+        return 0
+    df = load_earnings_history()
+    if df is None or df.empty or history_read_failed():
+        log.info("impossible-period pass: no readable history - not stamped")
+        return 0
+    bad = impossible_period_mask(df)
+    n = int(bad.sum())
+    if n:
+        src = config.EARNINGS_HISTORY_PARQUET
+        backup = config.DATA_DIR / IMPOSSIBLE_PERIODS_BACKUP_NAME
+        if not backup.exists():
+            tmp = backup.with_name(backup.name + ".tmp")
+            tmp.write_bytes(src.read_bytes())
+            tmp.replace(backup)
+        removed = df.loc[bad].sort_values(["ticker", "period_ending"])
+        config.atomic_write_text(config.DATA_DIR / IMPOSSIBLE_PERIODS_CSV_NAME,
+                                 removed.to_csv(index=False))
+        kept = df.loc[~bad].reset_index(drop=True)
+        # YoY is recomputed only for the tickers that lost a row. A store-wide
+        # recompute would also rewrite stored YoY that was already stale
+        # (measured on the 2026-12-04 store: ~1,400 values, all with no effect
+        # on scans, which recompute YoY themselves) - a change nobody signed
+        # off. The next fill's finalize refreshes those as it always has.
+        hit = kept["ticker"].isin(set(removed["ticker"]))
+        if hit.any():
+            redo = compute_yoy_columns(kept.loc[hit].copy())
+            for col in ("yoy_eps_pct", "yoy_rev_pct"):
+                if col in redo.columns:
+                    kept.loc[hit, col] = redo[col].to_numpy()
+        save_earnings_history(kept, sort=True, dedup=False)
+        by_source = removed["source"].value_counts().to_dict() \
+            if "source" in removed.columns else {}
+        log.info(
+            "impossible-period pass: removed %d row(s) whose quarter ends after "
+            "its report date (%s; %d ticker(s)). Backup: %s. List: %s.",
+            n, ", ".join(f"{k} {v}" for k, v in sorted(by_source.items())),
+            removed["ticker"].nunique(), backup.name, IMPOSSIBLE_PERIODS_CSV_NAME)
+    else:
+        log.info("impossible-period pass: no such rows")
+    try:
+        config.atomic_write_text(flag, "ok\n")
+    except OSError as exc:
+        log.warning("impossible-period flag write failed: %s", exc)
+    return n
+
+
 # Sentinel marking that the on-disk parquet has had the price-relative EPS
 # artifact sanitization applied once.
 _EPS_SANITIZE_FLAG_NAME = ".eps_sanitize_v1.done"

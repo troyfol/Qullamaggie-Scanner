@@ -545,13 +545,17 @@ class UpdateWorker(QThread):
             1 for r in self._results
             if (getattr(r, "null_bars_refused", 0) or 0) > 0
         )
+        nonpos = [getattr(r, "nonpositive_bars_refused", 0) or 0 for r in self._results]
+        nonpos_bars, nonpos_tickers = sum(nonpos), sum(1 for n in nonpos if n > 0)
         msg = (f"OHLCV update complete: {updated} updated, {errors} errors"
                + (f", {gaps_fixed} gap-repaired" if gaps_fixed else "")
                + (f", {overwritten:,} cached bar(s) overwritten"
                   if overwritten else "")
                + (f", {refused:,} null re-sent bar(s) refused across "
                   f"{refused_tickers:,} ticker(s) (cached prices kept)"
-                  if refused else ""))
+                  if refused else "")
+               + (f", {nonpos_bars:,} bar(s) with a close <= 0 not written "
+                  f"({nonpos_tickers:,} ticker(s))" if nonpos_bars else ""))
         self.log_msg.emit(msg)
         log.info(msg)
 

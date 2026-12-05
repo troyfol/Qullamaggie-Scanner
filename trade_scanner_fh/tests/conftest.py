@@ -25,6 +25,23 @@ _REAL_DATA_DIR = _config_at_import.DATA_DIR      # before any test patches it
 
 
 @pytest.fixture(autouse=True)
+def _restore_scanner_logger():
+    """`cli.main` points the "scanner" logger at stderr with propagate=False
+    (right for a console program). In a test run that state outlived the test
+    and blinded `caplog` in every later test that reads scanner log lines - a
+    known v9 trap that each such test had to undo by hand. 9.1.0 calls
+    `cli.main` from many more tests (schedule, --toast, the job runner), so the
+    logger is restored after every test instead."""
+    import logging
+    lg = logging.getLogger("scanner")
+    saved = (list(lg.handlers), lg.propagate, lg.level)
+    yield
+    lg.handlers[:] = saved[0]
+    lg.propagate = saved[1]
+    lg.setLevel(saved[2])
+
+
+@pytest.fixture(autouse=True)
 def _isolate_main_window(monkeypatch, tmp_path_factory):
     """Every test: a real `MainWindow()` must not reach the network or the
     user's registry.

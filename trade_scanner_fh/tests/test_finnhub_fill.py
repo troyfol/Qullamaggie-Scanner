@@ -135,7 +135,9 @@ def test_period_ending_normalized_to_day_1_independent_of_report_date():
         ("2025-09-15", "2025-09-01"),  # mid-month, still goes to day-1
     ]:
         rec = _hist_record(period_str, year=2025, quarter=4)
-        cal = {(2025, 4): pd.Timestamp("2026-01-29")}
+        # Announced after the quarter ends (9.1.0 refuses a quarter that
+        # ends after its own announcement; this test is about normalization).
+        cal = {(2025, 4): pd.Timestamp(period_str) + pd.Timedelta(days=29)}
         row = finnhub_fill._record_to_history_dict(
             rec, queried_symbol="X",
             calendar_lookup=cal, cutoff=cutoff, now=datetime.now(),
@@ -147,7 +149,7 @@ def test_period_ending_normalized_to_day_1_independent_of_report_date():
         )
         # report_date is independent — comes from the calendar lookup
         # in this test, untouched by period_ending normalization.
-        assert row["report_date"] == pd.Timestamp("2026-01-29")
+        assert row["report_date"] == cal[(2025, 4)]
 
 
 def test_record_drops_pre_cutoff_period():

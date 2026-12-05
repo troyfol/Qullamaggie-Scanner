@@ -170,6 +170,23 @@ def _record_to_history_dict(
         report_ts = period_ts
         proxy = True
 
+    # 9.1.0: a quarter cannot end after it was reported. Finnhub serves a
+    # freshly reported quarter of a non-calendar fiscal year with its fiscal
+    # label read as a calendar quarter (STE FY2027 Q2, announced 2026-11-05,
+    # came back as period 2027-06-30) and corrects it weeks later (measured
+    # in earnings_raw/finnhub). Refuse the record; the raw layer keeps it, and
+    # a later fill picks up the corrected one. Without an announcement date, a
+    # reported actual for a quarter that has not started its last month yet is
+    # impossible for the same reason.
+    today = pd.Timestamp(now)
+    if today.tzinfo is not None:
+        today = today.tz_localize(None)
+    if (not proxy and period_ending_normalized > report_ts) or \
+            period_ending_normalized > today.normalize():
+        log.debug("[%s] Finnhub period %s is after its report date %s - refused",
+                  queried, period_ts.date(), report_ts.date())
+        return None
+
     rev_actual = record.get("revenueActual")
     rev_estimate = record.get("revenueEstimate")
     surprise_rev = None

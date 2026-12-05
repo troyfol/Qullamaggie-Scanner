@@ -130,6 +130,30 @@ def load_earnings_history() -> Optional[pd.DataFrame]:
     return df
 
 
+def impossible_period_mask(df: pd.DataFrame) -> pd.Series:
+    """Rows whose fiscal quarter ENDS after the day it was reported (9.1.0).
+
+    A reported actual cannot precede the end of its own quarter, so the row is
+    wrong in one of its two dates and cannot be placed. Measured cause: Finnhub
+    serves a freshly reported quarter of a non-calendar fiscal year with its
+    fiscal label read as a calendar quarter (STE's FY2027 Q2, reported
+    2026-11-05, came back as period 2027-06-30) and corrects it weeks later; a
+    few finviz / Zacks one-offs have one date wrong (STLA: a 2025 quarter with
+    a 2017 report date). Such a row sits in a slot no scan can use: the newest
+    fiscal quarter reads as missing (N/A).
+
+    `period_ending` is stored as the first day of the quarter-end month, so
+    the test can never fire on a real quarter reported in the month it ended.
+    A proxy row (report_date = period_ending) never qualifies; a missing date
+    is not judged."""
+    if df is None or df.empty or "period_ending" not in df.columns \
+            or "report_date" not in df.columns:
+        return pd.Series(False, index=getattr(df, "index", None), dtype=bool)
+    pe = pd.to_datetime(df["period_ending"], errors="coerce")
+    rd = pd.to_datetime(df["report_date"], errors="coerce")
+    return (pe > rd).fillna(False).astype(bool)
+
+
 def save_earnings_history(
     df: pd.DataFrame, *, sort: bool = True, dedup: Optional[bool] = None,
 ) -> None:
@@ -191,6 +215,19 @@ def save_earnings_history(
             out[col] = pd.to_datetime(out[col], errors="coerce")
     # Drop rows that can't be addressed
     out = out.dropna(subset=["ticker", "period_ending"]).reset_index(drop=True)
+    # 9.1.0: refuse rows whose quarter ends after its report date, from any
+    # source, on every save (see `impossible_period_mask`). The one-time
+    # launch pass `migrate_drop_impossible_periods` removed the ones already
+    # stored, with a backup and a list.
+    bad = impossible_period_mask(out)
+    if bad.any():
+        examples = ", ".join(
+            f"{t} {pd.Timestamp(p).date()} (reported {pd.Timestamp(r).date()})"
+            for t, p, r in out.loc[bad, ["ticker", "period_ending", "report_date"]]
+            .head(5).itertuples(index=False))
+        log.info("earnings_history: refused %d row(s) whose quarter ends after its "
+                 "report date: %s", int(bad.sum()), examples)
+        out = out.loc[~bad].reset_index(drop=True)
     # Audit 2026-08-16: normalise numeric dtypes before anything compares or
     # concatenates them, so an all-None batch can't cement an object column.
     out = coerce_value_dtypes(out)

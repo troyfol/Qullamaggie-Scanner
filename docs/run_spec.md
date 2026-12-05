@@ -38,16 +38,19 @@ the environment variable `TRADE_SCANNER_FH_DATA_DIR` pointing at a
 `scanner_data/` folder.
 
 ```text
-Trade_Scanner_CLI scan --spec FILE [--out PATH] [--allow-writes] [--quiet]
+Trade_Scanner_CLI scan (--spec FILE | --preset NAME) [--out PATH] [--allow-writes] [--quiet]
+                       [--toast] [--label TEXT]
 Trade_Scanner_CLI validate --spec FILE
 Trade_Scanner_CLI describe [--out FILE]
+Trade_Scanner_CLI schedule add|list|remove|enable|disable|run|runs|sync ...
 ```
 
 | Command | What it does |
 |---|---|
-| `scan` | Runs the spec. Writes the results and a run report, and prints the report (JSON) to stdout. Progress goes to stderr. |
+| `scan` | Runs the spec. Writes the results and a run report, and prints the report (JSON) to stdout. Progress goes to stderr. `--preset NAME` (9.1.0) runs a saved preset as it stands: the same as a spec that is only `{"spec_version": 1, "base": {"preset": NAME}}`, with results defaulting to `<preset>_results.csv` in the current folder. `--toast` shows a Windows notification with the result. |
 | `validate` | Resolves and checks the spec without scanning, and prints the periods it would scan and the resolved settings. |
 | `describe` | Prints every filter family, setting, range, default and output column as JSON. This is how a program (or an LLM) finds out what it can set. |
+| `schedule` | (9.1.0) Runs any of these commands (or `backtest`) at set times through Windows Task Scheduler, with a toast and a record of each run. See the README's *Scheduled jobs and toasts*. |
 
 **Where results go.** `--out PATH` wins; otherwise `output.path` in the spec;
 otherwise `<spec name>_results.csv` next to the spec. A relative path in the
@@ -59,7 +62,9 @@ are never written inside `scanner_data/`.
 `eps_flag` pass, no scan history, and it does not count as a session scan.
 The one exception is `refresh.revisions: "passers"`, which fetches estimate
 revisions from finviz and merges them into the revisions store; the CLI
-refuses it unless you pass `--allow-writes`.
+refuses it unless you pass `--allow-writes`. Since 9.1.0 such a run also
+takes the app's one-copy guard for its whole run: it is refused while the app
+is open on the same data folder, and the app cannot open while it runs.
 
 Avoid running a scan while the app is updating data (an OHLCV update or a
 fill): on Windows a file being read cannot be replaced, so the app's write of
@@ -72,7 +77,7 @@ that one file would fail and be retried on its next update.
 | 0 | Success (also when nothing passes) |
 | 1 | Unexpected error, or the scan crashed (finished periods are still written) |
 | 2 | The spec is invalid (stdout lists every problem) |
-| 3 | Writes refused — pass `--allow-writes` |
+| 3 | Writes refused — pass `--allow-writes`, or (9.1.0) close the app that is open on the same data folder |
 | 4 | The store cannot serve the run: no universe, no cached OHLCV, no tickers left after the universe filters, or none of a lookup's tickers cached |
 
 A ticker whose data cannot be read is listed in the report's `errors`; it
@@ -211,6 +216,14 @@ The **report** holds the resolved settings (as a spec that reproduces the
 run), each period's dates, funnel stages and counts, notes and errors, the
 newest OHLCV date, the store's location, the elapsed time, and which live
 families use current (not point-in-time) values.
+
+Since 9.1.0 each period also lists its tickers in result order (`symbols`)
+and the ones that are `new`: tickers the previous run that wrote the **same
+report file** did not have in the same period. `new` is `null` when there is
+nothing to compare with (a first run, a report from before 9.1.0, or no
+output path), so a first run never reads as "everything is new". Keep the
+output path fixed between runs (a scheduled job does) and `new` is the change
+since last time.
 
 ## In the app
 

@@ -57,6 +57,9 @@ class ScrapeResult:
     # Re-sent bars with a null Close that were NOT allowed to replace a cached
     # bar carrying real prices (v8.0.1, see `_keep_priced_cached_bars`).
     null_bars_refused: int = 0
+    # Incoming bars with a close at or below zero, not written (9.1.0, see
+    # `_drop_nonpositive_closes`).
+    nonpositive_bars_refused: int = 0
     # State of each date the caller asked to watch, read from the frame as it
     # was written: True = null Close, False = priced, None = no bar that day
     # (v8.0.1 suspect-session re-check). Empty unless `watch_dates` was given.
@@ -1078,6 +1081,33 @@ def _keep_priced_cached_bars(
         return new_df, 0
 
 
+def _drop_nonpositive_closes(symbol: str, new_df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    """Drop INCOMING bars whose Close is at or below zero (9.1.0). Returns the
+    filtered frame and how many bars were refused.
+
+    A close of zero or less is not a price. Measured on the 2026-11-06 store:
+    77 tickers carried negative closes (38,260 bars: PADEF, whose source
+    serves values from -1e32 up, and junk foreign OTC listings whose dividend
+    adjustment ran below zero) and 5 carried zero closes (DEC 551 bars). The
+    owner chose (2026-12-04) to refuse only these: an upper bound was measured
+    and dropped, because a serial reverse-splitter's split-adjusted history is
+    legitimately enormous (BINI ~4e15, WHLR ~6e12).
+
+    Incoming only, so a cached file is never shrunk (the never-truncate
+    guard): bars already on disk stay until the ticker is next fully
+    re-downloaded. A null Close is not judged here; the null-bar paths own it.
+    """
+    if new_df is None or new_df.empty or "Close" not in new_df.columns:
+        return new_df, 0
+    close = pd.to_numeric(new_df["Close"], errors="coerce")
+    bad = (close <= 0).fillna(False).to_numpy()
+    n = int(bad.sum())
+    if not n:
+        return new_df, 0
+    log.debug("%s — refused %d incoming bar(s) with a close <= 0", symbol, n)
+    return new_df.loc[~bad], n
+
+
 def _watched_bar_states(combined: pd.DataFrame, watch_dates) -> dict:
     """``{day: True | False | None}`` for each watched day in the frame being
     written — null Close, priced, or no bar at all (v8.0.1)."""
@@ -1246,6 +1276,9 @@ def download_one(
             last_date = None
             result.was_incremental = False
 
+        # 9.1.0: never write a close at or below zero (incoming bars only).
+        new_df, result.nonpositive_bars_refused = _drop_nonpositive_closes(symbol, new_df)
+
         # Merge with existing cache if incremental
         prior_rows = None
         if last_date is not None and pq.exists():
@@ -1296,6 +1329,8 @@ def download_one(
                 datetime.now() - timedelta(days=365 * config.OHLCV_HISTORY_YEARS)
             ).strftime("%Y-%m-%d")
             new_df = _download_raw(symbol, full_start, end)
+            new_df, refused = _drop_nonpositive_closes(symbol, new_df)
+            result.nonpositive_bars_refused = refused
             last_date = None
             result.was_incremental = False
             combined = new_df
