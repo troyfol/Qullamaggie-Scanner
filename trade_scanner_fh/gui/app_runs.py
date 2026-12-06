@@ -233,12 +233,17 @@ def save_from_window(win, *, lookup: bool, source: str = "window",
             name = "Ad-hoc lookup" if lookup else "Ad-hoc scan"
     report = window_report(win, lookup=lookup, name=name, source=source)
     path = run_path(name, source)
+    # 9.3.0: the rules that painted the run go with it (the Runs tab reopens
+    # it with them, whatever the window's rules are by then).
+    from .. import coloring
+    rules = getattr(win, "_color_rules", None)
+    extra = None if rules is None else {"color_rules": coloring.rules_to_json(rules)}
 
     def work():
         try:
             runfile.write_run_file(path, frames, order, report=report,
                                    kind="lookup" if lookup else "scan",
-                                   source=source, name=name)
+                                   source=source, name=name, extra=extra)
             prune()
         except Exception as exc:                         # noqa: BLE001
             log.warning("App run not saved (%s): %s", path.name, exc)

@@ -1036,3 +1036,259 @@ def unmet_requirements(rule: Rule, columns) -> tuple:
             _present(k, cols) for k in rule.target_columns):
         targets = list(rule.target_columns)
     return missing, targets
+
+
+# ======================================================================
+# Colour rules in a run spec (9.3.0)
+# ======================================================================
+# A run spec's top-level "color_rules" REPLACES the base preset's rules (the
+# owner's choice, 2026-12-05); leaving it out keeps the base preset's rules,
+# or the built-in defaults when there is no base. It takes the same rules a
+# preset file stores under "color_rules", so rules made in the Color Rules
+# dialog can be copied from a preset into a spec as they are:
+#   * a list of rules (this version's format),
+#   * {"version": 2, "rules": [...]} (a preset file's own form), or
+#   * "default" (the built-in rules).
+# Validation is strict (unknown keys and bad choices are errors, as
+# everywhere else in a spec) but checks only shape and choices, so any rule
+# the dialog can save is valid.
+
+SPEC_DEFAULT = "default"
+RULE_KEYS = ("id", "name", "enabled", "scope", "match", "conditions", "target",
+             "target_columns", "expand_units", "skip_blank", "style")
+CONDITION_KEYS = ("kind", "column", "op", "value", "value2", "other", "days")
+STYLE_KEYS = ("text", "background", "bold")
+COLOR_KEYS = ("mode", "color", "palette")
+OPS_BY_KIND = {"value": VALUE_OPS, "filter": FILTER_OPS, "date": DATE_OPS,
+               "quarter": QUARTER_OPS, "earnings_match": ("match",)}
+
+
+def _tname(v) -> str:
+    return {bool: "true/false", int: "a number", float: "a number", str: "text",
+            list: "a list", dict: "an object", type(None): "null"}.get(type(v), type(v).__name__)
+
+
+def validate_spec_rules(value, path: str = "color_rules") -> list:
+    """Every problem with a spec's colour rules, as (path, message) pairs."""
+    errs: list = []
+
+    def err(p, m):
+        errs.append((p, m))
+
+    def keys_ok(d, p, allowed) -> bool:
+        if not isinstance(d, dict):
+            err(p, f"must be an object {{...}}, got {_tname(d)}")
+            return False
+        for k in d:
+            if k not in allowed:
+                err(f"{p}.{k}", "unknown key — valid keys: " + ", ".join(allowed))
+        return True
+
+    def choice(v, p, options):
+        if v not in options:
+            err(p, f"{json_text(v)} is not one of: " + ", ".join(options))
+
+    def boolean(v, p):
+        if not isinstance(v, bool):
+            err(p, f"must be true or false, got {_tname(v)}")
+
+    def text(v, p):
+        if not isinstance(v, str):
+            err(p, f"must be text, got {_tname(v)}")
+
+    def number_or_null(v, p, *, text_ok=False):
+        if v is None or (text_ok and isinstance(v, str)):
+            return
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            err(p, "must be a number" + (", text" if text_ok else "") + f" or null, got {_tname(v)}")
+
+    def colour(d, p):
+        if not keys_ok(d, p, COLOR_KEYS):
+            return
+        if "mode" in d:
+            choice(d["mode"], f"{p}.mode", COLOR_MODES)
+        if "color" in d and not (isinstance(d["color"], str) and _HEX.match(d["color"])):
+            err(f"{p}.color", f"must be a colour like \"#4a90d9\", got {json_text(d['color'])}")
+        if "palette" in d:
+            pal = d["palette"]
+            if not isinstance(pal, list) or not pal:
+                err(f"{p}.palette", "must be a non-empty list of colours like \"#4a90d9\"")
+            else:
+                for i, c in enumerate(pal):
+                    if not (isinstance(c, str) and _HEX.match(c)):
+                        err(f"{p}.palette[{i}]", f"must be a colour like \"#4a90d9\", "
+                                                 f"got {json_text(c)}")
+
+    def condition(c, p):
+        if not keys_ok(c, p, CONDITION_KEYS):
+            return
+        if "kind" not in c:
+            err(f"{p}.kind", "missing — one of: " + ", ".join(KINDS))
+            return
+        choice(c["kind"], f"{p}.kind", KINDS)
+        if c["kind"] not in KINDS:
+            return
+        if "op" in c:
+            choice(c["op"], f"{p}.op", OPS_BY_KIND[c["kind"]])
+        for k in ("column", "other"):
+            if k in c and c[k] is not None:
+                text(c[k], f"{p}.{k}")
+        if "value" in c:
+            number_or_null(c["value"], f"{p}.value", text_ok=True)
+        if "value2" in c:
+            number_or_null(c["value2"], f"{p}.value2")
+        if "days" in c and (isinstance(c["days"], bool) or not isinstance(c["days"], int)
+                            or c["days"] < 0):
+            err(f"{p}.days", f"must be a whole number 0 or more, got {json_text(c['days'])}")
+
+    def rule(r, p):
+        if not keys_ok(r, p, RULE_KEYS):
+            return
+        for k in ("id", "name"):
+            if k in r:
+                text(r[k], f"{p}.{k}")
+        for k in ("enabled", "expand_units", "skip_blank"):
+            if k in r:
+                boolean(r[k], f"{p}.{k}")
+        for k, options in (("scope", SCOPES), ("match", MATCHES), ("target", TARGETS)):
+            if k in r:
+                choice(r[k], f"{p}.{k}", options)
+        cols = r.get("target_columns", [])
+        if not isinstance(cols, list) or not all(isinstance(c, str) for c in cols):
+            err(f"{p}.target_columns", "must be a list of column keys (text)")
+        elif r.get("target") == "columns" and not cols:
+            err(f"{p}.target_columns", "target \"columns\" needs at least one column key")
+        conds = r.get("conditions", [])
+        if not isinstance(conds, list):
+            err(f"{p}.conditions", f"must be a list, got {_tname(conds)}")
+        else:
+            for i, c in enumerate(conds):
+                condition(c, f"{p}.conditions[{i}]")
+        if "style" in r and keys_ok(r["style"], f"{p}.style", STYLE_KEYS):
+            st = r["style"]
+            for k in ("text", "background"):
+                if k in st:
+                    colour(st[k], f"{p}.style.{k}")
+            if "bold" in st:
+                boolean(st["bold"], f"{p}.style.bold")
+
+    if value is None or value == SPEC_DEFAULT:
+        return errs
+    items = value
+    if isinstance(value, dict):
+        if not keys_ok(value, path, ("version", "rules")):
+            return errs
+        ver = value.get("version", RULES_VERSION)
+        if isinstance(ver, bool) or not isinstance(ver, int) or not 1 <= ver <= RULES_VERSION:
+            err(f"{path}.version", f"must be a whole number 1..{RULES_VERSION}")
+        items = value.get("rules")
+        path = f"{path}.rules"
+    elif isinstance(value, str):
+        err(path, f"{json_text(value)} is not a rule list — give a list of rules, "
+                  f"{{\"version\": {RULES_VERSION}, \"rules\": [...]}}, or \"default\"")
+        return errs
+    if not isinstance(items, list):
+        err(path, f"must be a list of rules, got {_tname(items)}")
+        return errs
+    for i, r in enumerate(items):
+        rule(r, f"{path}[{i}]")
+    return errs
+
+
+def json_text(v) -> str:
+    import json
+    try:
+        return json.dumps(v)
+    except (TypeError, ValueError):
+        return repr(v)
+
+
+def spec_rules_payload(value) -> dict:
+    """A validated spec "color_rules" value as the payload a preset stores
+    (`rules_to_json`, this version). A rule without an id gets a stable one
+    from its position, so the same spec always resolves to the same rules."""
+    if value == SPEC_DEFAULT:
+        return rules_to_json(default_rules())
+    if isinstance(value, list):
+        value = {"version": RULES_VERSION, "rules": value}
+    items = [dict(r, id=r.get("id") or f"spec_rule_{i + 1}")
+             for i, r in enumerate(value.get("rules") or [])]
+    return rules_to_json(rules_from_json({"version": value.get("version", RULES_VERSION),
+                                          "rules": items}))
+
+
+def _comparable(rules) -> list:
+    return [{k: v for k, v in r.to_dict().items() if k != "id"} for r in rules or []]
+
+
+def is_default(rules) -> bool:
+    """True when `rules` are the built-in rules (ids aside)."""
+    return _comparable(rules) == _comparable(default_rules())
+
+
+def rules_schema() -> dict:
+    """`describe`'s entry for a spec's "color_rules"."""
+    return {
+        "type": "list of rules, {\"version\": %d, \"rules\": [...]}, \"default\", or null"
+                % RULES_VERSION,
+        "default": None,
+        "note": "REPLACES the base preset's colour rules (omitted or null: the base "
+                "preset's rules, or the built-in ones without a base; \"default\": the "
+                "built-in ones). The same rules a preset file stores under "
+                "\"color_rules\" — copy them from a preset made in the Color Rules "
+                "dialog. Rules are ranked: the first one is the strongest, per style "
+                "channel (text colour, background, bold). They colour the window, "
+                "XLSX results and --styled files.",
+        "rule": {
+            "id": "text (optional; stable per rule)",
+            "name": "text",
+            "enabled": "bool, default true",
+            "scope": list(SCOPES),
+            "match": list(MATCHES),
+            "conditions": "list of conditions",
+            "target": list(TARGETS),
+            "target_columns": "list of column keys (target \"columns\"; a Q-X type "
+                              "such as \"q_reported_eps\" in quarter scope)",
+            "expand_units": "bool, default false",
+            "skip_blank": "bool, default false (leave N/A cells unpainted)",
+            "style": {"text": "colour", "background": "colour", "bold": "bool"},
+        },
+        "condition": {
+            "kind": list(KINDS),
+            "op": {k: list(v) for k, v in OPS_BY_KIND.items()},
+            "column": "a result column key ({k} = the quarter number in quarter scope; "
+                      "\"*\" for any display-only filter)",
+            "value": "number or text (the constant to compare with)",
+            "value2": "number (upper bound for between / not_between)",
+            "other": "a column key to compare with instead of value",
+            "days": "whole number >= 0 (date tolerance / minimum gap)",
+        },
+        "colour": {"mode": list(COLOR_MODES), "color": "\"#rrggbb\" (mode fixed)",
+                   "palette": "list of \"#rrggbb\" (mode random; stable per ticker)"},
+        "default_rules": rules_to_json(default_rules()),
+    }
+
+
+def paint_sheet(ws, styles: list, keys_by_column: list, *, first_row: int = 2) -> None:
+    """Stamp `evaluate`'s verdicts onto an openpyxl sheet: font colour, solid
+    fill and bold per cell. `keys_by_column[i]` is the result column written
+    in sheet column i + 1 (None for a column no rule may paint, such as a
+    News placeholder); `styles[r]` belongs to sheet row `first_row + r`."""
+    from openpyxl.styles import Font, PatternFill
+    for r, rs in enumerate(styles):
+        if rs is None:
+            continue
+        for c, key in enumerate(keys_by_column, start=1):
+            if key is None:
+                continue
+            text, background, bold = rs.resolve(key)
+            if text is None and background is None and not bold:
+                continue
+            cell = ws.cell(row=r + first_row, column=c)
+            old = cell.font
+            cell.font = Font(name=old.name, size=old.size, italic=old.italic,
+                             bold=bool(bold) or old.bold,
+                             color=(f"FF{text[1:].upper()}" if text else old.color))
+            if background:
+                argb = f"FF{background[1:].upper()}"
+                cell.fill = PatternFill(fill_type="solid", start_color=argb, end_color=argb)

@@ -371,10 +371,12 @@ class CommandPanel(QWidget):
             frames={lbl: win._period_results[lbl] for lbl in order
                     if win._period_results.get(lbl) is not None},
             period_order=order, report=report)
-        files = runspec.write_outputs(out, cfg)
+        rules = list(getattr(win, "_color_rules", None) or []) or None   # what painted it
+        files = runspec.write_outputs(out, cfg, color_rules=rules)
         if job["styled"]:
             files["styled"] = runspec.write_styled(
-                out, runfile.styled_path_for(cfg["path"]), name=job["name"], source="command")
+                out, runfile.styled_path_for(cfg["path"]), name=job["name"], source="command",
+                color_rules=rules)
         report["outputs"] = {k: str(v) for k, v in files.items() if v}
         if cfg["report"] is not None:
             runspec._atomic_text(cfg["report"], json.dumps(report, indent=2, default=str))

@@ -82,6 +82,7 @@ TOP_KEYS = {
     "score": "the composite score",
     "refresh": "the per-run revisions refresh",
     "output": "where and how the CLI writes results",
+    "color_rules": "colour rules; REPLACE the base preset's (9.3.0)",
 }
 WINDOW_KEYS = ("timeframes", "start", "end", "custom_range", "sequenced",
                "omit_earlier_period_hits")
@@ -140,6 +141,10 @@ class RunSettings:
     over_cap: str = "cap"
     tickers: Optional[list] = None           # set -> a lookup
     lookup_display_only: bool = False
+    # 9.3.0: the colour rules as a preset stores them (`coloring.rules_to_json`)
+    # — the base preset's, replaced by a spec's "color_rules". None = the
+    # built-in rules. They colour the window, XLSX results and --styled files.
+    color_rules: Optional[dict] = None
 
     @property
     def sequenced(self) -> bool:
@@ -234,6 +239,12 @@ def apply_preset(settings: RunSettings, rows: dict, data: dict, *,
                                              if d in saved)
         if "custom_range" in data:
             settings.custom_range = bool(data["custom_range"])
+    # 9.3.0: the preset's colour rules (a view setting, but the CLI's XLSX and
+    # --styled outputs are coloured by them too).
+    rules = data.get("color_rules")
+    if isinstance(rules, (dict, list)):
+        from . import coloring
+        settings.color_rules = coloring.rules_to_json(coloring.rules_from_json(rules))
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -430,6 +441,10 @@ def validate(spec) -> list:
         if "over_cap" in r:
             v.choice(r["over_cap"], "refresh.over_cap", OVER_CAP)
     _validate_output(v, spec.get("output"), "output" in spec)
+    if spec.get("color_rules") is not None:            # 9.3.0
+        from . import coloring
+        for path, msg in coloring.validate_spec_rules(spec["color_rules"]):
+            v.err(path, msg)
     return v.errors
 
 
@@ -628,6 +643,9 @@ def apply_spec(settings: RunSettings, rows: dict, spec: dict, *,
                latest: date) -> None:
     """The spec's own keys over whatever `settings` / `rows` hold. `spec`
     must already have passed `validate`."""
+    if spec.get("color_rules") is not None:            # 9.3.0: REPLACES the base's
+        from . import coloring
+        settings.color_rules = coloring.spec_rules_payload(spec["color_rules"])
     w = spec.get("window") or {}
     if "timeframes" in w or w.get("custom_range"):
         # Ticking a window un-ticks Sequenced Run (the GUI's mutex).
@@ -888,7 +906,20 @@ def spec_from_state(settings: RunSettings, rows: dict, *,
         spec["score"] = settings.score.to_json()
     if settings.refresh_revisions_passers:
         spec["refresh"] = {"revisions": "passers", "over_cap": settings.over_cap}
+    if settings.color_rules is not None:               # 9.3.0
+        from . import coloring
+        rules = coloring.rules_from_json(settings.color_rules)
+        if not coloring.is_default(rules):
+            spec["color_rules"] = coloring.rules_to_json(rules)
     return spec
+
+
+def effective_color_rules(settings: RunSettings) -> list:
+    """The rules a run is coloured with (9.3.0): its own, else the built-in."""
+    from . import coloring
+    if settings.color_rules is None:
+        return coloring.default_rules()
+    return coloring.rules_from_json(settings.color_rules)
 
 
 def preset_data(resolved: Resolved) -> dict:
@@ -923,6 +954,8 @@ def preset_data(resolved: Resolved) -> dict:
         "omit_earlier_period_hits": bool(st.omit_earlier_period_hits),
         "refresh_revisions_passers": bool(st.refresh_revisions_passers),
     })
+    if st.color_rules is not None:                     # 9.3.0
+        data["color_rules"] = st.color_rules
     return data
 
 
@@ -1185,14 +1218,16 @@ def _run_resolved(spec, resolved, universe, cached_syms, cached, latest, *,
     if out_cfg["path"] is not None:
         if out_cfg["report"] is not None:
             mark_new(report, previous_symbols(out_cfg["report"]))
-        out.files = write_outputs(out, out_cfg)
+        rules = effective_color_rules(resolved.settings)
+        out.files = write_outputs(out, out_cfg, color_rules=rules)
         if styled:
             from . import runfile
             out.files["styled"] = runfile.styled_path_for(out_cfg["path"])
         report["outputs"] = {k: str(v) for k, v in out.files.items()}
         if styled:
             _check_output_path(out.files["styled"])
-            write_styled(out, out.files["styled"], name=_run_name(resolved, spec_path))
+            write_styled(out, out.files["styled"], name=_run_name(resolved, spec_path),
+                         color_rules=rules)
         if out_cfg["report"] is not None:
             _atomic_text(out_cfg["report"], json.dumps(report, indent=2, default=str))
     return out
@@ -1212,11 +1247,15 @@ def _run_name(resolved, spec_path) -> str:
     return resolved.base_preset or (Path(spec_path).stem if spec_path else "scan")
 
 
-def write_styled(out: "RunOutput", path, *, name: str, source: Optional[str] = None) -> Path:
+def write_styled(out: "RunOutput", path, *, name: str, source: Optional[str] = None,
+                 color_rules: Optional[list] = None) -> Path:
     """Write `out` as an in-app run file (9.2.0). The command line has no
     watch-list history, so Chg is taken from the report's `new`: "NEW" for a
     ticker the previous run did not have, blank otherwise; no Chg when there
-    was nothing to compare with (the app's rule for a first run)."""
+    was nothing to compare with (the app's rule for a first run).
+
+    `color_rules` (9.3.0): the rules the run was coloured with, kept in the
+    file so the Runs tab reopens it with them."""
     from . import runfile
     new_by = {p.get("label"): p.get("new") for p in out.report.get("periods", [])}
     frames = {}
@@ -1232,8 +1271,13 @@ def write_styled(out: "RunOutput", path, *, name: str, source: Optional[str] = N
         frames[lbl] = df
     if source is None:
         source = "job" if os.environ.get(JOB_ENV, "").strip() else "cli"
+    extra = None
+    if color_rules is not None:
+        from . import coloring
+        extra = {"color_rules": coloring.rules_to_json(color_rules)}
     return runfile.write_run_file(path, frames, list(out.period_order), report=out.report,
-                                  kind=out.report.get("kind", "scan"), source=source, name=name)
+                                  kind=out.report.get("kind", "scan"), source=source, name=name,
+                                  extra=extra)
 
 
 def _lookup_params(p, display_only):
@@ -1459,6 +1503,16 @@ def results_table(frames: dict, order: list, *, headers: str = "keys") -> pd.Dat
     return table
 
 
+def _paint_xlsx(ws, df, rules, cols) -> None:
+    """Colour one results sheet by `rules` (9.3.0). A failing rule set costs
+    the colours, never the file."""
+    from . import coloring
+    try:
+        coloring.paint_sheet(ws, coloring.evaluate(df, rules, list(cols)), list(cols))
+    except Exception as exc:                             # noqa: BLE001
+        log.warning("XLSX colours skipped: %s", exc)
+
+
 def _sheet_name(label: str, used: set) -> str:
     name = re.sub(r"[\[\]:*?/\\]", "-", label).strip("'") or "Results"
     name = name[:31]
@@ -1509,9 +1563,12 @@ def _parquet_safe(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def write_outputs(out: RunOutput, cfg: dict) -> dict:
+def write_outputs(out: RunOutput, cfg: dict, *, color_rules: Optional[list] = None) -> dict:
     """Write the results in `cfg["format"]` to `cfg["path"]`; returns the
-    files written. CSV / XLSX get the exports' formula neutralisation."""
+    files written. CSV / XLSX get the exports' formula neutralisation.
+
+    `color_rules` (9.3.0): an XLSX's cells are coloured by them (text colour,
+    fill, bold), as the window's Excel export colours its sheets."""
     from .export_safety import _neutralize_formulas
     path, fmt, headers = cfg["path"], cfg["format"], cfg["headers"]
     if fmt == "xlsx":
@@ -1526,8 +1583,10 @@ def write_outputs(out: RunOutput, cfg: dict) -> dict:
                     cols = output_columns(df) if not df.empty else ["symbol"]
                     sheet = df.reindex(columns=cols).copy()
                     sheet.columns = _headers(cols, headers)
-                    _neutralize_formulas(sheet).to_excel(
-                        xw, sheet_name=_sheet_name(lbl, used), index=False)
+                    name = _sheet_name(lbl, used)
+                    _neutralize_formulas(sheet).to_excel(xw, sheet_name=name, index=False)
+                    if color_rules is not None and not df.empty:
+                        _paint_xlsx(xw.sheets[name], df, color_rules, cols)
                     wrote = True
                 if not wrote:
                     pd.DataFrame(columns=["symbol"]).to_excel(
@@ -1551,6 +1610,11 @@ def write_outputs(out: RunOutput, cfg: dict) -> dict:
 # ─────────────────────────────────────────────────────────────────────────
 # describe
 # ─────────────────────────────────────────────────────────────────────────
+
+def _color_rules_schema() -> dict:
+    from . import coloring
+    return coloring.rules_schema()
+
 
 def describe() -> dict:
     """Everything a spec can set, as JSON: the sections and their keys, every
@@ -1659,6 +1723,7 @@ def describe() -> dict:
                 "over_cap": {"type": "choice", "choices": list(OVER_CAP),
                              "default": "cap"},
             },
+            "color_rules": _color_rules_schema(),
             "output": {
                 "path": {"type": "path", "default": None},
                 "format": {"type": "choice", "choices": list(FORMATS),

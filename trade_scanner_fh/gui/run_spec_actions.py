@@ -77,7 +77,15 @@ def settings_from_window(win) -> runspec.RunSettings:
         match_tolerance_days=int(win._match_color_tolerance),
         score=win._score_cfg().copy(),
         refresh_revisions_passers=win.chk_refresh_revisions.isChecked(),
+        # 9.3.0: the window's colour rules (a spec of the window carries them).
+        color_rules=_rules_json(win),
     )
+
+
+def _rules_json(win):
+    from .. import coloring
+    rules = getattr(win, "_color_rules", None)
+    return None if rules is None else coloring.rules_to_json(rules)
 
 
 def rows_from_window(win) -> dict:

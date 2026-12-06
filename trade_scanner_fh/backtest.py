@@ -576,6 +576,9 @@ def _canonical(settings, rows) -> dict:
     spec = runspec.spec_from_state(settings, rows)
     spec["window"].pop("start", None)
     spec["window"].pop("end", None)
+    # 9.3.0: colour rules never change a scan, so they stay out of the cache
+    # key (a colour edit must not re-run every cached scan).
+    spec.pop("color_rules", None)
     return spec
 
 

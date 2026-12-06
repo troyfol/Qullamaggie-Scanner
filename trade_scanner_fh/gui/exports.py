@@ -455,7 +455,6 @@ class ExportsController:
         The rules are evaluated against the SHEET's columns, so a rule
         whose target or anchor is not exported simply has no cell here.
         """
-        from openpyxl.styles import Font, PatternFill
         from .. import coloring
 
         win = self.win
@@ -477,28 +476,9 @@ class ExportsController:
             log.warning("Excel export: colour rules skipped: %s", exc)
             return
 
-        for r, rs in enumerate(styles):
-            if rs is None:
-                continue
-            for c_excel, (_header, key, is_news) in enumerate(
-                export_cols, start=1,
-            ):
-                if is_news or key is None:
-                    continue
-                text, background, bold = rs.resolve(key)
-                if text is None and background is None and not bold:
-                    continue
-                cell = ws.cell(row=r + 2, column=c_excel)  # row 1 = header
-                old = cell.font
-                cell.font = Font(
-                    name=old.name, size=old.size, italic=old.italic,
-                    bold=bool(bold) or old.bold,
-                    color=(f"FF{text[1:].upper()}" if text else old.color),
-                )
-                if background:
-                    argb = f"FF{background[1:].upper()}"
-                    cell.fill = PatternFill(fill_type="solid",
-                                            start_color=argb, end_color=argb)
+        # 9.3.0: the cell stamping is shared with the command line's XLSX.
+        coloring.paint_sheet(ws, styles,
+                             [None if is_news else key for _h, key, is_news in export_cols])
 
     def _ordered_export_columns_with_news(
         self, keys: list[str], wants_news: bool,
