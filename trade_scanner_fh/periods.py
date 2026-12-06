@@ -53,11 +53,16 @@ def window_start(end: date, days: int) -> date:
 
 
 def labeled_timeframes(*, start: date, end: date, timeframe_days: Iterable[int],
-                       custom_range: bool, sequenced_cfg=None) -> list:
+                       custom_range: bool, sequenced_cfg=None,
+                       lookback_days: Optional[int] = None) -> list:
     """``[(label, start, end)]`` for a run. `sequenced_cfg` is
     ``(start, end, n, unit)`` when Sequenced Run is on, else None; it takes
     priority over every other setting. Raises NoPeriods when a Sequenced Run
-    produces no chunks."""
+    produces no chunks.
+
+    `lookback_days` (9.3.0, a run spec's `window.lookback_days`): one more
+    window, the N calendar days ending at End, counted exactly as the fixed
+    timeframes are (1M = 30 days), labelled "ND" and placed after them."""
     labeled: list = []
     if sequenced_cfg is not None:
         seq_start, seq_end, chunk_n, unit = sequenced_cfg
@@ -74,6 +79,8 @@ def labeled_timeframes(*, start: date, end: date, timeframe_days: Iterable[int],
     for days in sorted(set(int(d) for d in timeframe_days)):
         labeled.append((DAY_LABELS.get(days, f"{days}D"),
                         window_start(end, days), end))
+    if lookback_days:
+        labeled.append((f"{int(lookback_days)}D", window_start(end, int(lookback_days)), end))
     if custom_range:
         labeled.append((f"Custom {start} → {end}", start, end))
     # Nothing ticked -> one scan over the date pickers' window.

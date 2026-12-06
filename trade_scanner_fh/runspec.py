@@ -85,7 +85,8 @@ TOP_KEYS = {
     "color_rules": "colour rules; REPLACE the base preset's (9.3.0)",
 }
 WINDOW_KEYS = ("timeframes", "start", "end", "custom_range", "sequenced",
-               "omit_earlier_period_hits")
+               "omit_earlier_period_hits", "lookback_days")
+LOOKBACK_MIN, LOOKBACK_MAX = 1, 1825         # 9.3.0 window.lookback_days (5 years)
 SEQUENCE_KEYS = ("start", "end", "n", "unit")
 UNIVERSE_KEYS = ("include_etf", "include_adr", "ipo_max_days", "tickers",
                  "lookup_display_only")
@@ -141,6 +142,9 @@ class RunSettings:
     over_cap: str = "cap"
     tickers: Optional[list] = None           # set -> a lookup
     lookup_display_only: bool = False
+    # 9.3.0: `window.lookback_days` — one more window, the N calendar days
+    # ending at End (a backtest variant's window moves with each date).
+    lookback_days: Optional[int] = None
     # 9.3.0: the colour rules as a preset stores them (`coloring.rules_to_json`)
     # — the base preset's, replaced by a spec's "color_rules". None = the
     # built-in rules. They colour the window, XLSX results and --styled files.
@@ -468,6 +472,14 @@ def _validate_window(v, w, present):
         v.boolean(w["custom_range"], "window.custom_range")
     if "omit_earlier_period_hits" in w:
         v.boolean(w["omit_earlier_period_hits"], "window.omit_earlier_period_hits")
+    if w.get("lookback_days") is not None:                # 9.3.0
+        v.integer(w["lookback_days"], "window.lookback_days", LOOKBACK_MIN, LOOKBACK_MAX)
+        if w.get("custom_range"):
+            v.err("window.lookback_days", "cannot be combined with window.custom_range "
+                                          "— both are a window of your own; give one")
+        if w.get("sequenced") is not None:
+            v.err("window.lookback_days", "cannot be combined with window.sequenced — a "
+                                          "Sequenced Run replaces every other window")
     if "sequenced" in w:
         s = w["sequenced"]
         if v.obj(s, "window.sequenced", SEQUENCE_KEYS, allow_null=True):
@@ -660,6 +672,14 @@ def apply_spec(settings: RunSettings, rows: dict, spec: dict, *,
         settings.custom_range = bool(w["custom_range"])
     if "omit_earlier_period_hits" in w:
         settings.omit_earlier_period_hits = bool(w["omit_earlier_period_hits"])
+    if "lookback_days" in w:                           # 9.3.0
+        settings.lookback_days = (None if w["lookback_days"] is None
+                                  else int(w["lookback_days"]))
+        if settings.lookback_days:
+            # A window of the spec's own: it un-ticks Sequenced Run and replaces
+            # a base preset's Custom range (the two cannot be combined).
+            settings.sequenced_run = False
+            settings.custom_range = False
     if "sequenced" in w:
         s = w["sequenced"]
         if s is None:
@@ -806,8 +826,9 @@ def resolve(spec, *, latest: date, presets_folder: Optional[Path] = None) -> Res
         s0, s1, _n, _u = settings.sequenced_cfg
         if s0 > s1:
             problems.append(f"window.sequenced: start {s0} is after end {s1}")
-    elif settings.start > settings.end and (settings.custom_range
-                                            or not settings.timeframe_days):
+    elif settings.start > settings.end and (
+            settings.custom_range
+            or not (settings.timeframe_days or settings.lookback_days)):
         problems.append(f"window.start: {settings.start} is after the End date "
                         f"{settings.end}")
     if problems:
@@ -817,7 +838,8 @@ def resolve(spec, *, latest: date, presets_folder: Optional[Path] = None) -> Res
             start=settings.start, end=settings.end,
             timeframe_days=settings.timeframe_days,
             custom_range=settings.custom_range,
-            sequenced_cfg=settings.sequenced_cfg if settings.sequenced else None)
+            sequenced_cfg=settings.sequenced_cfg if settings.sequenced else None,
+            lookback_days=None if settings.sequenced else settings.lookback_days)
     except periods.NoPeriods as exc:
         raise SpecError([f"window.sequenced: {exc}"]) from exc
     score_json = settings.score.to_json()
@@ -869,6 +891,8 @@ def spec_from_state(settings: RunSettings, rows: dict, *,
         "sequenced": None,
         "omit_earlier_period_hits": bool(settings.omit_earlier_period_hits),
     }
+    if settings.lookback_days and not settings.sequenced:   # 9.3.0
+        win["lookback_days"] = int(settings.lookback_days)
     if settings.sequenced:
         s0, s1, n, unit = settings.sequenced_cfg
         win["timeframes"], win["custom_range"] = [], False
@@ -956,7 +980,16 @@ def preset_data(resolved: Resolved) -> dict:
     })
     if st.color_rules is not None:                     # 9.3.0
         data["color_rules"] = st.color_rules
+    if st.lookback_days and not st.sequenced:          # 9.3.0
+        # The window has no N-day box: it scans the same dates as a Custom range.
+        data["custom_range"] = True
+        data["start_date"] = lookback_start(st).isoformat()
     return data
+
+
+def lookback_start(st: RunSettings) -> date:
+    """The first day of `window.lookback_days` ending at End (9.3.0)."""
+    return periods.window_start(st.end, int(st.lookback_days))
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -1680,6 +1713,15 @@ def describe() -> dict:
                                        "n": f"int {SEQ_N_MIN}..{SEQ_N_MAX}",
                                        "unit": list(periods.SEQUENCE_UNITS)}},
                 "omit_earlier_period_hits": {"type": "bool", "default": False},
+                "lookback_days": {"type": f"int {LOOKBACK_MIN}..{LOOKBACK_MAX} or null",
+                                  "default": None,
+                                  "note": "one more window: the N calendar days ending "
+                                          "at End, counted as the timeframes are (1M = "
+                                          "30 days), labelled \"ND\". A backtest "
+                                          "variant may use it instead of a timeframe; "
+                                          "its window moves with each as-of date. Not "
+                                          "with custom_range or sequenced. In the window "
+                                          "it shows as a Custom range of those dates."},
             },
             "universe": {
                 "include_etf": {"type": "bool", "default": False},

@@ -572,6 +572,14 @@ class Variant:
     swept_from: str = ""         # the swept variant this one came from
 
 
+def _window_label(st) -> str:
+    """A variant's one window: a timeframe ("1M") or, since 9.3.0, a
+    lookback that moves with each as-of date ("45D")."""
+    if st.timeframe_days:
+        return periods.DAY_LABELS[st.timeframe_days[0]]
+    return f"{int(st.lookback_days)}D"
+
+
 def _canonical(settings, rows) -> dict:
     spec = runspec.spec_from_state(settings, rows)
     spec["window"].pop("start", None)
@@ -589,12 +597,14 @@ def _variant_problems(resolved, var: dict, cfg_settings: dict) -> list:
         out.append(f"variant {json.dumps(name)}: a Sequenced Run cannot be "
                    f"backtested — give the spec one window (\"timeframes\": "
                    f"[\"1M\"], say) and \"sequenced\": null")
-    elif st.custom_range or len(st.timeframe_days) != 1:
+    elif st.custom_range or len(st.timeframe_days) + bool(st.lookback_days) != 1:
         have = [periods.DAY_LABELS.get(d, str(d)) for d in sorted(st.timeframe_days)]
         out.append(f"variant {json.dumps(name)}: a backtest variant needs exactly "
                    f"one window — window.timeframes with one of "
-                   f"{', '.join(periods.TIMEFRAMES)} and custom_range false (it has "
-                   f"timeframes {have}, custom_range {str(bool(st.custom_range)).lower()})")
+                   f"{', '.join(periods.TIMEFRAMES)}, or window.lookback_days with no "
+                   f"timeframe (9.3.0), and custom_range false (it has timeframes "
+                   f"{have}, lookback_days {json.dumps(st.lookback_days)}, custom_range "
+                   f"{str(bool(st.custom_range)).lower()})")
     if st.tickers is not None:
         out.append(f"variant {json.dumps(name)}: a Lookup (universe.tickers) cannot "
                    f"be backtested — the harness scans the universe")
@@ -661,7 +671,7 @@ def prepare_variants(cfg: dict, settings: dict, *, latest: date,
                     spec=_canonical(st, res.rows), score_mode=mode,
                     baseline=var.get("baseline", HARD_GATES),
                     scored=bool(st.score.enabled) or mode == "random",
-                    timeframe=periods.DAY_LABELS[st.timeframe_days[0]],
+                    timeframe=_window_label(st),
                     include_etf=bool(st.include_etf), include_adr=bool(st.include_adr),
                     non_pit=non_pit_families(res), swept_from=var.get("swept_from", ""))
         out.append(v)

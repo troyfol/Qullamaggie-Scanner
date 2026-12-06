@@ -125,8 +125,10 @@ def apply_spec(win, spec: dict, *, name: str = "spec"):
     st = resolved.settings
     win._apply_preset_data(runspec.preset_data(resolved))
     # The preset loader re-anchors End to the latest data date; a spec says
-    # exactly which window it wants.
-    win.date_start.setDate(_qdate(st.start))
+    # exactly which window it wants. 9.3.0: a `window.lookback_days` window
+    # has no box of its own, so it becomes the Custom range of the same dates.
+    win.date_start.setDate(_qdate(runspec.lookback_start(st) if st.lookback_days
+                                  and not st.sequenced else st.start))
     win.date_end.setDate(_qdate(st.end))
     if int(st.match_tolerance_days) != int(win._match_color_tolerance):
         win._match_color_tolerance = int(st.match_tolerance_days)
