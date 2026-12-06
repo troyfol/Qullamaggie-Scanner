@@ -169,6 +169,9 @@ DAYS_UNTIL = FilterSpec(
     columns=(Column("days_until_er", "Days Until ER", lambda x: str(int(x))),),
     compute_group="earnings_dates", stage_hook=_until_stage, flag_hook=_until_flag,
     needs=_NEEDS, score=None,
+    # v9.3.0 (BUG-9.2.0-03): on a past End "the next report" is the one that
+    # actually came next, not necessarily one announced by then.
+    point_in_time=False, hindsight=True,
 )
 
 DAYS_UNTIL_MAX = FilterSpec(
@@ -178,6 +181,7 @@ DAYS_UNTIL_MAX = FilterSpec(
                   min=0, max=365),),
     compute_group="earnings_dates", stage_hook=_until_max_stage,
     flag_hook=_until_max_flag, needs=_NEEDS, score=None,
+    point_in_time=False, hindsight=True,                    # v9.3.0, as above
     notes="Writes no column of its own: it reads days_until_er.",
 )
 

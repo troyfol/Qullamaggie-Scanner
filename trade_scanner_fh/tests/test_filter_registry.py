@@ -194,13 +194,19 @@ def test_describe_lists_every_entry_and_is_json():
     # current-only. Phases 8 and 9 rely on the flag.
     # v9.0.0 Phase 11: and the classification families, which hold TODAY's
     # sector / industry (finviz, the sector map, the owner's overrides).
+    # v9.3.0 (BUG-9.2.0-03): and the hindsight families (days until the NEXT
+    # report: right only at the latest End).
     from trade_scanner_fh.filters.spec import NEEDS_SNAPSHOT
     classification = {"sector", "industry"}
+    hindsight = {"days_until_er", "days_until_er_max"}
     for e in d:
         assert (e["point_in_time"] is False) == (
-            NEEDS_SNAPSHOT in e["needs"] or e["key"] in classification), e["key"]
-    assert [e["key"] for e in d if e["kind"] == "standard"
-            and not e["point_in_time"]] == ["fcf_ni_proxy", "sector", "industry"]
+            NEEDS_SNAPSHOT in e["needs"] or e["key"] in classification
+            or e["key"] in hindsight), e["key"]
+        assert e["hindsight"] == (e["key"] in hindsight), e["key"]
+    assert sorted(e["key"] for e in d if e["kind"] == "standard"
+                  and not e["point_in_time"]) == sorted(
+        ["fcf_ni_proxy", "sector", "industry", "days_until_er", "days_until_er_max"])
     assert set(R.non_point_in_time_keys()) == {
         e["key"] for e in d if not e["point_in_time"]}
 

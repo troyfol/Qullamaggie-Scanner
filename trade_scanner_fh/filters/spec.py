@@ -324,6 +324,10 @@ class FilterSpec:
     lookup: str = LOOKUP_FLIP
     score: Optional[str] = NOT_SCORABLE
     point_in_time: bool = True             # False for snapshot-backed values
+    # v9.3.0: True for a family that is point-in-time at the latest End but
+    # HINDSIGHT on a backdated scan (it reads a later fact, e.g. the report
+    # that actually came next). Such a family is also point_in_time=False.
+    hindsight: bool = False
     group: str = ""                        # registry group (migration unit)
     category: str = ""                     # panel category; "" = from group
     notes: str = ""

@@ -1570,6 +1570,9 @@ def describe() -> dict:
             "modes": list(_modes_for(spec)),
             "default_mode": "filter" if spec.default_enabled else "off",
             "point_in_time": spec.key not in non_pit,
+            # v9.3.0: why not (snapshot = today's values; hindsight = right
+            # only at the latest End). None when point-in-time.
+            "point_in_time_note": _reg.not_pit_tip(spec),
             "score_direction": spec.score,
             "settings": [dict(name=setting_name(p), label=p.label,
                               **panel_state.control_info(p)) for p in spec.params],

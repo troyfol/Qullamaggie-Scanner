@@ -415,12 +415,27 @@ def header_tooltips() -> dict:
 
 NOT_PIT_TIP = ("Current values, not point-in-time: a backdated scan sees today's "
                "values, and a backtest refuses this row unless allow_non_pit is set.")
+# v9.3.0: the wording for a `hindsight` family (correct at the latest End).
+HINDSIGHT_TIP = ("Hindsight, not point-in-time on a backdated scan: the next report "
+                 "is the one that actually came next, which may not have been "
+                 "announced by that End (correct at the latest End). A backtest "
+                 "refuses this row unless allow_non_pit is set.")
+
+
+def not_pit_tip(key) -> Optional[str]:
+    """Why a family is not point-in-time, in one sentence (None when it is).
+    `key` is a family key or its FilterSpec."""
+    spec = key if isinstance(key, FilterSpec) else get(key)
+    if spec.point_in_time:
+        return None
+    return HINDSIGHT_TIP if spec.hindsight else NOT_PIT_TIP
 
 
 def row_tooltip(key: str, tips: Optional[dict] = None) -> str:
     """Hover help for a family's panel row (v9.0.0, Phase 12): what the
     family's first column with a header tooltip measures, then, for a family
-    that is not point-in-time, that its values are today's. "" when there is
+    that is not point-in-time, why (`not_pit_tip`: today's values, or since
+    v9.3.0 hindsight on a backdated scan). "" when there is
     nothing to add (the row's Filter and Display Only boxes keep their own)."""
     spec = get(key)
     tips = header_tooltips() if tips is None else tips
@@ -431,7 +446,7 @@ def row_tooltip(key: str, tips: Optional[dict] = None) -> str:
             parts.append(t.strip())
             break
     if not spec.point_in_time and "not point-in-time" not in " ".join(parts):
-        parts.append(NOT_PIT_TIP)
+        parts.append(not_pit_tip(key))
     return "\n\n".join(parts)
 
 
@@ -446,6 +461,12 @@ def non_point_in_time_keys() -> list:
     """The families whose values are current, not as of the scan End (every
     snapshot-backed one). Phases 8 and 9 read this flag."""
     return [s.key for s in ALL_SPECS if not s.point_in_time]
+
+
+def hindsight_keys() -> list:
+    """v9.3.0: the families that are point-in-time only at the latest End
+    (a subset of `non_point_in_time_keys`)."""
+    return [s.key for s in ALL_SPECS if s.hindsight]
 
 
 def family_of_column(key: str) -> Optional[str]:
@@ -683,6 +704,7 @@ def describe() -> list:
                        for p in spec.params],
             "columns": [{"key": c.key, "header": c.header} for c in spec.columns],
             "needs": sorted(spec.needs), "point_in_time": spec.point_in_time,
+            "hindsight": spec.hindsight,
             "lookup": spec.lookup, "score": spec.score, "notes": spec.notes,
         })
     return out

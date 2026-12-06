@@ -95,7 +95,10 @@ NA_SHORT_BASE = "fewer bars than the base before the date"
 # was not necessarily announced at the as-of date. The truncation canary
 # shows it: cut the store at D and the column has nothing to read. A backtest
 # treats them like the snapshot families (refused unless allow_non_pit).
-HINDSIGHT_FAMILIES = ("days_until_er", "days_until_er_max")
+# v9.3.0: read from the registry's `hindsight` flag (one source of truth:
+# `describe`, the scan report and the row tooltips read it too).
+from .filters import registry as _reg_flags                 # noqa: E402
+HINDSIGHT_FAMILIES = tuple(_reg_flags.hindsight_keys())
 # Their column. The shared earnings-date step also writes it when only Days
 # Since ER is live, so a backtest leaves it out of the signals unless the
 # variant switched one of these families on (allowed only with allow_non_pit).
@@ -104,7 +107,8 @@ HINDSIGHT_COLUMNS = ("days_until_er",)
 
 def non_pit_families(resolved) -> list:
     """The live families whose values at a past End are not as of that End:
-    the snapshot families (the registry's flag) and HINDSIGHT_FAMILIES."""
+    the snapshot families (the registry's flag) and HINDSIGHT_FAMILIES
+    (since v9.3.0 also flagged in the registry; the union is kept as a guard)."""
     live = {k for k, row in resolved.rows.items() if row.mode != "off"}
     return sorted(set(runspec._non_pit_live(resolved)) | (live & set(HINDSIGHT_FAMILIES)))
 
