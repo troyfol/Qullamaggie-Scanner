@@ -287,6 +287,10 @@ class ComputeContext:
     history_lookup: Optional[dict] = None
     split_anchor: Any = None
     sector_info: Optional[dict] = None      # v9.0.0 Phase 11: {TICKER: (sector, industry)}
+    # 9.3.0 (BUG-9.2.0-04): the store has a bar after End (a backdated scan or
+    # a backtest date), so a report dated End that did not come before the
+    # open was not public at End's close (`scanner.known_mask`).
+    after_close_cutoff: bool = False
 
 
 @dataclass(frozen=True)

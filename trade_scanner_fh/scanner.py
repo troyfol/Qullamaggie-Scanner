@@ -399,6 +399,8 @@ def _compute_ticker(
         sector_lookup=sector_lookup, earnings_lookup=earnings_lookup,
         history_lookup=earnings_history_lookup, split_anchor=split_anchor,
         sector_info=sector_info,
+        # 9.3.0 (BUG-9.2.0-04): a bar after End = End is in the past.
+        after_close_cutoff=bool(len(df)) and df.index[-1] > end_ts,
     )
 
     # Families in the v8.2.0 compute order (it fixes the result frame's
@@ -815,7 +817,43 @@ def _populate_quarter_series(row: dict, params: "ScanParams", past_pref) -> None
         row[f"_{prefix}_end_date"] = result.end_report_date
 
 
-def _resolve_report_dates_as_of(last_e, next_e, end_ts, ticker_hist):
+# ── What was public at End's close (9.3.0, BUG-9.2.0-04) ──────────────────
+# A report dated End is public by End's close only when it came before the
+# open. On a BACKDATED scan or a backtest date (the store has a bar after End:
+# the next session has happened) a same-day report at any other time — after
+# the close, during the session, or unknown (conservatively) — counts from
+# the next session. A LIVE scan (End is the newest bar) reads every report the
+# store holds: an evening or next-morning scan still sees tonight's reporters
+# (owner's choice, 2026-12-05). The reaction maths already starts an
+# after-close report's reaction the next session (indicators._reaction_on_closes).
+
+def _before_open(report_time) -> bool:
+    return isinstance(report_time, str) and report_time.strip().lower() == "open"
+
+
+def known_mask(report_dates, report_times, end_ts, *, after_close_cutoff: bool):
+    """Boolean array: which reports were public at End's close. Dates after
+    End never are; with `after_close_cutoff`, a report dated End is only when
+    its time is "Open". `report_times` may be None (no column: Unknown)."""
+    rd = pd.to_datetime(pd.Series(report_dates).reset_index(drop=True), errors="coerce")
+    if getattr(rd.dt, "tz", None) is not None:
+        rd = rd.dt.tz_localize(None)
+    end = pd.Timestamp(end_ts)
+    known = (rd <= end).to_numpy(dtype=bool)
+    if not after_close_cutoff or not known.any():
+        return known
+    same_day = (rd.dt.normalize() == end.normalize()).to_numpy(dtype=bool)
+    if not same_day.any():
+        return known
+    if report_times is None:
+        before_open = np.zeros(len(rd), dtype=bool)
+    else:
+        before_open = np.array([_before_open(t) for t in report_times], dtype=bool)
+    return known & (~same_day | before_open)
+
+
+def _resolve_report_dates_as_of(last_e, next_e, end_ts, ticker_hist, *,
+                                after_close_cutoff: bool = False):
     """Resolve a ticker's (last report, next report) pair **as of the scan
     end date** rather than as of today.
 
@@ -864,16 +902,39 @@ def _resolve_report_dates_as_of(last_e, next_e, end_ts, ticker_hist):
       fill-only rule fires for 0 tickers: only 22 of 7,267 lack a calendar
       date at or before today, and none of those carry history.
 
+    9.3.0 (BUG-9.2.0-04): with `after_close_cutoff` (a bar after End), a
+    date equal to End counts as known only for a report before the open (the
+    history rows of that date; the calendar carries no time, so a calendar
+    date with no "Open" row of the same date is not known) — it is then the
+    NEXT report (Days Until ER 0) rather than the last one.
+
     Returns `(last_report, next_report)`, either of which may be None.
     """
+    have_hist = (ticker_hist is not None and not getattr(ticker_hist, "empty", True)
+                 and "report_date" in ticker_hist)
+    end_day = pd.Timestamp(end_ts).normalize()
+    open_days: set = set()
+    if after_close_cutoff and have_hist and "report_time" in ticker_hist.columns:
+        rd0 = pd.to_datetime(ticker_hist["report_date"], errors="coerce")
+        same = rd0.dt.normalize() == end_day
+        if same.any():
+            if any(_before_open(t) for t in ticker_hist.loc[same, "report_time"]):
+                open_days.add(end_day)
+
+    def _known(d) -> bool:
+        if d > end_ts:
+            return False
+        if after_close_cutoff and pd.Timestamp(d).normalize() == end_day:
+            return end_day in open_days
+        return True
+
     cands = [d for d in (last_e, next_e) if d is not None and not pd.isna(d)]
-    last_r = max((d for d in cands if d <= end_ts), default=None)
-    future_dates = [d for d in cands if d > end_ts]
+    last_r = max((d for d in cands if _known(d)), default=None)
+    future_dates = [d for d in cands if not _known(d)]
 
     hist_dates = None
     hist_known = None
-    if ticker_hist is not None and not getattr(ticker_hist, "empty", True) \
-            and "report_date" in ticker_hist:
+    if have_hist:
         rd_all = pd.to_datetime(ticker_hist["report_date"], errors="coerce")
         if "report_date_proxy" in ticker_hist.columns:
             real = ~ticker_hist["report_date_proxy"].fillna(False).astype(bool)
@@ -889,7 +950,9 @@ def _resolve_report_dates_as_of(last_e, next_e, end_ts, ticker_hist):
         # truncation canary found days-since N/A on the full store where the
         # store cut at End gave a value (BAESY, ORKT). On a current-date scan
         # no real row lies after End, so nothing changes there.
-        known = rd_all <= end_ts
+        known = pd.Series(known_mask(
+            rd_all, ticker_hist["report_time"].tolist() if "report_time" in ticker_hist.columns
+            else None, end_ts, after_close_cutoff=after_close_cutoff), index=rd_all.index)
         kn = rd_all[known & real] if bool((known & real).any()) else rd_all[known]
         kn = kn.dropna()
         if not kn.empty:
@@ -898,7 +961,7 @@ def _resolve_report_dates_as_of(last_e, next_e, end_ts, ticker_hist):
     if hist_known is not None and last_r is None:
         last_r = hist_known.max()
     if hist_dates is not None:
-        after = hist_dates.loc[hist_dates > end_ts]
+        after = hist_dates.loc[[not _known(d) for d in hist_dates]]
         if not after.empty:
             future_dates.append(after.min())
 

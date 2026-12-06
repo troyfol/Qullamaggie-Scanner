@@ -48,7 +48,8 @@ def _calendar_last_report(ctx, ticker_hist):
     if last_e is None and next_e is None:
         return None
     from ..scanner import _resolve_report_dates_as_of
-    last_r, _next = _resolve_report_dates_as_of(last_e, next_e, ctx.end_ts, ticker_hist)
+    last_r, _next = _resolve_report_dates_as_of(last_e, next_e, ctx.end_ts, ticker_hist,
+                                                after_close_cutoff=ctx.after_close_cutoff)
     return None if last_r is None else pd.Timestamp(last_r).normalize()
 
 
@@ -100,7 +101,12 @@ def compute_group(ctx) -> None:
 
     # Most-recent quarter where report_date <= end_ts, report_date DESC
     # everywhere (table Q-1 and the streak counter agree).
-    past = ticker_hist.loc[ticker_hist["report_date"] <= end_ts]
+    # 9.3.0 (BUG-9.2.0-04): "public at End's close" — on a backdated scan a
+    # report dated End counts only when it came before the open.
+    past = ticker_hist.loc[S.known_mask(
+        ticker_hist["report_date"],
+        ticker_hist["report_time"].tolist() if "report_time" in ticker_hist.columns else None,
+        end_ts, after_close_cutoff=ctx.after_close_cutoff)]
     # v9.0.0 (Phase 9): a YoY whose prior-year quarter was reported AFTER End
     # was not knowable at End — blank it (see `scanner._with_yoy_basis`).
     basis = S.YOY_BASIS_COL

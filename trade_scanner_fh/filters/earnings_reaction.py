@@ -37,10 +37,13 @@ MODES = (("last", "Last report"), ("worst", "Worst of last N"),
 SESSIONS_PER_REPORT = 95
 
 
-def real_reports_as_of(hist, end_ts) -> list:
+def real_reports_as_of(hist, end_ts, *, after_close_cutoff: bool = False) -> list:
     """`[(report_date, report_time)]`, newest first: the ticker's real
     announcement dates on or before `end_ts`, one entry per date (the first
-    row of a date wins). numpy, not pandas: this runs per ticker."""
+    row of a date wins). numpy, not pandas: this runs per ticker.
+
+    9.3.0 (BUG-9.2.0-04): with `after_close_cutoff` (a bar after End), a
+    report dated End counts only when it came before the open."""
     if hist is None or len(hist) == 0 or "report_date" not in hist.columns:
         return []
     rd = hist["report_date"]
@@ -50,6 +53,10 @@ def real_reports_as_of(hist, end_ts) -> list:
         rd = rd.dt.tz_localize(None)
     vals = rd.to_numpy(dtype="datetime64[ns]")
     keep = ~np.isnat(vals) & (vals <= np.datetime64(pd.Timestamp(end_ts), "ns"))
+    if after_close_cutoff and keep.any():
+        from ..scanner import known_mask
+        keep &= known_mask(rd, hist["report_time"].tolist() if "report_time" in hist.columns
+                           else None, end_ts, after_close_cutoff=True)
     if "report_date_proxy" in hist.columns:
         keep &= ~(hist["report_date_proxy"].to_numpy() == True)  # noqa: E712
     if not keep.any():
@@ -72,7 +79,7 @@ def real_reports_as_of(hist, end_ts) -> list:
 def _compute(ctx):
     p, row = ctx.params, ctx.row
     hist = (ctx.history_lookup or {}).get(ctx.symbol)
-    reports = real_reports_as_of(hist, ctx.end_ts)
+    reports = real_reports_as_of(hist, ctx.end_ts, after_close_cutoff=ctx.after_close_cutoff)
     res = indicators.earnings_reaction(
         ctx.full, reports, sessions=p.er_reaction_sessions,
         mode=p.er_reaction_mode, n=p.er_reaction_n)

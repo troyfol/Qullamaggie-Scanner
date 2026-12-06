@@ -200,6 +200,7 @@ def compute_group(ctx) -> None:
     last_e, next_e = _resolve_report_dates_as_of(
         last_e, next_e, ctx.end_ts,
         (ctx.history_lookup or {}).get(ctx.symbol),
+        after_close_cutoff=ctx.after_close_cutoff,         # 9.3.0, BUG-9.2.0-04
     )
     row, end_ts = ctx.row, ctx.end_ts
     if last_e is not None:
