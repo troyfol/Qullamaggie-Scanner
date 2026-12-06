@@ -139,12 +139,10 @@ class RunView:
             win.log_panel.write_line("This saved run has no settings to load.")
             return
         from . import run_spec_actions
+        # 9.3.0: the resolved spec carries the run's colour rules whenever they
+        # are not the built-in ones (and applying a spec without any brings the
+        # built-in ones back), so its rules load with the settings.
         if run_spec_actions.apply_spec(win, resolved, name=self.run.meta.get("name") or "run"):
-            # 9.3.0: and the rules it was coloured with (the resolved spec
-            # leaves out rules equal to the built-in ones).
-            rules = self.saved_rules(self.run)
-            if rules is not None:
-                win._apply_color_rules(rules, rerender=False)
             win.log_panel.write_line("Loaded the saved run's settings into the filter pane.")
 
     def back_to_live(self) -> None:
