@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .. import config
-from . import coloring as C
+from .. import coloring as C
 
 log = logging.getLogger("scanner.gui")
 

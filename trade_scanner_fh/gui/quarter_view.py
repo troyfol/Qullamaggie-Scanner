@@ -45,7 +45,7 @@ from PyQt6.QtWidgets import (
     QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
-from . import coloring as C
+from .. import coloring as C
 from .widgets import _Q_COL_RE, cell_tooltip, is_type_hidden
 
 log = logging.getLogger("scanner.gui")

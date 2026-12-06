@@ -208,6 +208,9 @@ a = Analysis(
         # inside functions (populate, the export colouring, the Color
         # Rules button), so name them like the other lazy imports above.
         'trade_scanner_fh.gui.coloring',
+        # 9.3.0: the engine itself moved to the top level (the CLI uses it);
+        # gui.coloring is an alias of it.
+        'trade_scanner_fh.coloring',
         'trade_scanner_fh.gui.color_rules_dialog',
         'trade_scanner_fh.gui.hiding',
         # v8.0.1. Reached only through the lazily imported Color Rules
@@ -292,6 +295,8 @@ b = Analysis(
         'trade_scanner_fh.single_instance',
         # 9.2.0: scan --styled writes the in-app run file.
         'trade_scanner_fh.runfile',
+        # 9.3.0: colour rules in run specs (XLSX colours, --styled files).
+        'trade_scanner_fh.coloring',
     ],
     hookspath=[],
     hooksconfig={},

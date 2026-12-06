@@ -456,7 +456,7 @@ class ExportsController:
         whose target or anchor is not exported simply has no cell here.
         """
         from openpyxl.styles import Font, PatternFill
-        from . import coloring
+        from .. import coloring
 
         win = self.win
         if df is None:

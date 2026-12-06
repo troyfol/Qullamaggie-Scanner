@@ -1,5 +1,5 @@
 """
-Colour Rules dialog (v8.0.0) — the editor for gui/coloring.py rules.
+Colour Rules dialog (v8.0.0) — the editor for coloring.py rules (gui/coloring.py before 9.3.0).
 
 Non-modal: Apply repaints the table immediately so a rule can be tuned while
 watching it. Rules are saved with the preset (MainWindow owns persistence);
@@ -31,7 +31,7 @@ from PyQt6.QtWidgets import (
 )
 
 from . import color_favorites as F
-from . import coloring as C
+from .. import coloring as C
 from .widgets import format_human_number, parse_human_number
 
 log = logging.getLogger("scanner.gui")

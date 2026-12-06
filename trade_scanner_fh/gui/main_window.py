@@ -1571,7 +1571,7 @@ class MainWindow(QMainWindow):
         # Colour rules (v8.0.0) — the session's working set, saved with a
         # preset as `color_rules`. The table holds its own copy
         # (`set_color_rules`); this one is what save / the editor read.
-        from . import coloring as _coloring
+        from .. import coloring as _coloring
         self._color_rules: list = _coloring.default_rules()
         self._color_rules_dialog = None
         # Composite score (v9.0.0, Phase 7) — saved with a preset as
@@ -7717,7 +7717,7 @@ class MainWindow(QMainWindow):
             a_undo.triggered.connect(self._on_hide_undo_requested)
 
     # ── Colour rules (v8.0.0) ─────────────────────────────────────
-    # The engine is gui/coloring.py, the editor gui/color_rules_dialog.py.
+    # The engine is coloring.py (top level since 9.3.0), the editor gui/color_rules_dialog.py.
     # The session's rules live in `_color_rules`; the table paints from its
     # own copy, pushed here whenever they change.
 
@@ -7782,7 +7782,7 @@ class MainWindow(QMainWindow):
     def _preview_color_rules(self, rules) -> dict:
         """Evaluate `rules` against the period on screen, for the editor's
         per-rule status ("34 rows", "needs RVOL")."""
-        from . import coloring
+        from .. import coloring
         report: dict = {}
         label = self._active_period
         raw = self._period_results.get(label) if label else None
@@ -7826,7 +7826,7 @@ class MainWindow(QMainWindow):
             dlg.deleteLater()
 
     def _color_rules_json(self) -> dict:
-        from . import coloring
+        from .. import coloring
         return coloring.rules_to_json(self._color_rules)
 
     def _apply_color_rules(self, rules, *, rerender: bool = True):
@@ -8976,7 +8976,7 @@ class MainWindow(QMainWindow):
         # rule. A preset saved before rules existed gets the DEFAULT rules —
         # which are exactly the three schemes every older preset was shown
         # with, so it looks the same as it always did.
-        from . import coloring as _coloring
+        from .. import coloring as _coloring
         incoming = data.get("color_rules")
         rules = (_coloring.rules_from_json(incoming) if incoming is not None
                  else _coloring.default_rules())
