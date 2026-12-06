@@ -99,7 +99,8 @@ does not fail the run.
     "end": "latest",
     "custom_range": false,
     "sequenced": null,
-    "omit_earlier_period_hits": false
+    "omit_earlier_period_hits": false,
+    "lookback_days": null
   },
   "universe": {
     "include_etf": false,
@@ -113,7 +114,8 @@ does not fail the run.
   "score": {"enabled": true, "method": "rank_avg", "keep_top_n": 30,
             "factors": [{"column": "hv_pct", "direction": "lower"}]},
   "refresh": {"revisions": "none", "over_cap": "cap"},
-  "output": {"path": "results.csv", "format": "csv", "headers": "keys"}
+  "output": {"path": "results.csv", "format": "csv", "headers": "keys"},
+  "color_rules": null
 }
 ```
 
@@ -129,6 +131,7 @@ Only `spec_version` is required.
 | `custom_range` | bool | `false` | Adds a *Start → End* period after the timeframes. |
 | `sequenced` | object or `null` | `null` | `{"start", "end", "n", "unit"}` — a Sequenced Run: chunks of `n` `days`/`weeks`/`months` walking back from `end`. Replaces timeframes and the custom range; cannot run with a Consecutive Beats filter on (the app locks it too). |
 | `omit_earlier_period_hits` | bool | `false` | A ticker that passes an earlier period is not scanned in later ones. |
+| `lookback_days` | int `1`..`1825` or `null` | `null` | **9.3.0.** One more window: the N calendar days ending at End, counted as the timeframes are (`30` = exactly `1M`), labelled `ND` (`45D`) and run after the timeframes. Cannot be combined with `custom_range` or `sequenced`; replaces a base preset's Custom range. Mainly for a backtest variant, whose window then moves with each as-of date. In the app (no N-day box) it becomes the Custom range of the same dates. |
 
 ### universe
 
@@ -218,7 +221,12 @@ formula are prefixed with `'`, as in the app's exports.
 The **report** holds the resolved settings (as a spec that reproduces the
 run), each period's dates, funnel stages and counts, notes and errors, the
 newest OHLCV date, the store's location, the elapsed time, and which live
-families use current (not point-in-time) values.
+families are not point-in-time (current values, or since 9.3.0 the hindsight
+Days Until ER families).
+
+A scan run from the app's **Command tab** with `--out` writes the same report
+(since 9.3.0; built by the same function, with `started` = when the scan
+began), plus `name` and `source`.
 
 Since 9.1.0 each period also lists its tickers in result order (`symbols`)
 and the ones that are `new`: tickers the previous run that wrote the **same
@@ -227,6 +235,35 @@ nothing to compare with (a first run, a report from before 9.1.0, or no
 output path), so a first run never reads as "everything is new". Keep the
 output path fixed between runs (a scheduled job does) and `new` is the change
 since last time.
+
+### color_rules
+
+**9.3.0.** The colour rules, in exactly the form a preset file stores them
+under `"color_rules"`: a list of rules, `{"version": 2, "rules": [...]}`, or
+`"default"` (the built-in rules). A spec's rules **replace** the base
+preset's; `null` or no key keeps the base preset's (the built-in rules
+without a base); `[]` turns colouring off. The easiest way to write rules is
+to build them in **Color Rules…**, save a preset, and copy its
+`"color_rules"`. `describe` lists the format under `sections.color_rules`
+(every rule and condition key, the operators per condition kind, the colour
+modes) with the built-in rules as an example.
+
+| Rule key | Values |
+|---|---|
+| `name`, `id` | text (`id` optional: a rule without one gets `spec_rule_1`, `spec_rule_2`, …) |
+| `enabled` | bool (default `true`) |
+| `scope` | `row`, or `quarter` (tested per quarter; `{k}` in a column key = the quarter number) |
+| `match` | `all` / `any` of the conditions |
+| `conditions` | list of `{"kind", "column", "op", "value", "value2", "other", "days"}`; `kind` is `value`, `filter`, `date`, `quarter` or `earnings_match` |
+| `target` | `row`, `columns` (with `target_columns`) or `matched` |
+| `style` | `{"text": colour, "background": colour, "bold": bool}`; a colour is `{"mode": "none"|"fixed"|"random", "color": "#rrggbb", "palette": [...]}` |
+| `skip_blank`, `expand_units` | bool |
+
+Rules are ranked: the first is the strongest, separately for text colour,
+background and bold. They colour the window when the spec is applied there,
+the cells of an **XLSX** result, and `--styled` files (which keep them, so
+the Runs tab reopens the run with them). CSV, parquet and JSON have no
+colours. Colour rules never change which tickers pass.
 
 ## In the app
 
@@ -239,7 +276,8 @@ the table and you export as usual.
 
 **Scans → Save Run Spec…** writes the window's current settings as a spec:
 the window, universe, earnings, score and refresh sections in full, and only
-the filter families that differ from their defaults.
+the filter families that differ from their defaults. Since 9.3.0 it also
+writes the window's colour rules when they are not the built-in ones.
 
 ## From Python
 

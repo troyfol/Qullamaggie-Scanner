@@ -29,6 +29,22 @@ features at a live order-entry platform.
 
 ## Highlights
 
+- **New in v9.3.0** — see the
+  [changelog](#v930--colour-rules-in-specs-custom-backtest-lookbacks-point-in-time-fixes-2026-12):
+  - **Colour rules in run specs.** A spec's `color_rules` replaces the base
+    preset's rules (the same rules a preset file stores, so you can copy them
+    from one made in the Color Rules dialog). The command line's Excel
+    results are now coloured as the app's Excel export is.
+  - **Saved runs reopen with their own colours**, whatever the window's
+    rules are by then.
+  - **Custom backtest lookbacks:** `window.lookback_days: N` gives a variant
+    an N-day window that moves with each test date (sweepable).
+  - **Point-in-time fixes:** a report filed **after the close** on a past End
+    is no longer counted at that day's close (backtests and backdated scans;
+    a live scan still sees tonight's reporters), and **Days Until ER** is now
+    flagged as hindsight on a backdated scan.
+  - A scan from the **Command tab** writes the command line's full report
+    (the funnel included).
 - **New in v9.2.0** — see the
   [changelog](#v920--the-command-tab-saved-runs-and-the-runs-tab-2026-12):
   - **A Command tab** beside the Log: type the command-line commands inside
@@ -691,6 +707,14 @@ to rank. The price and dollar-volume floors are the app's defaults. The strict
 preset is deliberately narrow: on that date it returned no stocks at all (ATR
 Ratio ≤ 0.75 alone left 30 of the 2,562), so expect empty days.
 
+**The gate count swings with the earnings calendar.** The **Days Since ER ≥
+15** gate removes every stock that reported in the last two weeks, so in the
+middle of earnings season it cuts far more: on 2026-11-06 it took the liquid
+pool from 2,542 to 913, on 2026-12-04 only from 2,541 to 2,383. The same
+spec left 93 stocks after all the gates on the first date and 279 on the
+second. Neither number is wrong; compare counts only between dates at the
+same point of the season.
+
 **How the ranked preset backtested.** The ranked preset was run weekly from
 January 2024 to August 2026 (136 dates, 30 picks each; 1,673 picks counted
 after a 20-session cooldown) and compared with every liquid stock on the same
@@ -741,7 +765,7 @@ kept between sessions; Tab completes commands, options and preset names;
 
 | You type | What happens |
 |---|---|
-| `scan --preset "breakout 1d-6m"` or `scan --spec FILE` (a lookup too) | Runs **in the window**, through the same path as `Scans → Run From Spec…`: the filter pane, dates and results show exactly what ran, Chg and the scan history update, and the run is saved for the Runs tab. `--out` writes the same results file and report the command line would; `--styled`, `--toast` and `--label` work too. A spec that writes estimate revisions still needs `--allow-writes`. |
+| `scan --preset "breakout 1d-6m"` or `scan --spec FILE` (a lookup too) | Runs **in the window**, through the same path as `Scans → Run From Spec…`: the filter pane, dates and results show exactly what ran, Chg and the scan history update, and the run is saved for the Runs tab. `--out` writes the same results file and report the command line would (**9.3.0:** the full report: each period's funnel, notes, timings, store counts, the lookup section, with `started` = when the scan began; plus `name` and `source`); `--styled`, `--toast` and `--label` work too. A spec that writes estimate revisions still needs `--allow-writes`. |
 | `validate --spec FILE` | Checks the spec and shows the periods it would scan. The window does not change. |
 | `backtest …`, `describe …`, `schedule …` | Run as a separate command-line process; their progress streams into the tab, so a two-hour backtest never freezes the window. **Stop** ends it. |
 | `presets`, `history`, `clear`, `version`, `help` | The tab's own. |
@@ -755,7 +779,8 @@ saved.
 
 - **What it keeps:** every column of every period, including the hidden ones
   behind red-on-fail cells, match colours and Chg, plus the settings it ran
-  with. It is a `.tsfh.parquet` file (any parquet reader opens it).
+  with, its run report and (**9.3.0**) the colour rules it was painted with.
+  It is a `.tsfh.parquet` file (any parquet reader opens it).
 - **Retention:** the newest **300 runs or 5 GB**, whichever comes first.
   Runs marked **☆ Keep** in the Runs tab are never removed.
 - `Settings → Save Every App Run (Runs Tab)` switches saving off.
@@ -768,6 +793,12 @@ Opening a saved run shows it in the normal **Results** tab with a banner:
 *Viewing a saved run: … · Load its settings · Back to live results*. The
 filter pane is not touched until you click **Load its settings**; **Back to
 live results** restores what was on screen. A new scan replaces the view.
+
+**9.3.0:** a saved run is painted with **its own colour rules**, whatever the
+window's rules are now; the window's rules are not changed by viewing, and
+come back with *Back to live results* or a new scan. *Load its settings*
+loads the run's colour rules too. A run saved before 9.3.0 has no rules of
+its own and shows with the window's.
 
 ### The Runs tab
 
@@ -876,6 +907,35 @@ and flag, drop nothing). Set `universe.tickers` and the spec becomes a
 and `keep_top_n`. The two presets shipped with v9.0.0 are also in
 [docs/examples/](docs/examples/) as specs.
 
+**9.3.0 — colour rules.** A top-level `color_rules` **replaces** the base
+preset's colour rules (leave it out to keep them; `"default"` = the built-in
+rules; `[]` = no colouring). It takes exactly what a preset file stores under
+`"color_rules"` — a list of rules, or `{"version": 2, "rules": [...]}` — so
+the easy way to write one is to build the rules in the Color Rules dialog,
+save a preset, and copy them out of `presets\<name>.json`. Rules are checked
+strictly (unknown keys, choices, colours like `"#4a90d9"`); `describe` lists
+the format under `sections.color_rules`, with the built-in rules as an
+example. They colour the window (when the spec is applied there), the cells
+of an **XLSX** result (CSV / parquet / JSON have no colours) and `--styled`
+files. A rule without an `id` gets a stable one (`spec_rule_1`, …).
+
+```json
+"color_rules": [
+  {"name": "Big gainers", "scope": "row",
+   "conditions": [{"kind": "value", "column": "pct_gain", "op": ">=", "value": 30}],
+   "target": "columns", "target_columns": ["symbol", "pct_gain"],
+   "style": {"background": {"mode": "fixed", "color": "#1d3f5c"}, "bold": true}}
+]
+```
+
+**9.3.0 — custom lookbacks.** `window.lookback_days: N` (1..1825) adds a
+window of the **N calendar days ending at End**, counted exactly as the
+timeframe buttons are (1M = 30 days) and labelled `ND` (`45D`). It cannot be
+combined with `custom_range` or `sequenced`. Its main use is a backtest
+variant whose window moves with each test date (see
+[Backtesting](#backtesting-v900)); in the window, which has no N-day button,
+applying such a spec ticks the Custom range with the same dates.
+
 **Specs are strict.** An unknown key, a value out of range or a setting the
 family does not have is an error that names the key, lists what is valid with
 its type, range and default, and suggests the nearest spelling:
@@ -896,7 +956,7 @@ mode (off|filter|display); lookback (whole number 2..504, default 20); …
 | `resolved` | The settings that ran, as a spec: re-running it reproduces the scan |
 | `periods` | Per period: its dates, row count, **the funnel** (each stage with the rows before and after it), notes, errors, elapsed time. **9.1.0:** `symbols` (the tickers, in result order) and `new` (the ones the previous run that wrote the same report file did not have; `null` on a first run) |
 | `warnings`, `notes`, `errors` | What the resolver or the scan reported |
-| `non_point_in_time` | Live families whose values are today's, not as of the scan's End (finviz attributes, sector / industry) |
+| `non_point_in_time` | Live families whose values are not as of the scan's End: today's values (finviz attributes, sector / industry) and, **since 9.3.0**, the hindsight families Days Until ER / Days Until ER (Max), which read the report that actually came next. `describe` says why for each family (`point_in_time_note`) |
 | `lookup` | For a lookup: per ticker and period, passed, failed (on which stage), or not cached |
 
 The funnel is the most useful part for iterating: it says exactly which gate
@@ -1162,9 +1222,24 @@ range of dates (weekly by default), compared on:
   day's base;
 - a **placebo** (random score) and quintiles by Rank for ranked screens.
 
+**Each variant has exactly one window**: one timeframe (`1D` … `6M`) or,
+since **9.3.0**, `window.lookback_days: N` with no timeframe — a window of the
+N calendar days ending at each as-of date (`30` = exactly `1M`), so you can
+test a 45-day or a 10-day screen. A sweep can vary it:
+`"sweep": {"window.lookback_days": [20, 30, 45, 60]}`.
+
 A repeat signal within the cooldown (20 sessions) counts once. Scans are
 cached per variant and date (keyed by the spec, the store's fingerprint and
-the scan code), so a stopped study resumes and a re-run is fast.
+the scan code), so a stopped study resumes and a re-run is fast. Colour rules
+are not part of the key: they never change a scan.
+
+**What is known on a date (9.3.0).** A scan as of a past date reads only what
+was public at that day's **close**: a report filed that day **before the
+open** counts, one filed **after the close** (or at an unknown time) counts
+from the next session. Before 9.3.0 every report dated on the as-of date
+counted, so a daily-cadence earnings screen could "buy" at the close before
+the reaction it was picked for. A live scan (End = the newest bar) still reads
+every report the store holds.
 
 **The Scorecard** (first sheet of `summary.xlsx`, and in `summary.md`) tests
 each variant against its base on your declared **primary metrics** (default:
@@ -1194,7 +1269,8 @@ settings, up to 50 variants, all counted by the correction).
 sizing; prices are split-adjusted (a price gate on an old date sees today's
 adjusted price); only stocks in today's universe (survivorship); estimate
 revisions start in July 2023; families that are not point-in-time (finviz
-attributes, sector / industry) are refused unless `allow_non_pit` is set.
+attributes, sector / industry, and Days Until ER, which reads the report that
+actually came next) are refused unless `allow_non_pit` is set.
 
 ---
 
@@ -2245,6 +2321,45 @@ instead of 452.
 
 **Tests:** [`test_audit_fixes_2026_09_07.py`](trade_scanner_fh/tests/test_audit_fixes_2026_09_07.py).
 
+### Reports filed on the End date (9.3.0)
+
+Clamping on the date alone (`report_date <= end_ts`) counted a report filed
+**after the close** on the End date as known at that day's close. On a
+backdated scan, and on every backtest date, that read the quarter's actual,
+surprise, beat streak, SUE, YoY and Days Since ER = 0 before they were
+public, and a backtest then entered at the pre-announcement close (about half
+of US reports come after the close, so a daily-cadence earnings screen was
+badly affected).
+
+Since 9.3.0, **when the store has a bar after End** (End is in the past), a
+report dated End counts only when its `report_time` is **Open** (before the
+open). **Close, Market and Unknown** count from the next session; it then
+becomes the *next* report (Days Until ER 0). The calendar file has no times,
+so a calendar date on End borrows the time of the history rows of that date
+and counts as Unknown without one. One helper decides it
+(`scanner.known_mask`), used by the earnings block (current quarter, beats,
+Q-X blocks, every quarter-series filter and earnings metric), Days Since /
+Until ER and the earnings reaction (whose maths already started an
+after-close report's reaction the next session).
+
+**A live scan is unchanged:** when End is the newest bar there is no next
+session yet, and every stored report counts, so an evening scan (or the next
+morning's, before that day's bar exists) still sees tonight's after-close
+reporters. That was the owner's choice: the rule exists to stop look-ahead,
+not to hide news you already have.
+
+### Days Until ER is hindsight on a backdated scan (9.3.0)
+
+"Days until the next report" takes the report that **actually** came next,
+which may not have been announced at a past End. The backtest always refused
+it without `allow_non_pit`; since 9.3.0 the registry flags both Days Until
+families (`hindsight`), so `describe` calls them not point-in-time (with a
+`point_in_time_note`), a backdated scan's report lists them under
+`non_point_in_time`, and their rows' tooltips say so.
+
+**Tests:** [`test_v93_after_close.py`](trade_scanner_fh/tests/test_v93_after_close.py),
+[`test_v93_pit.py`](trade_scanner_fh/tests/test_v93_pit.py).
+
 ---
 
 ## View-only filters (post-scan)
@@ -2786,8 +2901,9 @@ themselves stay per preset). In **Color Rules…**:
 
 Stored in `scanner_data/color_rule_favorites.json`, so exe rebuilds keep it.
 
-Implementation: `gui/coloring.py` (pure evaluation — no Qt objects — shared
-by the table and the exporter; `unmet_requirements` is the favorites'
+Implementation: `coloring.py` (`gui/coloring.py` before 9.3.0; pure
+evaluation — no Qt objects — shared by the table, the exporter and since
+9.3.0 the command line's XLSX; `unmet_requirements` is the favorites'
 availability check), `gui/color_rules_dialog.py` (editor, favorites menu,
 `ManageFavoritesDialog`), `gui/color_favorites.py` (the favorites store),
 `ResultsTable.set_color_rules`, `MainWindow._apply_color_rules`.
@@ -4744,6 +4860,8 @@ sector / industry.
 | `runfile.py` (9.2.0) | In-app run files (`.tsfh.parquet`): every column of every period, hidden ones JSON-encoded with type tags, the report and settings in the parquet metadata |
 | `runs_index.py` (9.2.0) | What the Runs tab lists: discovery, grouping a run's files, ticker search, the default folders |
 | `notify.py` (9.1.0) | Windows toasts without Qt (`Shell_NotifyIconW` through ctypes, the call Qt's tray icon makes) and the toast texts for scan / backtest / failure |
+| `coloring.py` (moved in 9.3.0) | The colour rule engine (was `gui/coloring.py`, which stays as an alias of it): model, JSON, `default_rules()`, evaluation, and since 9.3.0 a spec's `color_rules` (`validate_spec_rules`, `spec_rules_payload`, `rules_schema`) and `paint_sheet` (cell colours on an openpyxl sheet, shared by the window's Excel export and the command line's XLSX). Qt-free, so the command line uses it |
+| `anchors.py` (9.3.0) | Match-colour anchoring (moved out of `gui/widgets.py`, which re-exports it): every cell's anchor date and which cells anchor on an earnings report |
 
 **Earnings**
 
@@ -4784,7 +4902,7 @@ sector / industry.
 
 | Module | Role |
 |---|---|
-| `gui/coloring.py` | Colour rule engine: model, JSON, `default_rules()`, vectorised evaluation, per-channel precedence |
+| `gui/coloring.py` | Colour rule engine: model, JSON, `default_rules()`, vectorised evaluation, per-channel precedence (**9.3.0:** moved to the top-level `coloring.py`; this name is an alias) |
 | `gui/color_rules_dialog.py` | The Color Rules editor (non-modal; Apply repaints live), the ★ Favorites menu and `ManageFavoritesDialog` |
 | `gui/color_favorites.py` | **v8.0.1.** Colour-rule favorites store — named single-rule copies shared by every preset, in `scanner_data/color_rule_favorites.json` |
 | `gui/flow_layout.py` | **v8.0.1.** `FlowLayout` (a row that wraps instead of forcing its parent's width; minimum = widest single item, height-for-width) and `WrappingBar` (the top control bar, search row and ribbon: wrapping, with groups so a label stays with its control) |
@@ -4812,6 +4930,50 @@ therefore refreshes that ticker's attributes at no extra cost, independently
 of whether the sweep ever runs.
 
 ## Changelog
+
+### v9.3.0 — colour rules in specs, custom backtest lookbacks, point-in-time fixes (2026-12)
+
+- **Colour rules in run specs.** A top-level `color_rules` (a list of rules,
+  `{"version": 2, "rules": [...]}`, or `"default"`) **replaces** the base
+  preset's colour rules; left out, the base preset's rules (or the built-in
+  ones) apply. The format is exactly what a preset file stores, so rules made
+  in the Color Rules dialog can be copied into a spec. Checked strictly;
+  `describe` lists the format and the built-in rules. Applying a spec sets the
+  window's rules, and *Save Run Spec* includes the window's rules when they
+  are not the built-in ones. The command line's **XLSX** results are now
+  coloured by the run's rules (as the app's Excel export is); CSV, parquet and
+  JSON are unchanged. Colour rules never change a scan and are not part of the
+  backtest cache key.
+- **Saved runs keep their colours.** Run files (the app's saved runs,
+  Command-tab outputs, `--styled`) store the colour rules they were painted
+  with, and the saved-run view paints with them without changing the
+  window's rules. Files from 9.2.0 show with the window's rules, as before.
+- **Custom lookbacks.** `window.lookback_days: N` (1..1825) is a window of the
+  N calendar days ending at End, counted as the timeframe buttons are (30 =
+  1M), labelled `ND`. A backtest variant may use it instead of a timeframe;
+  its window moves with each as-of date, and a sweep can vary it.
+- **Fixed: a report filed after the close on a past End counted as known at
+  that day's close** (look-ahead in backtests and backdated scans). When the
+  store has a bar after End, a report dated End now counts only when filed
+  before the open; Close / Market / Unknown count from the next session. A
+  live scan still reads every stored report. Backdated results can move: in
+  the golden-master check every change was a ticker with an after-close report
+  dated on the scan's End.
+- **Fixed: Days Until ER / Days Until ER (Max) were labelled point-in-time.**
+  They are hindsight on a backdated scan (the report that actually came next);
+  `describe`, the scan report's `non_point_in_time` and the row tooltips now
+  say so (`describe` adds `point_in_time_note` to every family). The backtest
+  already refused them without `allow_non_pit`.
+- **Fixed: the Command tab's `scan --out` wrote a cut-down report** (no
+  funnel, notes, warnings, timings, store counts or lookup section, and
+  `started` was the time the file was written). Runs made in the window now
+  write the command line's report, built by the same function, with
+  `started` recorded when the scan begins, plus `name` and `source`; saved
+  app runs carry the same report, so the Runs tab shows their funnel.
+- Under the hood: the colour engine moved from `gui/coloring.py` to the
+  top-level `coloring.py` (the old name is an alias), and the match-colour
+  anchor helpers from `gui/widgets.py` to the Qt-free `anchors.py`, so the
+  command line can colour results.
 
 ### v9.2.0 — the Command tab, saved runs and the Runs tab (2026-12)
 

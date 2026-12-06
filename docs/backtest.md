@@ -90,8 +90,11 @@ its key and the valid choices, like the run spec's validator.
 ### What a variant spec may hold
 
 A variant's spec must give **exactly one window**: `window.timeframes` with
-one of `1D 1W 1M 3M 6M`, and no custom range. The window ends at each as-of
-date.
+one of `1D 1W 1M 3M 6M`, **or** (since 9.3.0) `window.lookback_days: N` with
+no timeframe (`"timeframes": []`), and no custom range. The window ends at
+each as-of date; a lookback is the N calendar days before it, counted as the
+timeframes are (`30` scans exactly what `1M` does), so a 10-day or 45-day
+screen moves with each date. The variant's window column shows `45D`.
 
 The harness refuses, with the reason:
 
@@ -100,7 +103,11 @@ The harness refuses, with the reason:
 - `universe.ipo_max_days`, because listing age counts today's bars, not the
   bars at each date;
 - `refresh.revisions = "passers"`, because a backtest never writes the store;
-- a non-point-in-time family, unless `allow_non_pit` is set.
+- a non-point-in-time family, unless `allow_non_pit` is set: the snapshot
+  families (finviz attributes, sector / industry) and the hindsight families
+  Days Until ER / Days Until ER (Max), which read the report that actually
+  came next. `describe` flags all of them (`point_in_time: false`, with a
+  `point_in_time_note` since 9.3.0).
 
 A spec starts from the app's defaults, which switch on the breakout set (the
 two SMAs, Trend Intensity, Distance from High, % Gain and ADR%) and the
@@ -131,7 +138,9 @@ A variant's `sweep` turns it into one variant per combination of values:
 
 This makes six variants, `A[15,0.6]` to `A[35,0.75]`. Each path is a setting
 inside the spec (`window`, `universe`, `earnings`, `indicators`, `score` or
-`refresh`), and every combination is checked like any spec. A config may
+`refresh`), and every combination is checked like any spec. Since 9.3.0 a
+sweep can vary the window's length: `"window.lookback_days": [20, 30, 45, 60]`
+(the spec gives `"timeframes": []`). A config may
 expand to at most 50 variants: each one is a full set of scans. A swept
 variant cannot be another variant's baseline. Every swept variant is counted
 by the Scorecard's corrections, which is the point: trying many thresholds
@@ -274,3 +283,10 @@ changed store never reuses an old scan.
   dollar volume) see today's adjustment basis.
 - Signals are taken at the as-of date's close. There are no costs, slippage
   or position sizing.
+- **What is known at that close (9.3.0):** a report dated the as-of date
+  counts only when it was filed **before the open**; one filed after the
+  close (or at an unknown time) counts from the next session. Before 9.3.0
+  every report dated the as-of date counted, so a daily earnings-event screen
+  entered before the reaction it was picked for; results from older runs of
+  such a screen are too good. (A live scan, whose End is the newest bar, still
+  reads every stored report.)

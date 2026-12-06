@@ -133,6 +133,11 @@ LIMITS = (
     "dollar volume) see today's adjustment basis, not the price that traded.",
     "Signals are taken at the as-of date's close; no costs, slippage or "
     "position sizing.",
+    # 9.3.0 (BUG-9.2.0-04).
+    "A report dated the as-of date counts only when filed before the open; one "
+    "filed after the close (or at an unknown time) counts from the next "
+    "session. Runs made before 9.3.0 counted it, which flattered daily "
+    "earnings-event screens.",
 )
 
 
