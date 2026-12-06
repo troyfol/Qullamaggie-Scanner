@@ -8,6 +8,12 @@ screen. The filter pane is NOT touched: "Load its settings" applies the run's
 settings on request, and "Back to live results" restores what was there.
 
 A new scan or lookup always ends the view (its results replace it).
+
+9.3.0: a run file keeps the colour rules it was coloured with (meta
+`color_rules`); the view paints with THOSE, whatever the window's rules are
+now, and "Back to live results" (or a new run) puts the window's own rules
+back. A run file written before 9.3.0 has none and shows with the window's.
+"Load its settings" loads its rules too.
 """
 from __future__ import annotations
 
@@ -75,6 +81,7 @@ class RunView:
             self._live = (dict(win._period_results), list(win._period_order),
                           win._active_period, getattr(win, "_results_lookup", False))
         self.run = run
+        self._paint_with(self.saved_rules(run))
         self._show(run.frames, run.period_order, run.kind == "lookup")
         meta = run.meta
         when = (meta.get("created") or "").replace("T", " ")[:16]
@@ -92,6 +99,26 @@ class RunView:
         win.log_panel.write_line(f"Viewing saved run {Path(path).name} (filters unchanged; "
                                  "'Load its settings' applies them).")
         return True
+
+    @staticmethod
+    def saved_rules(run) -> Optional[list]:
+        """The colour rules `run` was coloured with, or None (pre-9.3.0)."""
+        payload = (run.meta or {}).get("color_rules") if run is not None else None
+        if payload is None:
+            return None
+        from .. import coloring
+        return coloring.rules_from_json(payload)
+
+    def _paint_with(self, rules: Optional[list]) -> None:
+        """Make the table paint with `rules` (None: the window's own). The
+        window's rules (`_color_rules`, what the Color Rules dialog edits and
+        presets save) are never changed by viewing."""
+        win = self.win
+        try:
+            win.results_table.set_color_rules(
+                rules if rules is not None else list(win._color_rules))
+        except (AttributeError, RuntimeError) as exc:
+            log.debug("saved run: colour rules not pushed: %s", exc)
 
     def _show(self, frames: dict, order: list, lookup: bool) -> None:
         win = self.win
@@ -113,16 +140,26 @@ class RunView:
             return
         from . import run_spec_actions
         if run_spec_actions.apply_spec(win, resolved, name=self.run.meta.get("name") or "run"):
+            # 9.3.0: and the rules it was coloured with (the resolved spec
+            # leaves out rules equal to the built-in ones).
+            rules = self.saved_rules(self.run)
+            if rules is not None:
+                win._apply_color_rules(rules, rerender=False)
             win.log_panel.write_line("Loaded the saved run's settings into the filter pane.")
 
     def back_to_live(self) -> None:
         live, self._live, self.run = self._live, None, None
         self.banner.hide()
+        self._paint_with(None)
         if live is not None:
             frames, order, active, lookup = live
             self._show(frames, order, lookup)
 
     def end(self) -> None:
-        """A new run replaced the view: forget it (no restore)."""
+        """A new run replaced the view: forget it (no restore of its results;
+        the window's own colour rules paint the new run)."""
+        was_viewing = self.run is not None
         self.run, self._live = None, None
         self.banner.hide()
+        if was_viewing:
+            self._paint_with(None)
