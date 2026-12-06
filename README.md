@@ -4956,9 +4956,12 @@ of whether the sweep ever runs.
   that day's close** (look-ahead in backtests and backdated scans). When the
   store has a bar after End, a report dated End now counts only when filed
   before the open; Close / Market / Unknown count from the next session. A
-  live scan still reads every stored report. Backdated results can move: in
-  the golden-master check every change was a ticker with an after-close report
-  dated on the scan's End.
+  live scan still reads every stored report. Backdated results can move.
+  Compared with 9.2.0 on a frozen copy of the data (16 scans, live and three
+  backdated Ends), every live scan was identical; every backdated change was a
+  stock with a report dated on that End and not filed before the open (76 by
+  their history rows, 12 by a calendar date with no time), plus the scores,
+  not the picks, of one ranked scan that ranks stocks against them.
 - **Fixed: Days Until ER / Days Until ER (Max) were labelled point-in-time.**
   They are hindsight on a backdated scan (the report that actually came next);
   `describe`, the scan report's `non_point_in_time` and the row tooltips now
