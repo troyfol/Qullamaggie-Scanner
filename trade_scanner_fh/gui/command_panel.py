@@ -300,9 +300,13 @@ class CommandPanel(QWidget):
             if applied is None:
                 return self.echo("The spec could not be applied (see the Log tab).", "err")
             st = applied.settings
+            # 9.3.0 (BUG-9.2.0-01): the resolved spec and spec file go into the
+            # window's run record (`MainWindow._begin_run_meta`), so --out
+            # writes the command line's full report.
             self._window_run = {"name": label, "out_cfg": out_cfg, "styled": args.styled,
                                 "toast": args.toast, "lookup": bool(applied.lookup),
-                                "t0": time.time()}
+                                "t0": time.time(), "resolved": applied,
+                                "spec_path": spec_path}
             win.__dict__["_run_origin"] = ("command", label)
             self._set_busy(True)
             if applied.lookup:
@@ -359,7 +363,8 @@ class CommandPanel(QWidget):
         from .. import runfile, runspec
         from . import app_runs
         win, cfg = self.win, job["out_cfg"]
-        report = app_runs.window_report(win, lookup=job["lookup"], name=job["name"])
+        report = app_runs.window_report(win, lookup=job["lookup"], name=job["name"],
+                                        source="command")
         if cfg["report"] is not None:
             runspec.mark_new(report, runspec.previous_symbols(cfg["report"]))
         out = types.SimpleNamespace(

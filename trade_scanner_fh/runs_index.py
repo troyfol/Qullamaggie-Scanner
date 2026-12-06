@@ -176,7 +176,8 @@ def discover(folders, *, depth: int = 1, limit: int = MAX_ENTRIES) -> list:
                 claimed.add(str(res))
             entries.append(Entry(path=res or p, kind="results" if res else "report",
                                  name=stem, when=_mtime(res or p), folder=folder,
-                                 source="cli" if rep.get("spec_file") is not None else "",
+                                 source=rep.get("source") or (
+                                     "cli" if rep.get("spec_file") is not None else ""),
                                  rows=_rows_from_report(rep), symbols=_symbols_from_report(rep),
                                  report=p))
         # 4. everything else

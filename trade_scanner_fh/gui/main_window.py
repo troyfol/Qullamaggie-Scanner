@@ -18,6 +18,7 @@ import json
 import logging
 import logging.handlers
 import sys
+import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -1090,7 +1091,7 @@ class MainWindow(QMainWindow):
         self.act_save_app_runs.setChecked(_app_runs.enabled(self))
         self.act_save_app_runs.setToolTip(
             "Keep each scan or lookup run in the app as a file the Runs tab reopens "
-            "exactly as it looked (app_runs\ beside scanner_data\; the newest "
+            "exactly as it looked (app_runs\\ beside scanner_data\\; the newest "
             f"{_app_runs.APP_RUNS_MAX_RUNS} runs or "
             f"{_app_runs.APP_RUNS_MAX_BYTES // 1024 ** 3} GB, ☆ Keep runs excepted).")
         self.act_save_app_runs.toggled.connect(
@@ -6306,8 +6307,11 @@ class MainWindow(QMainWindow):
         self.summary_label.setText("")
         self.status.showMessage("Scanning...")
         omit_intra = self.chk_omit_intra_run.isChecked()
+        self._begin_run_meta(labeled_tfs, filtered, omit_intra=omit_intra)
 
         def _full_scan(_notes=()):
+            self._run_meta["notes"].extend(n for n in _notes
+                                           if n not in self._run_meta["notes"])
             self.status.showMessage("Scanning...")
             self._worker = self._start_worker(
                 ScanWorker(
@@ -6574,6 +6578,8 @@ class MainWindow(QMainWindow):
             "requested": requested, "display_only": display_only,
             "notes": notes, "intra_run_omit": omit_intra,
         }
+        self._begin_run_meta(labeled_tfs, symbols, omit_intra=omit_intra, notes=notes,
+                             lookup={"requested": requested, "display_only": display_only})
         mode = "all filters display-only" if display_only else "filters as set"
         tf_desc = ", ".join(label for label, _s, _e in labeled_tfs)
         self.log_panel.write_line(
@@ -6590,6 +6596,8 @@ class MainWindow(QMainWindow):
         self.status.showMessage("Looking up...")
 
         def _go(_notes=()):
+            self._run_meta["notes"].extend(n for n in _notes
+                                           if n not in self._run_meta["notes"])
             self.status.showMessage("Looking up...")
             self._worker = self._start_worker(
                 ScanWorker(symbols, params_list, sequenced=sequenced,
@@ -6759,6 +6767,9 @@ class MainWindow(QMainWindow):
             view.end()
         self._period_results = dict(getattr(result, "period_results", {}))
         self._period_order = list(getattr(result, "period_order", []))
+        # 9.3.0 (BUG-9.2.0-01): the run report (Command tab --out, saved app
+        # runs) is built from this result's per-period funnel / notes / errors.
+        self._last_scan_result = result
         # v9.0.0 (Phase 7): what the Score… dialog re-scores from — the
         # survivors before Keep top N cut them (only for periods it cut).
         self._period_pools = dict(getattr(result, "period_pools", {}) or {})
@@ -7038,6 +7049,29 @@ class MainWindow(QMainWindow):
             self.log_panel.write_line("That job's results are not where its record says.")
             return
         self._open_record_target(target)
+
+    def _begin_run_meta(self, labeled_tfs, symbols, *, omit_intra: bool,
+                        notes=(), lookup: Optional[dict] = None) -> None:
+        """9.3.0 (BUG-9.2.0-01): record, when a scan or lookup STARTS, what
+        its run report needs and the result does not carry: the real start
+        time, the windows scanned, the tickers scanned, Omit intra-run, the
+        lookup's typed tickers, notes. A run the Command tab started also
+        records its resolved spec and spec file (`runspec.build_report` gets
+        the same inputs as on the command line)."""
+        panel = self.__dict__.get("command_panel")
+        job = getattr(panel, "_window_run", None) if panel is not None else None
+        self._run_meta = {
+            "started": datetime.now().isoformat(timespec="seconds"),
+            "t0": time.time(),
+            "labeled_tfs": list(labeled_tfs),
+            "symbols": list(symbols),
+            "cached": len(getattr(self, "_symbols", None) or []),
+            "omit_intra": bool(omit_intra),
+            "notes": list(notes),
+            "lookup": lookup,
+            "resolved": job.get("resolved") if job else None,
+            "spec_path": job.get("spec_path") if job else None,
+        }
 
     def _save_app_run(self, *, lookup: bool) -> None:
         """9.2.0: save the finished run for the Runs tab (gui/app_runs.py).

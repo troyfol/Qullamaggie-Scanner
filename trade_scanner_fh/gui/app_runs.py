@@ -121,9 +121,62 @@ def prune(folder: Optional[Path] = None, *, max_runs: int = APP_RUNS_MAX_RUNS,
 
 # ── saving a window run ────────────────────────────────────────────────────
 
-def window_report(win, *, lookup: bool, name: str) -> dict:
-    """What the Runs tab needs to describe and re-apply a window run: the
-    settings as a spec, each period's rows / dates / tickers."""
+def window_report(win, *, lookup: bool, name: str, source: str = "window") -> dict:
+    """The run report for a run made in the window.
+
+    9.3.0 (BUG-9.2.0-01): the COMMAND LINE's report (`runspec.build_report`:
+    per-period funnel, notes, errors and timings; spec file, base preset,
+    warnings, store counts, the lookup section), built from the window's last
+    result and what the window recorded when the run started
+    (`MainWindow._begin_run_meta`: the real start time). Plus `name` and
+    `source` (window / command / scheduled). Falls back to the short 9.2.0
+    form only when there is no result to report on."""
+    rep = None
+    try:
+        rep = _full_report(win, lookup=lookup)
+    except Exception as exc:                             # noqa: BLE001
+        log.warning("run report: the full report could not be built (%s); "
+                    "writing the short one", exc)
+    if rep is None:
+        rep = _short_report(win, lookup=lookup)
+    rep["name"] = name
+    rep["source"] = source
+    return rep
+
+
+def _full_report(win, *, lookup: bool) -> Optional[dict]:
+    import dataclasses
+
+    from .. import runspec
+    from . import run_spec_actions
+    result = win.__dict__.get("_last_scan_result")
+    meta = win.__dict__.get("_run_meta")
+    if result is None or meta is None or not hasattr(result, "period_reports"):
+        return None
+    resolved = meta.get("resolved")
+    if resolved is None:                 # typed in the window / scheduled
+        resolved = runspec.resolve(run_spec_actions.spec_from_window(win),
+                                   latest=win._latest_data_date())
+    st = resolved.settings
+    lk = meta.get("lookup") if lookup else None
+    if lk is not None and st.tickers is None:
+        st = dataclasses.replace(st, tickers=[t for t, _c in lk["requested"]],
+                                 lookup_display_only=bool(lk["display_only"]))
+    # The windows the run actually scanned (recorded at its start).
+    resolved = dataclasses.replace(resolved, settings=st,
+                                   labeled_tfs=list(meta["labeled_tfs"]))
+    frames = {lbl: df for lbl, df in (getattr(win, "_period_results", {}) or {}).items()
+              if df is not None}
+    return runspec.build_report(
+        resolved, result, frames, symbols=meta["symbols"], cached_count=meta["cached"],
+        notes=meta["notes"], lookup_info=lk, omit_intra=meta["omit_intra"],
+        started=meta["started"], elapsed=time.time() - meta["t0"],
+        spec_path=meta.get("spec_path"), exit_code=runspec.EXIT_OK)
+
+
+def _short_report(win, *, lookup: bool) -> dict:
+    """The 9.2.0 form: settings as a spec, each period's rows / dates /
+    tickers. Only when there is no result (or the full report failed)."""
     from . import run_spec_actions
     from .. import __version__
     try:
@@ -151,9 +204,10 @@ def window_report(win, *, lookup: bool, name: str) -> dict:
         newest = newest.isoformat() if hasattr(newest, "isoformat") else None
     except Exception:                                    # noqa: BLE001
         newest = None
+    meta = win.__dict__.get("_run_meta") or {}
     return {"app": "trade_scanner_fh", "version": __version__, "ok": True,
-            "kind": "lookup" if lookup else "scan", "name": name,
-            "started": datetime.now().isoformat(timespec="seconds"),
+            "kind": "lookup" if lookup else "scan",
+            "started": meta.get("started") or datetime.now().isoformat(timespec="seconds"),
             "store": {"data_dir": str(config.DATA_DIR), "newest_ohlcv_date": newest},
             "resolved": resolved, "periods": periods}
 
@@ -177,7 +231,7 @@ def save_from_window(win, *, lookup: bool, source: str = "window",
             name = "scan"
         if name == "adhoc":
             name = "Ad-hoc lookup" if lookup else "Ad-hoc scan"
-    report = window_report(win, lookup=lookup, name=name)
+    report = window_report(win, lookup=lookup, name=name, source=source)
     path = run_path(name, source)
 
     def work():
