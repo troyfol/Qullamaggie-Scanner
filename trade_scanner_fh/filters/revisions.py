@@ -196,6 +196,12 @@ def compute_group(ctx) -> None:
     tr = rm.load(ctx.symbol)
     # Only a ticker with a history needs its split dates (one column read).
     split_days = rm.split_days(ctx.symbol) if tr is not None else None
+    # 9.4.0: EPS revisions read the history with forward-split basis flips
+    # undone and are guarded only by the other corporate actions (reverse
+    # splits, 3-for-2s, spin-offs). The forward P/E keeps the full guard.
+    basis = rm.split_basis(ctx.symbol) if tr is not None else None
+    tr_eps = rm.normalised(ctx.symbol, tr, basis) if basis is not None else tr
+    eps_guard = basis.guard_days if basis is not None else None
     end_day = rm.day(ctx.end_ts)
     row = ctx.row
     for spec in live:
@@ -219,11 +225,12 @@ def compute_group(ctx) -> None:
         else:
             typ, base = rs.TYPE_SALES, 0.0
         window = int(getattr(p, f"{key}_window"))
+        eps = side == "eps"
         r = rm.revision(
-            tr, typ, horizon == rm.HORIZON_FY, end_day, window, base=base,
+            tr_eps if eps else tr, typ, horizon == rm.HORIZON_FY, end_day, window, base=base,
             max_fetch_age=int(getattr(p, f"{key}_max_fetch_age")),
             max_record_age=int(getattr(p, f"{key}_max_record_age")),
-            per_share=(side == "eps"), split_days=split_days)
+            per_share=eps, split_days=eps_guard if eps else split_days)
         row[key] = r.pct
         row[f"{key}_up"] = r.up
         row[f"{key}_down"] = r.down

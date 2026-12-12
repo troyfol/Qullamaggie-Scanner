@@ -712,32 +712,39 @@ def _bars(start="2023-01-02", end="2026-11-06", seed=7, splits=()):
 def scan_store(fake_scan_cache):
     RM.clear_cache()
     data_engine.clear_ohlcv_cache()
-    for sym, splits in (("AAA", ()), ("BBB", ()), ("CCC", ()), ("SPL", (("2026-09-15", 2.0),))):
+    for sym, splits in (("AAA", ()), ("BBB", ()), ("CCC", ()), ("SPL", (("2026-09-15", 2.0),)),
+                        ("RVS", (("2026-09-15", 0.1),))):
         _bars(splits=splits).to_parquet(fake_scan_cache / "ohlcv" / f"{sym}.parquet")
     up = [_rec("2026FY", "E", "2026-08-01", 1, 2.0), _rec("2026FY", "E", "2026-11-03", 1, 2.2)]
     flat = [_rec("2026FY", "E", "2026-08-01", 1, 2.0), _rec("2026FY", "E", "2026-11-03", 1, 2.0)]
     RS.save("AAA", RS.normalize_page(up, fetched_at=FETCHED))
     RS.save("BBB", RS.normalize_page(flat, fetched_at=FETCHED))
     RS.save("SPL", RS.normalize_page(up, fetched_at=FETCHED))
+    RS.save("RVS", RS.normalize_page(up, fetched_at=FETCHED))
     data_engine.rebuild_split_artifacts()
     yield fake_scan_cache
     RM.clear_cache()
     data_engine.clear_ohlcv_cache()
 
 
-def test_the_funnel_keeps_the_revised_and_drops_flat_missing_and_split(scan_store):
-    res = S.run_scan(["AAA", "BBB", "CCC", "SPL"], _params("rev_eps_fy", display=False))
+def test_the_funnel_keeps_the_revised_and_drops_flat_missing_and_reverse_split(scan_store):
+    """9.4.0: a whole-number FORWARD split (SPL, 2-for-1) no longer blanks the
+    EPS revision — its basis flips are undone in the mean (none here, so the
+    +10% stands). A reverse split (RVS, 1-for-10) keeps the guard."""
+    syms = ["AAA", "BBB", "CCC", "SPL", "RVS"]
+    res = S.run_scan(syms, _params("rev_eps_fy", display=False))
     assert not res.errors, res.errors
-    assert list(res.results_df["symbol"]) == ["AAA"]
-    assert res.results_df["rev_eps_fy"].iloc[0] == pytest.approx(10.0)
-    disp = S.run_scan(["AAA", "BBB", "CCC", "SPL"], _params("rev_eps_fy"))
+    assert sorted(res.results_df["symbol"]) == ["AAA", "SPL"]
+    assert list(res.results_df["rev_eps_fy"]) == pytest.approx([10.0, 10.0])
+    disp = S.run_scan(syms, _params("rev_eps_fy"))
     d = disp.results_df.set_index("symbol")
     assert d.loc["BBB", "rev_eps_fy"] == 0.0
     assert d.loc["BBB", "_display_only_fails"] == {"rev_eps_fy": True}
-    assert np.isnan(d.loc["CCC", "rev_eps_fy"]) and np.isnan(d.loc["SPL", "rev_eps_fy"])
-    assert d.loc["SPL", "_rev_eps_fy_basis"][-1] == RM.NA_SPLIT
+    assert np.isnan(d.loc["CCC", "rev_eps_fy"]) and np.isnan(d.loc["RVS", "rev_eps_fy"])
+    assert d.loc["SPL", "rev_eps_fy"] == pytest.approx(10.0)
+    assert d.loc["RVS", "_rev_eps_fy_basis"][-1] == RM.NA_SPLIT
     from trade_scanner_fh.gui import widgets as W
-    assert W.cell_tooltip("rev_eps_fy", d.loc["SPL"].to_dict()).startswith("N/A: a split")
+    assert W.cell_tooltip("rev_eps_fy", d.loc["RVS"].to_dict()).startswith("N/A: a split")
     assert "2026-08-01 → 2026-11-03" in W.cell_tooltip("rev_eps_fy", d.loc["AAA"].to_dict())
 
 

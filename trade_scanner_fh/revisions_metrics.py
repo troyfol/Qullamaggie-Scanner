@@ -30,6 +30,11 @@ N/A (never a guess):
   [as-of record date then, End + SPLIT_RESTATE_DAYS], and the forward P/E is
   N/A at a date whose record is on or before a split ex-date. Sales are not
   per share and need no guard.
+  9.4.0: for a whole-number FORWARD split the EPS revision no longer needs
+  the guard — `normalise_forward_splits` finds finviz's basis flips in the
+  mean itself and undoes them, so the revision neither goes N/A nor looks
+  past a backdated End (a jump near the ratio but not on it is N/A). Reverse
+  splits, 3-for-2s, spin-offs and the forward P/E keep the guard.
 """
 from __future__ import annotations
 
@@ -90,6 +95,9 @@ class Series:
     down: np.ndarray
     price: np.ndarray
     last_fetch: Optional[int]   # day of the newest fetch that covered it
+    # 9.4.0: days of a jump near a forward split's ratio that could not be
+    # told from a real revision; a revision window spanning one is N/A.
+    ambiguous: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int64))
 
     def asof(self, d: int) -> int:
         """Index of the latest record at or before day `d`, or -1."""
@@ -278,6 +286,9 @@ def revision(tr: Optional[TickerRevisions], typ: str, fy: bool, end_day: int,
         if split_between(split_days, r0, end_day + SPLIT_RESTATE_DAYS):
             out.reason = NA_SPLIT
             return out
+        if len(s.ambiguous) and np.any((s.ambiguous > r0) & (s.ambiguous <= r1)):
+            out.reason = NA_SPLIT
+            return out
     elif m0 <= 0:
         out.reason = NA_BASE
         return out
@@ -420,6 +431,8 @@ def clear_cache() -> None:
     with _cache_lock:
         _cache.clear()
         _split_cache.clear()
+        _basis_cache.clear()
+        _norm_cache.clear()
 
 
 # The split guard's dates: every corporate action in the ticker's OHLCV split
@@ -428,6 +441,139 @@ def clear_cache() -> None:
 # per ticker and keyed on the OHLCV file's mtime, so an update that adds a
 # split is seen at once. Always current; no sidecar to go stale.
 _split_cache: "OrderedDict[str, tuple[int, np.ndarray]]" = OrderedDict()
+
+
+@dataclass
+class SplitBasis:
+    """A ticker's corporate actions for the EPS-revision split rule (9.4.0)."""
+    guard_days: np.ndarray          # every event that is NOT a forward share split
+    forward: tuple = ()             # ((day, ratio), ...) forward share splits
+
+
+def _is_forward_share_split(ratio: float) -> bool:
+    from .data_engine import is_share_split
+    return ratio > 1.0 and is_share_split(ratio)
+
+
+_basis_cache: "OrderedDict[str, tuple[int, SplitBasis]]" = OrderedDict()
+_norm_cache: "OrderedDict[str, tuple[int, int, TickerRevisions]]" = OrderedDict()
+
+
+def split_basis(symbol: str) -> SplitBasis:
+    """The guard's dates (reverse splits, 3-for-2s, spin-offs — every event
+    that is not a whole-number forward split) and the forward share splits
+    whose basis flips `normalise_forward_splits` undoes. Keyed on the OHLCV
+    file's mtime."""
+    from . import data_engine
+    sym = (symbol or "").upper()
+    try:
+        mtime = data_engine._parquet_path(sym).stat().st_mtime_ns
+    except OSError:
+        return SplitBasis(np.empty(0, dtype=np.int64))
+    with _cache_lock:
+        hit = _basis_cache.get(sym)
+        if hit is not None and hit[0] == mtime:
+            return hit[1]
+    events = data_engine.split_event_ratios(sym)
+    fwd = tuple((day(d), r) for d, r in events if _is_forward_share_split(r))
+    guard = np.array(sorted(day(d) for d, r in events if not _is_forward_share_split(r)),
+                     dtype=np.int64)
+    basis = SplitBasis(guard, fwd)
+    with _cache_lock:
+        _basis_cache[sym] = (mtime, basis)
+        while len(_basis_cache) > CACHE_MAX * 8:
+            _basis_cache.popitem(last=False)
+    return basis
+
+
+# 9.4.0 (owner decision 2026-12-11, from the split-basis feasibility test):
+# finviz restates a series only partly after a split — from about a year
+# before the ex-date, with stray unrestated days (NFLX 2025FY: x0.1 on
+# 2024-11-18, then back and forth). Its stored `price` is on today's basis for
+# every record, so it cannot tell the two apart; the MEAN's own jump can. A
+# consecutive change within FLIP_TOL of a forward split's ratio (or inverse),
+# while that split's window covers the record, is a basis flip and is undone.
+# Measured on 100 forward-split tickers, 2023-08..2026-12: 96% of the
+# revisions the guard blanked recovered; |revision| >= 50% in 3.7% of them vs
+# 5.3% of the same tickers' guard-valued revisions. Reverse splits and
+# spin-offs keep the guard (residual excess there: yfinance's reverse-split
+# ratios are unreliable).
+FLIP_TOL = 0.0296              # log(1.03)
+FLIP_LOOSE = 0.2231            # log(1.25): near a ratio but not within FLIP_TOL
+FLIP_MIN_JUMP = 0.3365         # log(1.4): smaller jumps are never ambiguous
+FLIP_WINDOW_BEFORE = 400       # days before the ex-date (finviz restates ~365)
+FLIP_WINDOW_AFTER = 30
+PER_SHARE_TYPES = (rs.TYPE_ADJ_EPS, rs.TYPE_GAAP_EPS)
+
+
+def _normalise_series(s: Series, forward: tuple) -> Series:
+    m = s.mean
+    n = len(m)
+    mult = np.ones(n, dtype="float64")
+    amb = []
+    cum = 1.0
+    for i in range(1, n):
+        a, b = m[i - 1], m[i]
+        f = 1.0
+        if np.isfinite(a) and np.isfinite(b) and a != 0 and b != 0 and (a > 0) == (b > 0):
+            jump = float(np.log(b / a))
+            d = int(s.days[i])
+            best = None
+            for ex, r in forward:
+                if ex - FLIP_WINDOW_BEFORE <= d <= ex + FLIP_WINDOW_AFTER:
+                    for sign in (1.0, -1.0):
+                        dist = abs(jump - sign * float(np.log(r)))
+                        if best is None or dist < best[0]:
+                            best = (dist, r ** sign)
+            if best is not None:
+                if best[0] < FLIP_TOL:
+                    f = best[1]
+                elif best[0] < FLIP_LOOSE and abs(jump) > FLIP_MIN_JUMP:
+                    amb.append(d)
+        cum *= f
+        mult[i] = cum
+    if cum == 1.0 and np.all(mult == 1.0):
+        mean = m
+    else:
+        mean = m / mult * mult[-1]          # every record on the newest record's basis
+    return Series(s.period, s.days, s.rel, mean, s.n, s.up, s.down, s.price, s.last_fetch,
+                  np.array(amb, dtype=np.int64))
+
+
+def normalise_forward_splits(tr: Optional[TickerRevisions], forward: tuple) -> Optional[TickerRevisions]:
+    """`tr` with every per-share series put on one basis across forward-split
+    flips (pure). Sales series are not per share and are left alone."""
+    if tr is None or tr.empty or not forward:
+        return tr
+    out = TickerRevisions()
+    for key, group in tr.series.items():
+        typ = key[0]
+        out.series[key] = ([_normalise_series(s, forward) for s in group]
+                           if typ in PER_SHARE_TYPES else group)
+    return out
+
+
+def normalised(symbol: str, tr: Optional[TickerRevisions], basis: SplitBasis) -> Optional[TickerRevisions]:
+    """`normalise_forward_splits` for one ticker, cached on both files' mtimes."""
+    if tr is None or not basis.forward:
+        return tr
+    from . import data_engine
+    sym = (symbol or "").upper()
+    try:
+        rev_m = rs.file_mtime_ns(sym) or 0
+        oh_m = data_engine._parquet_path(sym).stat().st_mtime_ns
+    except OSError:
+        return normalise_forward_splits(tr, basis.forward)
+    with _cache_lock:
+        hit = _norm_cache.get(sym)
+        if hit is not None and hit[0] == rev_m and hit[1] == oh_m:
+            return hit[2]
+    out = normalise_forward_splits(tr, basis.forward)
+    with _cache_lock:
+        _norm_cache[sym] = (rev_m, oh_m, out)
+        while len(_norm_cache) > CACHE_MAX:
+            _norm_cache.popitem(last=False)
+    return out
 
 
 def split_days(symbol: str) -> np.ndarray:

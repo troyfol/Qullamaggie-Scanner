@@ -2491,6 +2491,29 @@ def split_event_dates(symbol: str, *, share_splits_only: bool = False) -> tuple:
                         for ts, r in zip(idx, splits) if keep(float(r))))
 
 
+def split_event_ratios(symbol: str) -> tuple:
+    """Every corporate action in the ticker's cached OHLCV `Stock Splits`
+    column as ``(normalized date, ratio)``, oldest first (9.4.0: the
+    estimate-revision split basis tells forward share splits from the rest).
+    Same events as `split_event_dates` (any ratio > 0 other than 1)."""
+    p = _parquet_path(symbol)
+    if not p.exists():
+        return ()
+    try:
+        df = pd.read_parquet(p, columns=["Stock Splits"])
+    except Exception:
+        return ()
+    if df.empty:
+        return ()
+    idx = pd.DatetimeIndex(df.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    splits = pd.to_numeric(df["Stock Splits"], errors="coerce").fillna(0.0).to_numpy()
+    return tuple(sorted((pd.Timestamp(ts).normalize(), float(r))
+                        for ts, r in zip(idx, splits)
+                        if np.isfinite(r) and r > 0.0 and r != 1.0))
+
+
 def rebuild_split_artifacts(
     symbols: Optional[list[str]] = None,
 ) -> dict:
