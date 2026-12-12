@@ -1,0 +1,639 @@
+"""The OHLCV update (9.4.0: moved out of the app's `UpdateWorker`) — Qt-free.
+
+The incremental launch update, Force OHLCV Refresh, Download Missing and the
+Deep OHLCV Refresh all run `OhlcvUpdater`: staleness by each file's last bar
+(or every ticker over N sessions for a deep refresh), the batched,
+rate-limited download with backoff, the anomaly report, the interior-gap
+repair (liquid names first), the null last-bar health check and the
+suspect-session re-check.
+
+The app's `gui.workers.UpdateWorker` is `QThread` + this class and turns the
+four `_emit_*` hooks into its signals, so the app behaves exactly as before.
+The command line's `refresh` (and a scheduled refresh job) uses
+`OhlcvUpdate`, which collects the same reports into an `UpdateResult`.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Callable, Optional
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+
+from . import config
+from .data_engine import (
+    _last_cached_date, cached_spans, clear_ohlcv_cache, download_many,
+    download_one, find_interior_gaps, load_suspect_sessions, median_dollar_volume,
+    rebuild_ticker, record_gap_attempts, reference_sessions,
+    save_suspect_sessions, select_gap_rebuilds, summarize_last_bar_health,
+    trading_days_back, update_suspect_sessions, watched_session_days,
+    write_anomaly_report,
+)
+
+# The app's session logs have always carried these lines as "scanner.gui";
+# kept so a moved line reads exactly as before.
+log = logging.getLogger("scanner.gui")
+
+
+def format_session_check(ev) -> str:
+    """Log-panel line for one `data_engine.SessionCheck` (v8.0.1)."""
+    tot = ev.tickers_on_session
+    if ev.kind == "flagged":
+        return (
+            f"OHLCV health: now watching {ev.session} — {ev.null_at_flag:,} "
+            f"null bar(s) of {tot:,} recorded. Later updates re-check exactly "
+            f"those tickers and report the result here."
+        )
+    parts = [f"{ev.repaired:,} now have prices", f"{ev.still_null:,} still null"]
+    if ev.no_bar:
+        parts.append(f"{ev.no_bar:,} no longer have a bar that day")
+    head = (f"OHLCV health: {ev.session} re-checked — {ev.rechecked:,} of its "
+            f"flagged bar(s) re-read: " + ", ".join(parts))
+    if ev.newly_null:
+        head += f"; {ev.newly_null:,} newly null"
+    pct = ev.remaining / tot * 100.0 if tot else 0.0
+    tail = (f". {ev.remaining:,} of {tot:,} ({pct:.1f}%) remain null (was "
+            f"{ev.null_at_flag:,} / {ev.pct_at_flag:.1f}% when flagged)")
+    if ev.resolved:
+        return head + tail + " → RESOLVED, no longer watched."
+    return (head + tail + " → still suspect. Data > Deep OHLCV Refresh "
+            "re-requests every ticker once the session has settled.")
+
+
+class OhlcvUpdater:
+    """Incrementally updates OHLCV parquet files (the body of the app's
+    `UpdateWorker`, 9.4.0). Reports through four hooks a subclass overrides:
+    `_emit_progress(done, total)`, `_emit_log(msg)`,
+    `_emit_error_tickers(list)`, `_emit_finished(updated, errors)`."""
+
+    def _setup_update(self, symbols: list[str], *,
+                 backoff_enabled_ref: list | None = None,
+                 backoff_threshold: int = 10,
+                 backoff_wait: int = 30,
+                 max_retries: int = 3,
+                 force_days_back: int | None = None,
+                 overwrite: bool = False,
+                 run_label: str = "OHLCV update"):
+        self.symbols = symbols
+        # Which action started this run, for the suspect-session record
+        # ("flagged … by the launch update") — v8.0.1.
+        self.run_label = run_label
+        # Sessions an earlier null-bar warning flagged; read at the start of
+        # the download pass and reported on per ticker (v8.0.1).
+        self._watch_days: tuple = ()
+        # Deep refresh (2026-08-29). When set, the per-ticker staleness check
+        # is skipped entirely and EVERY symbol is re-pulled over a window of
+        # this many trading days. Staleness is judged by a file's last DATE, so
+        # a bar that is present but null-priced looks current forever — that is
+        # what made the 2026-08-28 null-bar incident unrecoverable from inside
+        # the app. None keeps the ordinary incremental behaviour.
+        self.force_days_back = force_days_back
+        self.overwrite = overwrite
+        # Mutable container so the GUI toggle takes effect immediately
+        self._backoff_enabled_ref = backoff_enabled_ref or [True]
+        self.backoff_threshold = backoff_threshold
+        self.backoff_wait = backoff_wait
+        self.max_retries = max_retries
+        # Phase 4 R16: Event instead of bool for documented thread safety
+        self._stop = threading.Event()
+        self._failed_tickers: list[str] = []
+        # Audit 2026-08-16 (F12): every ScrapeResult of the run, so the
+        # validate_ticker anomalies can be persisted at the end instead of
+        # being logged at INFO and discarded.
+        self._results: list = []
+
+    def request_stop(self):
+        self._stop.set()
+
+    def _emit_progress(self, done: int, total: int) -> None:
+        pass
+
+    def _emit_log(self, msg: str) -> None:
+        pass
+
+    def _emit_error_tickers(self, tickers: list) -> None:
+        pass
+
+    def _emit_finished(self, updated: int, errors: int) -> None:
+        pass
+
+    def _run_update(self):
+        try:
+            self._do_update()
+        except Exception as exc:
+            log.error("UpdateWorker crashed: %s", exc, exc_info=True)
+            self._emit_log(f"OHLCV update error: {exc}")
+            self._emit_finished(0, 0)
+
+    def _do_update(self):
+        if self.force_days_back is not None:
+            return self._do_deep_refresh()
+        now_et = datetime.now(ZoneInfo("America/New_York"))
+        today_et = now_et.date()
+        market_closed = now_et.hour >= 17  # 5 PM ET (buffer past 4 PM close)
+
+        # Determine the most recent trading day we should have data for
+        if market_closed:
+            target_date = today_et
+        else:
+            target_date = today_et - timedelta(days=1)
+
+        # Walk back to the most recent NYSE trading day (weekends + holidays)
+        target_date = config.most_recent_trading_day(target_date)
+
+        target = pd.Timestamp(target_date)
+
+        self._emit_log("Checking OHLCV staleness...")
+        log.info("Checking OHLCV staleness for %d tickers "
+                 "(target date: %s, market_closed: %s)",
+                 len(self.symbols), target_date, market_closed)
+
+        # Audit 2026-08-16 (F2): one footer read per ticker, shared by the
+        # staleness test (needs the LAST date) and the interior-gap sweep
+        # (needs first + last + row count). Measured 10.6 ms/file cold across
+        # 11,854 files, so reading the same footers twice would add ~2 minutes
+        # to every launch.
+        self._spans = cached_spans(self.symbols)
+
+        stale = []
+        missing = []
+        for sym in self.symbols:
+            span = self._spans.get(sym)
+            if span is not None:
+                last = span[1]
+            else:
+                # No footer statistics (an older writer) — fall back to the
+                # full read rather than treating the ticker as uncached and
+                # re-downloading its entire history.
+                last = _last_cached_date(sym)
+            if last is None:
+                missing.append(sym)
+            else:
+                # Normalize to tz-naive for comparison
+                if last.tzinfo is not None:
+                    last = last.tz_localize(None)
+                if last < target:
+                    stale.append(sym)
+
+        to_update = stale + missing
+        if not to_update:
+            self._emit_log("OHLCV data is up to date.")
+            log.info("OHLCV data is up to date.")
+            self._emit_finished(0, 0)
+            return
+
+        msg = (f"OHLCV update: {len(stale)} stale, {len(missing)} missing "
+               f"-> updating {len(to_update)} tickers...")
+        self._emit_log(msg)
+        log.info(msg)
+
+        updated, errors = self._download_pass(to_update)
+        self._finish(updated, errors)
+
+    def _do_deep_refresh(self):
+        """Re-pull the last N TRADING days for every cached ticker (2026-08-29).
+
+        Deliberately runs no staleness test. That check compares a file's last
+        DATE against the most recent session, so a bar that exists but carries
+        null prices is indistinguishable from a healthy one — on 2026-08-29,
+        Force OHLCV Refresh re-checked all 14,747 tickers and skipped 12,737 of
+        them for exactly that reason, leaving every scan empty with no in-app
+        way to recover.
+
+        Scope is always the full cached universe. A narrower "only the tickers
+        that look damaged" scope was considered and rejected: null prices are
+        only the visible failure: the same provisional responses also carry
+        understated Volume on bars whose prices look perfectly fine, and those
+        tickers would be skipped by any damage-detecting filter.
+        """
+        n = max(1, int(self.force_days_back))
+        force_start = trading_days_back(n, sessions=reference_sessions())
+        if force_start is None:
+            # No reference calendar (fresh install, or SPY not yet cached).
+            # Widen to calendar days rather than refuse: the merge path only
+            # ever re-requests bars and never shrinks a file, so an overly
+            # generous window costs bandwidth and nothing else.
+            span = n * 2 + 5
+            force_start = (datetime.now() - timedelta(days=span)).date()
+            self._emit_log(
+                f"Deep refresh: no session calendar cached "
+                f"({config.OHLCV_GAP_REFERENCE_TICKER} missing) — using a "
+                f"{span}-calendar-day window from {force_start} instead."
+            )
+
+        to_update = list(self.symbols)
+        if not to_update:
+            self._emit_log("Deep refresh: no cached tickers to refresh.")
+            log.info("Deep refresh: no cached tickers to refresh.")
+            self._emit_finished(0, 0)
+            return
+
+        msg = (
+            f"Deep OHLCV refresh: {n} market day(s) back (from {force_start}) "
+            f"across {len(to_update)} ticker(s), ignoring staleness"
+            + (", overwriting cached bars" if self.overwrite else "")
+            + "..."
+        )
+        self._emit_log(msg)
+        log.info(msg)
+
+        updated, errors = self._download_pass(to_update, force_start=force_start)
+        self._finish(updated, errors)
+
+    def _download_pass(self, to_update: list[str], *,
+                       force_start=None) -> tuple[int, int]:
+        """Run the batched, rate-limited download loop over ``to_update``.
+
+        Shared by the ordinary incremental update and the deep refresh so both
+        get the same batching, rate-limit backoff, progress reporting and
+        failed-ticker capture. ``force_start`` is forwarded to download_one.
+        """
+        # Phase 3 I1: parallel download with shared rate limiter. Tickers
+        # are processed in BATCH_SIZE chunks so rate-limit backoff can fire
+        # between batches without cancelling the current one mid-flight.
+        BATCH_SIZE = 200
+        WORKERS = 6
+        total = len(to_update)
+        updated = 0
+        errors = 0
+        completed = 0
+        max_retries = self.max_retries
+        backoff_threshold = self.backoff_threshold
+        backoff_wait_base = self.backoff_wait
+
+        # v8.0.1: every ticker reports the state of its bar on each session a
+        # previous run flagged, so `_finish` can confirm the repair (or not).
+        try:
+            self._watch_days = watched_session_days(load_suspect_sessions())
+        except Exception as exc:      # a reminder list must never stop a run
+            log.warning("suspect-session list not loaded: %s", exc)
+            self._watch_days = ()
+        watch = self._watch_days
+
+        def _on_result(res):
+            """Invoked from the as_completed loop for each finished ticker.
+            Runs in the UpdateWorker thread (not a pool worker), so list
+            mutation and signal emission are safe."""
+            nonlocal updated, errors, completed
+            completed += 1
+            self._results.append(res)
+            if res.status == "ok":
+                updated += 1
+            elif res.status == "stopped":
+                pass  # cancelled via stop_flag — don't count as error
+            else:
+                errors += 1
+                self._failed_tickers.append(res.symbol)
+
+            if completed % 200 == 0 or completed == total:
+                self._emit_progress(completed, total)
+                self._emit_log(
+                    f"OHLCV update: {completed}/{total} "
+                    f"({updated} ok, {errors} err)"
+                )
+                log.info("OHLCV update: %d/%d (%d ok, %d err)",
+                         completed, total, updated, errors)
+
+        batch_start = 0
+        while batch_start < total:
+            if self._stop.is_set():
+                self._emit_log(f"OHLCV update stopped at {completed}/{total}")
+                break
+
+            batch = to_update[batch_start:batch_start + BATCH_SIZE]
+            batch_results = download_many(
+                batch,
+                max_workers=WORKERS,
+                min_interval_sec=config.YFINANCE_PAUSE_SEC,
+                progress_cb=_on_result,
+                stop_flag=self._stop.is_set,
+                force_start=force_start,
+                overwrite=self.overwrite,
+                watch_dates=watch,
+            )
+            batch_start += len(batch)
+
+            # Rate-limit detection — if a batch had many failures, back off
+            # before starting the next one.
+            batch_errors = sum(1 for r in batch_results if r.status == "error")
+            if (self._backoff_enabled_ref[0]
+                    and batch_errors >= backoff_threshold
+                    and batch_start < total
+                    and not self._stop.is_set()):
+                backoff_cleared = False
+                for retry in range(1, max_retries + 1):
+                    if self._stop.is_set():
+                        break
+                    wait = backoff_wait_base * retry
+                    self._emit_log(
+                        f"Rate limited ({batch_errors}/{len(batch)} errors "
+                        f"in batch). Backing off {wait}s "
+                        f"(retry {retry}/{max_retries})..."
+                    )
+                    log.warning("Rate limit detected, backing off %ds", wait)
+
+                    # Event.wait() returns early if stop is set — more
+                    # responsive than chunked time.sleep().
+                    if self._stop.wait(timeout=wait):
+                        break
+
+                    # Probe with a single serial download to check if unblocked
+                    probe_sym = to_update[batch_start]
+                    try:
+                        probe = download_one(
+                            probe_sym,
+                            force_start=force_start,
+                            overwrite=self.overwrite,
+                            watch_dates=watch,
+                        )
+                        if probe.status == "ok":
+                            # Kept with the rest so the probe ticker counts in
+                            # the health checks and the anomaly report too.
+                            self._results.append(probe)
+                            updated += 1
+                            completed += 1
+                            batch_start += 1
+                            self._emit_log("Rate limit cleared, resuming...")
+                            log.info("Rate limit cleared after %ds backoff", wait)
+                            backoff_cleared = True
+                            break
+                    except Exception:
+                        pass
+
+                if not backoff_cleared and not self._stop.is_set():
+                    self._emit_log(
+                        f"Rate limit persists after {max_retries} retries. "
+                        f"Stopping update. Will retry remaining on next launch."
+                    )
+                    log.warning("Rate limit persists, stopping update")
+                    break
+
+        return updated, errors
+
+    def _finish(self, updated: int, errors: int) -> None:
+        """End-of-run reporting shared by both update modes: anomaly
+        persistence, the null last-bar health check, the interior gap sweep,
+        and the completion signal."""
+        # Audit 2026-08-16 (F12): persist what `validate_ticker` found instead
+        # of logging it at INFO and dropping it on the floor.
+        try:
+            written = write_anomaly_report(self._results)
+            if written:
+                self._emit_log(
+                    f"OHLCV anomalies: {written} flagged — see "
+                    f"{config.OHLCV_ANOMALIES_CSV_NAME}"
+                )
+        except Exception as exc:      # a report must never break the update
+            log.warning("OHLCV anomaly report skipped: %s", exc)
+
+        # Audit 2026-08-16 (F2): repair interior holes. Staleness above is
+        # judged only by a file's LAST bar, so a ticker whose most recent bar
+        # is current is never re-fetched however many sessions are missing from
+        # the middle — and an incremental update could only repair the last few
+        # days anyway. Bounded and ledger-guarded; see _repair_interior_gaps.
+        gaps_fixed = 0
+        if config.OHLCV_GAP_CHECK_ENABLED and not self._stop.is_set():
+            try:
+                gaps_fixed = self._repair_interior_gaps()
+            except Exception as exc:
+                log.warning("OHLCV gap sweep skipped: %s", exc, exc_info=True)
+
+        overwritten = sum(
+            getattr(r, "bars_overwritten", 0) or 0 for r in self._results
+        )
+        refused = sum(
+            getattr(r, "null_bars_refused", 0) or 0 for r in self._results
+        )
+        refused_tickers = sum(
+            1 for r in self._results
+            if (getattr(r, "null_bars_refused", 0) or 0) > 0
+        )
+        nonpos = [getattr(r, "nonpositive_bars_refused", 0) or 0 for r in self._results]
+        nonpos_bars, nonpos_tickers = sum(nonpos), sum(1 for n in nonpos if n > 0)
+        msg = (f"OHLCV update complete: {updated} updated, {errors} errors"
+               + (f", {gaps_fixed} gap-repaired" if gaps_fixed else "")
+               + (f", {overwritten:,} cached bar(s) overwritten"
+                  if overwritten else "")
+               + (f", {refused:,} null re-sent bar(s) refused across "
+                  f"{refused_tickers:,} ticker(s) (cached prices kept)"
+                  if refused else "")
+               + (f", {nonpos_bars:,} bar(s) with a close <= 0 not written "
+                  f"({nonpos_tickers:,} ticker(s))" if nonpos_bars else ""))
+        self._emit_log(msg)
+        log.info(msg)
+
+        health = self._report_last_bar_health()
+        self._update_suspect_sessions(health)
+
+        self._emit_error_tickers(self._failed_tickers)
+        self._emit_finished(updated, errors)
+
+    def _report_last_bar_health(self):
+        """Warn when this run wrote null-priced bars for most of the tickers
+        that traded on the newest session (2026-08-29). Returns the
+        `LastBarHealth` it judged (None when it could not judge), which
+        `_update_suspect_sessions` uses to start watching a flagged session.
+
+        `validate_ticker` already counted these NaNs, but only per ticker and
+        only into a CSV — so the one number that mattered, "what fraction of
+        this refresh came back unusable", was never computed and the 2026-08-28
+        wipeout ran to completion reporting `0 errors`. Every download did
+        succeed; what they returned was null.
+
+        Reported over the tickers this run actually refreshed. A run that
+        touches a small subset therefore says nothing about the rest of the
+        store — the point is to catch a bad refresh AS IT HAPPENS, while the
+        cached bars it just overwrote are still recoverable from the source.
+        """
+        try:
+            health = summarize_last_bar_health(self._results)
+        except Exception as exc:      # a report must never break the update
+            log.warning("null last-bar check skipped: %s", exc)
+            return None
+        if not health.total:
+            return health
+
+        session = (
+            health.session.date() if hasattr(health.session, "date")
+            else health.session
+        )
+        detail = (
+            f"{health.null_count:,}/{health.total:,} "
+            f"({health.pct:.1f}%) of tickers with a {session} bar have NULL "
+            f"prices on it"
+        )
+        if health.burst_start is not None:
+            detail += (
+                f"; worst run of {config.OHLCV_NAN_BURST_WINDOW} consecutive "
+                f"tickers {health.burst_pct:.0f}% null, starting at "
+                f"{health.burst_start}"
+            )
+        if health.is_suspect():
+            warning = (
+                f"WARNING - SUSPECT OHLCV REFRESH: {detail}. "
+                f"Every one of those tickers fails the price filters and "
+                f"drops out of scans, and RS reads blank if a benchmark is "
+                f"among them. The provider was serving an unsettled bar — "
+                f"treat EVERY ticker's {session} bar as suspect, not only the "
+                f"null ones (their Volume is typically understated too). Once "
+                f"the session has settled, run Data > Deep OHLCV Refresh over "
+                f"the whole store to repair it. Every later OHLCV update "
+                f"re-checks these bars and reports whether they now carry "
+                f"prices; until they do, a reminder shows at each launch."
+            )
+            self._emit_log(warning)
+            log.warning(warning)
+        else:
+            log.info("Last-bar health: %s", detail)
+        return health
+
+    def _update_suspect_sessions(self, health) -> None:
+        """Record a newly flagged session and re-check the ones already
+        flagged (v8.0.1) — see data_engine.update_suspect_sessions. Runs on
+        stopped and partial runs too: the bookkeeping is per ticker, so a
+        partial run can only ever clear the tickers it actually re-read."""
+        try:
+            sessions = load_suspect_sessions()
+            updated, events = update_suspect_sessions(
+                sessions, self._results, health, flagged_by=self.run_label,
+            )
+            if updated != sessions:
+                save_suspect_sessions(updated)
+        except Exception as exc:      # a report must never break the update
+            log.warning("suspect-session re-check skipped: %s", exc,
+                        exc_info=True)
+            return
+        for ev in events:
+            line = format_session_check(ev)
+            self._emit_log(line)
+            if ev.kind == "rechecked" and not ev.resolved:
+                log.warning(line)
+            else:
+                log.info(line)
+
+    def _repair_interior_gaps(self) -> int:
+        """Detect and rebuild tickers with holes inside their own date range.
+
+        Runs AFTER the incremental pass so it judges freshly-updated files, and
+        uses `rebuild_ticker` rather than `download_one`: the hole is in the
+        middle, and an incremental update starts at `last_date - overlap`, so
+        only a full re-pull can close it. `rebuild_ticker` moves the existing
+        file aside and restores it on any failure, so a failed repair can never
+        leave a ticker with no history at all.
+
+        Every attempt is recorded — including ones that don't help — so a
+        source-level hole (a real halt, or bars the provider lacks) is not
+        rebuilt again on every launch for the rest of time.
+        """
+        sessions = reference_sessions()
+        if sessions is None or len(sessions) == 0:
+            log.info(
+                "OHLCV gap sweep skipped — reference ticker %s is not cached "
+                "yet (expected on a fresh install)",
+                config.OHLCV_GAP_REFERENCE_TICKER,
+            )
+            return 0
+
+        # Reuse the footers read during the staleness pass. Tickers rebuilt or
+        # updated since then have a stale span, which at worst defers their
+        # repair by one launch — never a wrong repair, and the alternative is
+        # a second full sweep of the cache.
+        gaps = find_interior_gaps(
+            self.symbols, sessions=sessions,
+            spans=getattr(self, "_spans", None),
+        )
+        if not gaps:
+            log.info("OHLCV gap sweep: no interior holes found")
+            return 0
+
+        # v9.0.0: liquid names first (README open issue 7).
+        todo = select_gap_rebuilds(gaps, liquidity=median_dollar_volume)
+        held = len(gaps) - len(todo)
+        self._emit_log(
+            f"OHLCV gaps: {len(gaps)} ticker(s) have interior holes; "
+            f"repairing {len(todo)} this run"
+            + (f" ({held} bounded/recently-tried)" if held else "")
+        )
+        log.info("OHLCV gap sweep: %d holed, %d queued, %d held back",
+                 len(gaps), len(todo), held)
+        if not todo:
+            return 0
+
+        repaired = 0
+        attempted: list[str] = []
+        for i, sym in enumerate(todo, 1):
+            if self._stop.is_set():
+                log.info("OHLCV gap sweep stopped at %d/%d", i - 1, len(todo))
+                break
+            attempted.append(sym)
+            try:
+                res = rebuild_ticker(sym)
+            except Exception as exc:
+                log.debug("gap rebuild failed for %s: %s", sym, exc)
+                continue
+            if res.status == "ok":
+                repaired += 1
+            if i % 25 == 0 or i == len(todo):
+                self._emit_log(
+                    f"OHLCV gap repair: {i}/{len(todo)} ({repaired} rebuilt)")
+
+        # Record every ticker we actually TRIED, whether or not the rebuild
+        # closed the hole — an attempt that didn't help is precisely the case
+        # the ledger exists to remember. Tickers we never reached (stop
+        # requested) stay unrecorded so the next run picks them up.
+        record_gap_attempts(attempted)
+        if attempted:
+            clear_ohlcv_cache()
+        return repaired
+
+
+@dataclass
+class UpdateResult:
+    updated: int = 0
+    errors: int = 0
+    failed_tickers: list = field(default_factory=list)
+    stopped: bool = False
+    crashed: bool = False
+    lines: list = field(default_factory=list)
+
+
+class OhlcvUpdate(OhlcvUpdater):
+    """`OhlcvUpdater` without Qt: the command line's `refresh ohlcv` and the
+    daily refresh. `on_log(msg)` / `on_progress(done, total)` are optional
+    callbacks; `run()` returns an `UpdateResult`. Stop with `request_stop()`
+    (or share a `threading.Event` through `stop_event`)."""
+
+    def __init__(self, symbols: list[str], *,
+                 on_log: Optional[Callable[[str], None]] = None,
+                 on_progress: Optional[Callable[[int, int], None]] = None,
+                 stop_event: Optional[threading.Event] = None, **kwargs):
+        self._setup_update(symbols, **kwargs)
+        if stop_event is not None:
+            self._stop = stop_event
+        self._on_log = on_log
+        self._on_progress = on_progress
+        self.result = UpdateResult()
+
+    def _emit_progress(self, done: int, total: int) -> None:
+        if self._on_progress:
+            self._on_progress(done, total)
+
+    def _emit_log(self, msg: str) -> None:
+        self.result.lines.append(msg)
+        if self._on_log:
+            self._on_log(msg)
+
+    def _emit_error_tickers(self, tickers: list) -> None:
+        self.result.failed_tickers = list(tickers)
+
+    def _emit_finished(self, updated: int, errors: int) -> None:
+        self.result.updated, self.result.errors = int(updated), int(errors)
+
+    def run(self) -> UpdateResult:
+        self._run_update()
+        self.result.stopped = self._stop.is_set()
+        self.result.crashed = any(ln.startswith("OHLCV update error:") for ln in self.result.lines)
+        return self.result

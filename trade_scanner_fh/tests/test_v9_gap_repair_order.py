@@ -74,6 +74,9 @@ def test_median_dollar_volume_reads_the_last_bars(monkeypatch, tmp_path):
 
 def test_the_launch_gap_sweep_passes_the_liquidity_ranking():
     import inspect
+    from trade_scanner_fh import ohlcv_update
     from trade_scanner_fh.gui import workers
-    src = inspect.getsource(workers.UpdateWorker)
+    # 9.4.0: the body moved to the Qt-free OhlcvUpdater; the app's worker is it.
+    assert issubclass(workers.UpdateWorker, ohlcv_update.OhlcvUpdater)
+    src = inspect.getsource(ohlcv_update.OhlcvUpdater)
     assert "select_gap_rebuilds(gaps, liquidity=median_dollar_volume)" in src

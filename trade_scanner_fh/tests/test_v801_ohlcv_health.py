@@ -25,6 +25,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from trade_scanner_fh import ohlcv_update as OU  # 9.4.0: the update body's module
 from trade_scanner_fh import config, data_engine
 from trade_scanner_fh.data_engine import (
     LastBarHealth, ScrapeResult, SessionCheck, _keep_priced_cached_bars,
@@ -384,7 +385,7 @@ def test_describe_names_the_counts():
 def quiet_finish(monkeypatch):
     """`_finish` without its side trips: no anomaly CSV, no gap rebuilds."""
     from trade_scanner_fh.gui import workers as W
-    monkeypatch.setattr(W, "write_anomaly_report", lambda results: 0)
+    monkeypatch.setattr(OU, "write_anomaly_report", lambda results: 0)
     monkeypatch.setattr(config, "OHLCV_GAP_CHECK_ENABLED", False)
     return W
 
@@ -428,7 +429,7 @@ def test_worker_reports_refused_bars_in_the_summary(_qapp, quiet_finish):
 
 def test_worker_survives_a_broken_list(_qapp, quiet_finish, monkeypatch):
     W = quiet_finish
-    monkeypatch.setattr(W, "load_suspect_sessions",
+    monkeypatch.setattr(OU, "load_suspect_sessions",
                         lambda: (_ for _ in ()).throw(OSError("locked")))
     w = W.UpdateWorker(["X"])
     w._results = [ScrapeResult("A")]
@@ -451,8 +452,8 @@ def test_download_pass_sends_watched_days_including_the_probe(
     def one(sym, **kw):
         seen["one"] = kw.get("watch_dates")
         return ScrapeResult(sym, status="ok")
-    monkeypatch.setattr(W, "download_many", many)
-    monkeypatch.setattr(W, "download_one", one)
+    monkeypatch.setattr(OU, "download_many", many)
+    monkeypatch.setattr(OU, "download_one", one)
     w = W.UpdateWorker([f"T{i:03d}" for i in range(201)], backoff_threshold=1,
                        backoff_wait=0, max_retries=1)
     w._download_pass(list(w.symbols))
