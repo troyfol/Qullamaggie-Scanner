@@ -28,6 +28,7 @@ from typing import Callable, Optional
 from PyQt6.QtWidgets import QMessageBox
 
 from .. import config
+from .. import refresh_state
 from .. import revisions_sweep as rsw
 
 log = logging.getLogger("scanner.gui.revisions")
@@ -85,23 +86,23 @@ def is_sweep_due(win) -> bool:
     calendar days ago (or never). Same calendar-day rule as the attribute
     sweep's `_is_finviz_sweep_due`."""
     try:
-        last_iso = win._qsettings().value(LAST_RUN_KEY)
+        legacy = win._qsettings().value(LAST_RUN_KEY)
     except Exception as exc:
         log.debug("Could not read %s: %s", LAST_RUN_KEY, exc)
         return False           # never nag on an unreadable setting
-    if not last_iso:
-        return True
-    try:
-        last = datetime.fromisoformat(str(last_iso))
-    except ValueError:
-        return True
-    return (datetime.now().date() - last.date()).days >= config.ESTIMATE_REVISIONS_STALE_DAYS
+    # 9.4.0: the newer of refresh_state.json and the registry.
+    return refresh_state.calendar_days_due(
+        refresh_state.REVISIONS_SWEEP, config.ESTIMATE_REVISIONS_STALE_DAYS, legacy)
 
 
 def stamp_sweep_now(win) -> None:
+    now = datetime.now().isoformat(timespec="seconds")
     try:
-        win._qsettings().setValue(LAST_RUN_KEY,
-                                  datetime.now().isoformat(timespec="seconds"))
+        refresh_state.set_stamp(refresh_state.REVISIONS_SWEEP, now)
+    except Exception as exc:
+        log.debug("Could not write the revisions sweep stamp: %s", exc)
+    try:
+        win._qsettings().setValue(LAST_RUN_KEY, now)
     except Exception as exc:
         log.debug("Could not stamp the revisions sweep: %s", exc)
 

@@ -146,6 +146,16 @@ def _isolate_main_window(monkeypatch, tmp_path_factory):
                 f"install a fake backend with monkeypatch")
     monkeypatch.setattr(_notify, "_Win32", _NoWin32)
     monkeypatch.setattr(_jobs, "_BACKEND", _NoTaskScheduler())
+    # 9.4.0: the refresh stamps / status / stop / hand-off files resolve under
+    # DATA_DIR at call time — into the dev store unless a test re-pointed
+    # DATA_DIR. And the app's registry preferences are never read for real:
+    # an empty dict = every preference at its default.
+    from trade_scanner_fh import app_prefs as _prefs
+    from trade_scanner_fh import refresh_state as _rstate
+    monkeypatch.setattr(_rstate, "data_dir",
+                        lambda: (state_dir if _cfg.DATA_DIR == _import_data_dir
+                                 else Path(_cfg.DATA_DIR)))
+    monkeypatch.setattr(_prefs, "_BACKEND", {})
     # 9.2.0: every finished window scan saves an in-app run file beside
     # DATA_DIR (gui/app_runs.py) - for a test that would be the package
     # folder or the shared pytest base folder. Each test gets its own.

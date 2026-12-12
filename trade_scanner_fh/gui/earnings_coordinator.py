@@ -40,6 +40,7 @@ from PyQt6.QtWidgets import (
 
 from .. import config
 from .. import earnings_sources as _earnings_sources
+from .. import refresh_state
 
 # Same logger channel as main_window so the extracted log lines keep
 # their historical "scanner.gui" tag in the panel / subsystem files.
@@ -629,33 +630,30 @@ class EarningsRefreshCoordinator(QObject):
         2026-06 so the calendar's `last_earnings` stays current for the
         earnings smart-refresh candidate selector."""
         try:
-            last_iso = self.win._qsettings().value(self._NASDAQ_LAST_RUN_KEY)
+            legacy = self.win._qsettings().value(self._NASDAQ_LAST_RUN_KEY)
         except Exception as exc:
             log.debug("Could not read last_nasdaq_run_iso: %s", exc)
-            return True  # err on the side of refreshing
-        if not last_iso:
-            return True
-        try:
-            last = datetime.fromisoformat(str(last_iso))
-        except ValueError:
-            log.debug("Bad last_nasdaq_run_iso value: %r", last_iso)
-            return True
+            legacy = None
         # Calendar-day cadence, NOT a rolling 24h gap: the first launch of
         # a new calendar day re-sweeps regardless of clock time. A 24h gap
         # on a completion-time stamp would skip a same-time-next-morning
         # launch (gap.days == 0 at ~23h58m), silently reintroducing the
         # stale-calendar miss this daily sweep exists to prevent.
-        return (datetime.now().date() - last.date()).days >= config.NASDAQ_REFRESH_DAYS
+        # 9.4.0: the newer of refresh_state.json and the registry.
+        return refresh_state.calendar_days_due(
+            refresh_state.NASDAQ, config.NASDAQ_REFRESH_DAYS, legacy)
 
     def _stamp_nasdaq_run_now(self) -> None:
         """Record the current time as the most recent Nasdaq run.
         Called from BOTH the auto-trigger path and the manual menu
         action so they share the daily counter."""
+        now = datetime.now().isoformat(timespec="seconds")
         try:
-            self.win._qsettings().setValue(
-                self._NASDAQ_LAST_RUN_KEY,
-                datetime.now().isoformat(timespec="seconds"),
-            )
+            refresh_state.set_stamp(refresh_state.NASDAQ, now)
+        except Exception as exc:
+            log.debug("Could not write the Nasdaq refresh stamp: %s", exc)
+        try:
+            self.win._qsettings().setValue(self._NASDAQ_LAST_RUN_KEY, now)
         except Exception as exc:
             log.debug("Could not write last_nasdaq_run_iso: %s", exc)
 

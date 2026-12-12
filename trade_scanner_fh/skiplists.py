@@ -226,3 +226,22 @@ class BlacklistManager:
             for t in tickers if t and t.strip()
         }
         self.save_entries(entries)
+
+
+def save_with_reasons(path, label: str, tickers, reasons: Optional[dict] = None) -> None:
+    """Persist a per-source skip list keeping each entry's added-on date and
+    reason (audit 2026-08-12, INT-5). Entries already on disk keep their
+    metadata; new ones get today's date and the reason the fill recorded
+    (`reasons`), else ``"unknown"`` — never ``"manual"``, which would exempt
+    them from the stale-skip re-check (see the app's
+    `_save_skip_list_with_reasons`). 9.4.0: shared by the app and the
+    command line's refresh."""
+    mgr = BlacklistManager(path, label=label)
+    prior = mgr.load_entries()
+    reasons = reasons or {}
+    entries: dict = {}
+    for t in tickers:
+        if not t or not t.strip():
+            continue
+        entries[t] = prior[t] if t in prior else (None, reasons.get(t, "unknown"))
+    mgr.save_entries(entries)

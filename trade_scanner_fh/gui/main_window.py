@@ -41,6 +41,7 @@ from PyQt6.QtWidgets import (
 from .. import __version__, config, finnhub_client, scan_history
 from .. import hotkey as hotkey_mod
 from .. import periods, scoring
+from .. import refresh_state
 from ..data_engine import (
     cached_symbols, check_schema_version, describe_suspect_session,
     load_ohlcv, load_suspect_sessions, rebuild_ticker, reference_sessions,
@@ -3220,18 +3221,8 @@ class MainWindow(QMainWindow):
         re-check dialog makes every reason code selectable instead, so the
         existing ``manual`` backlog is reachable without rewriting history.
         """
-        mgr = BlacklistManager(path, label=label)
-        prior = mgr.load_entries()
-        session_reasons = self._skip_reasons.get(source_key, {})
-        entries: dict[str, tuple] = {}
-        for t in tickers:
-            if not t or not t.strip():
-                continue
-            if t in prior:
-                entries[t] = prior[t]
-            else:
-                entries[t] = (None, session_reasons.get(t, "unknown"))
-        mgr.save_entries(entries)
+        from ..skiplists import save_with_reasons
+        save_with_reasons(path, label, tickers, self._skip_reasons.get(source_key, {}))
 
     def _save_zacks_blacklist(self):
         """Atomic write of zacks_blacklist.txt, one entry per line with its
@@ -3466,31 +3457,27 @@ class MainWindow(QMainWindow):
         because the free earnings scavenge refreshes only what it touches.
         """
         try:
-            last_iso = self._qsettings().value(self._FINVIZ_SWEEP_LAST_RUN_KEY)
+            legacy = self._qsettings().value(self._FINVIZ_SWEEP_LAST_RUN_KEY)
         except Exception as exc:
             log.debug("Could not read %s: %s",
                       self._FINVIZ_SWEEP_LAST_RUN_KEY, exc)
             return False   # never nag on an unreadable setting
-        if not last_iso:
-            return True
-        try:
-            last = datetime.fromisoformat(str(last_iso))
-        except ValueError:
-            log.debug("Bad %s value: %r", self._FINVIZ_SWEEP_LAST_RUN_KEY,
-                      last_iso)
-            return True
-        days = (datetime.now().date() - last.date()).days
-        return days >= config.FINVIZ_SNAPSHOT_STALE_DAYS
+        # 9.4.0: the newer of refresh_state.json and the registry.
+        return refresh_state.calendar_days_due(
+            refresh_state.FINVIZ_SWEEP, config.FINVIZ_SNAPSHOT_STALE_DAYS, legacy)
 
     def _stamp_finviz_sweep_now(self) -> None:
         """Record a sweep run. Stamped when a sweep is STARTED, not when it
         finishes: a run that is stopped or aborted still spent hours of
         requests, and re-offering it at the next launch would be nagging.
         """
+        now = datetime.now().isoformat(timespec="seconds")
         try:
-            self._qsettings().setValue(
-                self._FINVIZ_SWEEP_LAST_RUN_KEY,
-                datetime.now().isoformat(timespec="seconds"))
+            refresh_state.set_stamp(refresh_state.FINVIZ_SWEEP, now)
+        except Exception as exc:
+            log.debug("Could not write the finviz sweep stamp: %s", exc)
+        try:
+            self._qsettings().setValue(self._FINVIZ_SWEEP_LAST_RUN_KEY, now)
         except Exception as exc:
             log.debug("Could not stamp the finviz sweep run: %s", exc)
 
@@ -5602,34 +5589,21 @@ class MainWindow(QMainWindow):
         """
         close = config.last_market_close()
         try:
-            last_iso = self._qsettings().value(self._OHLCV_LAST_RUN_KEY)
+            legacy = self._qsettings().value(self._OHLCV_LAST_RUN_KEY)
         except Exception as exc:
             log.debug("Could not read last_ohlcv_run_iso: %s", exc)
-            self.log_panel.write_line(
-                "OHLCV: no record of a prior update — running."
-            )
-            return True
+            legacy = None
+        # 9.4.0: the newer of this data folder's refresh_state.json (written by
+        # the app AND by a command-line / scheduled refresh) and the registry.
+        last_iso = refresh_state.effective_stamp(refresh_state.OHLCV, legacy)
         if not last_iso:
             self.log_panel.write_line(
                 "OHLCV: no record of a prior update — running."
             )
             return True
-        try:
-            last = datetime.fromisoformat(str(last_iso))
-        except ValueError:
+        due, last, close = refresh_state.ohlcv_due(last_iso, close)
+        if last is None:
             log.debug("Bad last_ohlcv_run_iso value: %r", last_iso)
-            return True
-
-        # Compare instants. `last` is tz-aware (we stamp aware); `close` is
-        # tz-aware ET. If `last` is somehow naive (older builds), assume it
-        # is local wall-clock and compare against the close in local naive.
-        try:
-            if last.tzinfo is None:
-                close_local = close.astimezone().replace(tzinfo=None)
-                due = last < close_local
-            else:
-                due = last < close
-        except (TypeError, ValueError):
             return True
 
         verb = "running" if due else "current — skipping update"
@@ -5643,11 +5617,13 @@ class MainWindow(QMainWindow):
         """Record the current time as the most recent COMPLETED OHLCV
         update. Stamped as a tz-aware ISO timestamp so the due-check can
         compare instants against the market-close time unambiguously."""
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
         try:
-            self._qsettings().setValue(
-                self._OHLCV_LAST_RUN_KEY,
-                datetime.now().astimezone().isoformat(timespec="seconds"),
-            )
+            refresh_state.set_stamp(refresh_state.OHLCV, now)
+        except Exception as exc:
+            log.debug("Could not write the OHLCV refresh stamp: %s", exc)
+        try:
+            self._qsettings().setValue(self._OHLCV_LAST_RUN_KEY, now)
         except Exception as exc:
             log.debug("Could not write last_ohlcv_run_iso: %s", exc)
 
