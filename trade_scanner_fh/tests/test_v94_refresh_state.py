@@ -118,8 +118,11 @@ def test_the_app_reads_a_stamp_the_command_line_wrote(store, _qapp):
     assert coord._is_nasdaq_refresh_due() is True
     RS.set_stamp(RS.NASDAQ)
     assert coord._is_nasdaq_refresh_due() is False
-    # Stamping from the app writes both places.
+    # Stamping from the app writes both places (the file first removed, so a
+    # stamp written in the same second above can't stand in for it).
+    (store / RS.STATE_FILE).unlink()
     coord._stamp_nasdaq_run_now()
+    assert RS.get_stamp(RS.NASDAQ) is not None
     assert s.set[coord._NASDAQ_LAST_RUN_KEY] == RS.get_stamp(RS.NASDAQ)
 
 
