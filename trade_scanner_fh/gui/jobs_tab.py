@@ -34,6 +34,8 @@ log = logging.getLogger("scanner.gui")
 KINDS = (
     ("preset", "Scan a saved preset"),
     ("spec", "Scan a run-spec file"),
+    ("daily", "Daily refresh (what the app does at launch)"),     # 9.4.0
+    ("refresh", "Data refresh (one of the Data menu's)"),         # 9.4.0
     ("backtest", "Run a backtest config"),
     ("validate", "Validate a run-spec file"),
     ("describe", "Describe (write the filter list)"),
@@ -50,6 +52,8 @@ def kind_of(argv: list) -> str:
         return "preset" if "--preset" in argv else "spec"
     if cmd in ("backtest", "validate", "describe"):
         return cmd
+    if cmd == "refresh" and len(argv) > 1:
+        return "daily" if argv[1] == "daily" else "refresh"
     return "custom"
 
 
@@ -61,8 +65,18 @@ def _opt(argv: list, flag: str) -> str:
 
 
 def build_argv(kind: str, *, preset="", path="", out="", allow_writes=False,
-               custom="", styled=False) -> list:
+               custom="", styled=False, target="", mode="", no_sweeps=False,
+               allow_bulk=False) -> list:
     """The CLI command a form describes (checked later by jobs.normalize_argv)."""
+    if kind in ("daily", "refresh"):
+        argv = ["refresh", "daily" if kind == "daily" else (target or "ohlcv")]
+        if kind == "refresh" and mode:
+            argv += ["--mode", mode]
+        if kind == "daily" and no_sweeps:
+            argv.append("--no-sweeps")
+        if allow_bulk and argv[1] in ("daily", "earnings"):
+            argv.append("--allow-bulk")
+        return argv
     if kind == "preset":
         argv = ["scan", "--preset", preset]
     elif kind == "spec":
@@ -147,6 +161,23 @@ class JobEntryDialog(QDialog):
             "hidden ones behind red-on-fail cells, match colours and Chg (9.2.0).")
         form.addRow("", self.chk_styled)
 
+        # 9.4.0: data refreshes.
+        from .. import refresh as _refresh
+        self.combo_target = QComboBox()
+        for name, tgt in _refresh.TARGETS.items():
+            if name != "daily":
+                self.combo_target.addItem(f"{name} - {tgt.help}", name)
+        form.addRow("Refresh:", self.combo_target)
+        self.combo_mode = QComboBox()
+        form.addRow("Mode:", self.combo_mode)
+        self.chk_no_sweeps = QCheckBox(
+            "Leave out the weekly Finviz sweeps (attributes ~11 h, revisions ~5 h, run "
+            "when due)")
+        form.addRow("", self.chk_no_sweeps)
+        self.chk_bulk = QCheckBox(
+            "Run a bulk-sized earnings refresh (over 1,000 tickers) instead of skipping it")
+        form.addRow("", self.chk_bulk)
+
         self.edit_custom = QLineEdit()
         self.edit_custom.setPlaceholderText(
             'e.g. scan --spec "C:\\specs\\momo.json" --out "C:\\results\\momo.xlsx"')
@@ -172,6 +203,11 @@ class JobEntryDialog(QDialog):
         form.addRow("", self.chk_enabled)
         lay.addLayout(form)
 
+        self.timing = QLabel()                  # 9.4.0: a price update at a bad time
+        self.timing.setWordWrap(True)
+        self.timing.setStyleSheet("color: #ff9800; font-size: 11px;")
+        lay.addWidget(self.timing)
+
         self.preview = QLabel()
         self.preview.setWordWrap(True)
         self.preview.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -193,7 +229,14 @@ class JobEntryDialog(QDialog):
         self.combo_preset.currentIndexChanged.connect(self._refresh)
         self.chk_writes.toggled.connect(self._refresh)
         self.chk_styled.toggled.connect(self._refresh)
-        self._refresh()
+        self.combo_target.currentIndexChanged.connect(self._on_target)
+        self.combo_mode.currentIndexChanged.connect(self._refresh)
+        self.chk_no_sweeps.toggled.connect(self._refresh)
+        self.chk_bulk.toggled.connect(self._refresh)
+        self.time_edit.timeChanged.connect(self._refresh)
+        for chk in self.day_checks:
+            chk.toggled.connect(self._refresh)
+        self._on_target()
 
     # ── state ────────────────────────────────────────────────────────────
 
@@ -203,6 +246,17 @@ class JobEntryDialog(QDialog):
         self.combo_kind.setCurrentIndex([k for k, _l in KINDS].index(kind))
         if kind == "custom":
             self.edit_custom.setText(job.command_line())
+        elif kind in ("daily", "refresh"):
+            if kind == "refresh":
+                i = self.combo_target.findData(job.argv[1])
+                if i >= 0:
+                    self.combo_target.setCurrentIndex(i)
+                self._fill_modes()
+                mode = _opt(job.argv, "--mode")
+                if mode and self.combo_mode.findData(mode) >= 0:
+                    self.combo_mode.setCurrentIndex(self.combo_mode.findData(mode))
+            self.chk_no_sweeps.setChecked("--no-sweeps" in job.argv)
+            self.chk_bulk.setChecked("--allow-bulk" in job.argv)
         else:
             preset = _opt(job.argv, "--preset")
             if preset:
@@ -228,7 +282,11 @@ class JobEntryDialog(QDialog):
                           out=self.edit_out.text().strip(),
                           allow_writes=self.chk_writes.isChecked(),
                           custom=self.edit_custom.text().strip(),
-                          styled=self.chk_styled.isChecked())
+                          styled=self.chk_styled.isChecked(),
+                          target=self.combo_target.currentData() or "",
+                          mode=self.combo_mode.currentData() or "",
+                          no_sweeps=self.chk_no_sweeps.isChecked(),
+                          allow_bulk=self.chk_bulk.isChecked())
 
     def days(self) -> list:
         return [i for i, c in enumerate(self.day_checks) if c.isChecked()]
@@ -237,8 +295,27 @@ class JobEntryDialog(QDialog):
         t = self.time_edit.time()
         return f"{t.hour():02d}:{t.minute():02d}"
 
+    def _fill_modes(self):
+        from .. import refresh as _refresh
+        tgt = _refresh.TARGETS.get(self.combo_target.currentData() or "")
+        keep = self.combo_mode.currentData()     # a loaded job's mode survives a refill
+        self.combo_mode.blockSignals(True)
+        self.combo_mode.clear()
+        for m in (tgt.modes if tgt else ()):
+            self.combo_mode.addItem(m, m)
+        if keep and self.combo_mode.findData(keep) >= 0:
+            self.combo_mode.setCurrentIndex(self.combo_mode.findData(keep))
+        self.combo_mode.blockSignals(False)
+
+    def _on_target(self):
+        self._fill_modes()
+        self._refresh()
+
     def _refresh(self):
         k = self.kind()
+        refresh_rows = {"daily": (self.chk_no_sweeps, self.chk_bulk),
+                        "refresh": (self.combo_target, self.combo_mode)
+                        + ((self.chk_bulk,) if self.combo_target.currentData() == "earnings" else ())}
         show = {
             "preset": (self.combo_preset, self._out_row, self.chk_writes, self.chk_styled),
             "spec": (self._path_row, self._out_row, self.chk_writes, self.chk_styled),
@@ -246,10 +323,19 @@ class JobEntryDialog(QDialog):
             "validate": (self._path_row,),
             "describe": (self._out_row,),
             "custom": (self.edit_custom,),
-        }[k]
+        }.get(k, refresh_rows.get(k, ()))
+        if k == "refresh" and self.combo_mode.count() == 0:
+            show = tuple(w for w in show if w is not self.combo_mode)
         for w in (self.combo_preset, self._path_row, self._out_row, self.chk_writes,
-                  self.chk_styled, self.edit_custom):
+                  self.chk_styled, self.edit_custom, self.combo_target, self.combo_mode,
+                  self.chk_no_sweeps, self.chk_bulk):
             self._form.setRowVisible(w, w in show)
+        try:
+            notes = jobs.timing_warnings(self.at(), self.days(), self.argv())
+        except jobs.JobError:
+            notes = []
+        self.timing.setText("\n".join(f"Note: {n}" for n in notes))
+        self.timing.setVisible(bool(notes))
         name = self.edit_name.text().strip() or "job"
         self.edit_out.setPlaceholderText({
             "preset": str(jobs.default_results_dir() / f"{jobs.slug(name)}.csv"),
@@ -297,7 +383,9 @@ class BackgroundJobsTab(QWidget):
             "Background jobs run through Windows Task Scheduler at the set time on "
             "the checked days, <b>whether or not the app is open</b> (while you are "
             "logged on). Anything the command line can run can be scheduled: a "
-            "preset or spec scan, a backtest, validate, describe. Each run shows a "
+            "preset or spec scan, a data refresh (9.4.0; the daily refresh is what the "
+            "app does at launch - while the app is open, the app runs it), a backtest, "
+            "validate, describe. Each run shows a "
             "toast and keeps a record. The same jobs are managed by "
             "<code>Trade_Scanner_CLI schedule</code>.")
         intro.setWordWrap(True)

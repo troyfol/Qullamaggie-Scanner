@@ -85,6 +85,10 @@ class JobWatcher(QObject):
             return []
         for path, rec in found:
             self.seen.add(str(path))
+            # 9.4.0: a refresh the app ran itself (it toasted and logged it),
+            # and the job run that only handed it over, need no bar.
+            if rec.get("ran_in") == "app" or rec.get("handed_off"):
+                continue
             try:
                 self.win._on_background_job_finished(rec)
             except Exception as exc:                      # noqa: BLE001

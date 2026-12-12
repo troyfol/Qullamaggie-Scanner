@@ -45,11 +45,16 @@ EXE_NAMES = ("trade_scanner_cli", "trade_scanner_cli.exe")
 BUILTINS = ("help", "presets", "history", "clear", "version")
 WINDOW_COMMANDS = ("scan", "validate")
 PROCESS_COMMANDS = ("backtest", "describe", "schedule")
-WORDS = ["scan", "validate", "describe", "backtest", "schedule", "help", "presets",
+WORDS = ["scan", "validate", "describe", "backtest", "schedule", "refresh", "help", "presets",
          "history", "clear", "version", "--spec", "--preset", "--out", "--styled",
          "--toast", "--label", "--allow-writes", "--quiet", "--config", "add", "list",
          "remove", "enable", "disable", "run", "runs", "sync", "--at", "--days", "--all",
-         "--last", "--replace", "--disabled"]
+         "--last", "--replace", "--disabled",
+         # 9.4.0: refresh
+         "daily", "universe", "ohlcv", "splits", "nasdaq", "yahoo-dates", "earnings", "zacks",
+         "finviz", "finnhub", "reconcile", "sector-map", "attributes", "revisions", "status",
+         "stop", "daily-refresh", "--force", "--mode", "--tickers", "--deep", "--missing-only",
+         "--allow-bulk", "--with-finnhub", "--no-sweeps", "--no-overwrite", "--name"]
 
 HELP = """Commands (the same as Trade_Scanner_CLI, without the exe name):
   scan --preset NAME | --spec FILE [--out FILE] [--styled] [--toast] [--label TEXT] [--allow-writes]
@@ -57,7 +62,9 @@ HELP = """Commands (the same as Trade_Scanner_CLI, without the exe name):
   validate --spec FILE        check a spec and show what it would scan
   backtest --config FILE [--out DIR]
   describe [--out FILE]
-  schedule add|list|remove|enable|disable|run|runs|sync ...
+  schedule add|list|remove|enable|disable|run|runs|sync|daily-refresh ...
+  refresh daily|universe|ohlcv|nasdaq|earnings|attributes|revisions|... [options] | status | stop
+      Runs in this app (the data refreshes; `refresh daily` = what the app does at launch).
 Panel: help, presets, history, clear, version.   Up/Down: history.   Tab: complete.
 Quote names with spaces: scan --preset "breakout 1d-6m"."""
 
@@ -192,7 +199,8 @@ class CommandPanel(QWidget):
     # ── running ──────────────────────────────────────────────────────────
 
     def busy(self) -> bool:
-        return self._proc is not None or self._window_run is not None
+        return (self._proc is not None or self._window_run is not None
+                or getattr(self, "_refreshing", False))
 
     def _set_busy(self, busy: bool) -> None:
         self.btn_stop.setEnabled(busy)
@@ -221,6 +229,8 @@ class CommandPanel(QWidget):
             return self._scan_in_window(argv)
         if cmd == "validate":
             return self._validate(argv)
+        if cmd == "refresh":
+            return self._refresh(argv)
         if cmd in PROCESS_COMMANDS:
             return self._run_process(argv)
         self.echo(f"Unknown command {argv[0]!r}. Type help.", "err")
@@ -470,7 +480,48 @@ class CommandPanel(QWidget):
         if callable(refresh) and argv and argv[0] in ("backtest",):
             refresh()
 
+    # ── refresh: in this app (9.4.0) ─────────────────────────────────────
+
+    def _refresh(self, argv: list) -> None:
+        """`refresh ...` runs the data refresh inside the app, on a thread (a
+        command-line process would be refused: the app holds the store)."""
+        from .. import cli, refresh_state
+        args = self._parse(argv)
+        if args is None:
+            return
+        ar = getattr(self.win, "_app_refresh", None)
+        if ar is None:
+            return self.echo("Data refreshes are not available in this window.", "err")
+        if args.target == "status":
+            if ar.running():
+                return self.echo(refresh_state.describe(refresh_state.read_status()), "info")
+            return self.echo("No data refresh is running in the app.", "info")
+        if args.target == "stop":
+            if ar.stop():
+                return self.echo("Asked the data refresh to stop at the next ticker.", "info")
+            return self.echo("No data refresh is running in the app.", "info")
+        problems = cli._refresh_problems(args)
+        if problems:
+            return self.echo("; ".join(problems), "err")
+        why = ar.start(args.target, cli._refresh_options(args), origin="command",
+                       on_line=lambda ln: self.echo(ln), on_done=self._on_refresh_done)
+        if why:
+            return self.echo(f"Not started: {why}.", "err")
+        self._refreshing = True
+        self._set_busy(True)
+        self.echo("Running in the app; Stop stops it at the next ticker.", "info")
+
+    def _on_refresh_done(self, report: dict) -> None:
+        from .. import refresh
+        self._refreshing = False
+        self._set_busy(False)
+        self.echo(refresh.summary_line(report), "info" if report.get("ok") else "err")
+
     def stop(self) -> None:
+        ar = getattr(self.win, "_app_refresh", None)
+        if getattr(self, "_refreshing", False) and ar is not None and ar.stop():
+            self.echo("Stopping the data refresh at the next ticker…", "info")
+            return
         if self._proc is not None:
             self.echo("Stopping…", "info")
             self._proc.kill()

@@ -93,8 +93,11 @@ def test_the_form_shows_only_the_fields_its_command_uses(_qapp, tab_env):
                    "backtest": (False, True, True, False, False),
                    "validate": (False, True, False, False, False),
                    "describe": (False, False, True, False, False),
-                   "custom": (False, False, False, False, True)}
-    dlg.combo_kind.setCurrentIndex(5)
+                   "custom": (False, False, False, False, True),
+                   # 9.4.0: the refresh kinds show their own rows only.
+                   "daily": (False, False, False, False, False),
+                   "refresh": (False, False, False, False, False)}
+    dlg.combo_kind.setCurrentIndex([k for k, _l in KINDS].index("custom"))
     dlg.edit_custom.setText('scan --spec "C:\\a b\\s.json" --out x.csv')
     assert dlg.argv() == ["scan", "--spec", "C:\\a b\\s.json", "--out", "x.csv"]
     dlg.close()

@@ -335,6 +335,11 @@ class MainWindow(QMainWindow):
         from .job_watch import JobWatcher
         self._job_watcher = JobWatcher(self)
         self._job_watcher.start()
+        # 9.4.0: data refreshes handed over by a scheduled job (the app holds
+        # the store, so the job can't write it) and typed in the Command tab
+        # run here, on a thread. The hand-off poll starts in _startup.
+        from .app_refresh import AppRefresh
+        self._app_refresh = AppRefresh(self)
 
         self._startup()
 
@@ -2023,6 +2028,10 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(25_000, self._maybe_prompt_revisions_sweep)
             # 9.1.0: background jobs follow the app if its folder moved.
             QTimer.singleShot(30_000, self._maybe_resync_jobs)
+            # 9.4.0: run data refreshes a scheduled job handed to the app.
+            ar = getattr(self, "_app_refresh", None)
+            if ar is not None:
+                ar.start_polling()
         except Exception as exc:
             log.debug("Could not schedule the finviz sweep due-check: %s", exc)
         # Audit 2026-08-12 (SEC-2): main() logs the rejected data-dir override
@@ -2252,6 +2261,35 @@ class MainWindow(QMainWindow):
         # The startup OHLCV update just finished — the launch prefetch
         # can run now without contending with UpdateWorker's writes.
         self._maybe_start_ohlcv_prefetch()
+
+    def _reload_after_data_refresh(self) -> None:
+        """9.4.0: re-read what the window caches after a data refresh ran in
+        the app (handed over by a scheduled job, or typed in the Command tab):
+        the universe and the tickers with prices, the latest-data date, and
+        every skip list — the refresh saved the tickers it found uncovered,
+        and an out-of-date set here would drop them at the next save."""
+        self._latest_data_date_cache = None
+        try:
+            universe = load_universe()
+            self._universe_df = universe
+            all_syms = [s for s in universe["symbol"].tolist()
+                        if isinstance(s, str) and s.strip()]
+            _cached = cached_symbols()
+            self._symbols = [s for s in all_syms if s in _cached]
+        except FileNotFoundError as exc:
+            log.debug("universe reload after the data refresh skipped: %s", exc)
+        for loader in ("_load_blacklist", "_load_zacks_blacklist", "_load_finnhub_blacklist",
+                       "_load_finviz_blacklist", "_load_finviz_snapshot_blacklist"):
+            try:
+                getattr(self, loader)()
+            except Exception as exc:                      # noqa: BLE001
+                log.warning("%s after the data refresh failed: %s", loader, exc)
+        try:
+            self._update_label.setText(
+                f"OHLCV: {len(self._symbols)} cached, refreshed {datetime.now():%H:%M}")
+            self._mark_update_label_suspects()
+        except Exception as exc:                          # noqa: BLE001
+            log.debug("update label after the data refresh: %s", exc)
 
     def _maybe_start_ohlcv_prefetch(self) -> None:
         """Start the one-shot launch-time OHLCV cache prefetch (F5) when
@@ -9165,6 +9203,8 @@ class MainWindow(QMainWindow):
             # ("QThread: Destroyed while thread is still running") and can
             # fire its signals into a torn-down window.
             getattr(self, "_cookie_wait_worker", None),
+            # 9.4.0: an in-app data refresh (hand-off / Command tab).
+            getattr(getattr(self, "_app_refresh", None), "thread", None),
         ]
         # Persist window geometry so the next launch restores size + position
         # instead of force-centering at a fixed 1500x900 (see main()).
@@ -9432,6 +9472,60 @@ def _prompt_schema_mismatch(status, stamped, expected, parent=None) -> bool:
     return True
 
 
+STOP_WAIT_SEC = 180
+
+
+def _wait_out_data_refresh() -> bool:
+    """9.4.0: another process holds the store. When it is a data refresh (the
+    command line, or a scheduled job), say what it is doing and offer to stop
+    it; True when this launch may go on (the guard is now ours)."""
+    import time as _time
+    from .. import refresh_state, single_instance
+    st = refresh_state.running_status()
+    if not st:
+        QMessageBox.warning(
+            None, "Trade Scanner FH",
+            "Trade Scanner FH is already running with this data folder:\n"
+            f"{config.DATA_DIR}\n\n"
+            "Switch to the open window, or close it before starting another "
+            "copy. Two copies would both write to the same files.\n\n"
+            "If no window is open, a command-line or scheduled run that "
+            "writes to the store is in progress; start the app when it "
+            "finishes.",
+        )
+        return False
+    box = QMessageBox(QMessageBox.Icon.Information, "Trade Scanner FH",
+                      "A data refresh is running on this data folder:\n\n"
+                      f"{refresh_state.describe(st)}\n\n"
+                      "The app can't open while it writes the store. Stop it and open "
+                      "the app? It stops at the next ticker; everything already fetched "
+                      "is kept, and the next refresh picks up the rest.")
+    stop_btn = box.addButton("Stop it and open the app", QMessageBox.ButtonRole.AcceptRole)
+    box.addButton("Leave it running", QMessageBox.ButtonRole.RejectRole)
+    box.exec()
+    if box.clickedButton() is not stop_btn:
+        return False
+    refresh_state.request_stop()
+    from PyQt6.QtWidgets import QProgressDialog
+    dlg = QProgressDialog("Stopping the data refresh...", None, 0, 0)
+    dlg.setWindowTitle("Trade Scanner FH")
+    dlg.setMinimumDuration(0)
+    dlg.show()
+    deadline = _time.monotonic() + STOP_WAIT_SEC
+    try:
+        while _time.monotonic() < deadline:
+            QApplication.processEvents()
+            if single_instance.acquire(config.DATA_DIR):
+                return True
+            _time.sleep(0.25)
+    finally:
+        dlg.close()
+    QMessageBox.warning(None, "Trade Scanner FH",
+                        "The data refresh has not stopped yet (it finishes the ticker in "
+                        "hand first). Try opening the app again in a minute.")
+    return False
+
+
 def main():
     # Suppress DPI awareness warning on Windows multi-monitor setups
     import os
@@ -9445,17 +9539,10 @@ def main():
     from .. import single_instance
     if not single_instance.acquire(config.DATA_DIR):
         _app = QApplication.instance() or QApplication(sys.argv)
-        QMessageBox.warning(
-            None, "Trade Scanner FH",
-            "Trade Scanner FH is already running with this data folder:\n"
-            f"{config.DATA_DIR}\n\n"
-            "Switch to the open window, or close it before starting another "
-            "copy. Two copies would both write to the same files.\n\n"
-            "If no window is open, a command-line or scheduled run that "
-            "writes to the store is in progress; start the app when it "
-            "finishes.",
-        )
-        return
+        # 9.4.0: a data refresh holding the store says what it is doing and
+        # can be stopped from here; anything else gets the old message.
+        if not _wait_out_data_refresh():
+            return
 
     # Create scanner_data/ subdirs now that we're at a real entry point
     # (config.py no longer does this at import time).

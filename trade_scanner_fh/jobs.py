@@ -809,6 +809,8 @@ def run_job(name: str, *, toast: bool = True) -> int:
               "summary": summary, "log": str(log_path), "output": str(out_path)}
     if isinstance(payload, dict) and payload.get("outputs"):
         record["results"] = payload["outputs"]
+    if isinstance(payload, dict) and payload.get("handed_off"):
+        record["handed_off"] = True          # 9.4.0: the open app runs it
     # Whether Windows accepted the toast goes in the record, so a run whose
     # notification never appeared can be told apart from one that never ran.
     record["toast_shown"] = bool(notify.toast(summary, warning=warning)) if toast else None
@@ -817,6 +819,33 @@ def run_job(name: str, *, toast: bool = True) -> int:
                                     json.dumps(record, indent=1, default=str))
         _prune(folder)
     return code
+
+
+def record_app_run(name: str, report: dict, *, summary: str, warning: bool) -> Optional[Path]:
+    """9.4.0: the record of a refresh the OPEN APP ran for this job (the job's
+    own run only handed it over). Written like a runner's record, with
+    `ran_in: "app"`, so `schedule runs` and the Jobs tab show the outcome."""
+    folder = runs_dir(name)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    job = None
+    with contextlib.suppress(JobError):
+        job = find(load_jobs(), name)
+    now = datetime.now()
+    rec = {"job": name, "argv": list(job.argv) if job else ["refresh", report.get("target")],
+           "started": report.get("started") or now.isoformat(timespec="seconds"),
+           "finished": report.get("finished") or now.isoformat(timespec="seconds"),
+           "seconds": report.get("seconds"), "exit_code": int(report.get("exit_code", 1) or 0),
+           "ok": bool(report.get("ok")) and not warning, "summary": summary,
+           "ran_in": "app", "toast_shown": None}
+    path = folder / f"{now:%Y%m%d-%H%M%S}.json"
+    with contextlib.suppress(OSError):
+        _config().atomic_write_text(path, json.dumps(rec, indent=1, default=str))
+        _prune(folder)
+        return path
+    return None
 
 
 def runner_main(argv=None) -> int:
