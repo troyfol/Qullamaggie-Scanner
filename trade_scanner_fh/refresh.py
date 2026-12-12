@@ -814,6 +814,10 @@ def run(target: str, opts: Optional[Options] = None, *,
                            + ", ".join(TARGETS), EXIT_REFUSED)
     r = run_obj or Run(target, opts, on_line=on_line, job=job)
     refresh_state.clear_stop()
+    # A fresh status file: write_status merges, and the last run's "finished"
+    # would make this one look finished to `refresh status` / `refresh stop` and
+    # the app's "already running" message (found in the 2026-12-12 smoke).
+    refresh_state.clear_status()
     handler = _open_log()
     done = threading.Event()
     watcher = threading.Thread(target=_watch_stop, args=(r, done), name="refresh-stop", daemon=True)

@@ -219,6 +219,25 @@ def test_a_stop_request_stops_the_chain(world, monkeypatch):
     assert not RS.stop_requested()                       # cleared at the end
 
 
+def test_a_new_run_does_not_inherit_the_last_runs_finished_status(world, monkeypatch):
+    """Found in the 2026-12-12 smoke: the status file merged, so a running
+    refresh still said "finished" from the run before it and `refresh status`,
+    `refresh stop` and the app's stop-and-open saw nothing running."""
+    from trade_scanner_fh import data_engine
+    R.run("universe")
+    assert RS.read_status().get("finished") is True
+    seen = {}
+
+    def during(*a, **k):
+        seen.update(RS.read_status())
+        return {"anchors": 0, "seam_tickers": 0}
+    monkeypatch.setattr(data_engine, "rebuild_split_artifacts", during)
+    R.run("splits")
+    assert seen.get("target") == "splits" and not seen.get("finished")
+    assert seen.get("step") == "Split artifacts"
+    assert RS.read_status().get("finished") is True
+
+
 @pytest.mark.parametrize("opts,expect", [
     (R.Options(missing_only=True), {"AAA", "BBB", "CCC", "DDD", "ETF1"}),
     (R.Options(tickers=("aaa", "bbb")), {"AAA", "BBB"}),
