@@ -9,6 +9,16 @@ Source stamp on every consumer row is ``"nasdaq"``.
 Pacing: one HTTP call per calendar day in the [today−days_back,
 today+days_forward] window, weekdays only. Default 90/90 yields
 ~131 calls at 1s pacing → ~2 minutes.
+
+9.4.0 (BUG-9.3.0-01): Nasdaq publishes its calendar about eight weeks ahead
+and answers `"data": null` for every later date. finance-calendars turned
+that into a TypeError, so each sweep counted ~25 of its ~130 days as failed,
+tripped the 10% success limit, was never marked done and re-ran at every
+launch (every 9.x launch log, 2026-12-03 → 06). `fetch_calendar_day` now
+does the request itself — same URL and headers as the library — with a
+timeout (the library has none, so a stalled connection could hang a sweep),
+reads a null calendar as "not published yet", and only a real fetch problem
+counts as an error.
 """
 from __future__ import annotations
 
@@ -24,6 +34,60 @@ from . import earnings_cache as ec
 from . import earnings_raw
 
 log = logging.getLogger("scanner.nasdaq_fill")
+
+CALENDAR_URL = "https://api.nasdaq.com/api/calendar/earnings"
+FETCH_TIMEOUT_SEC = 30
+FETCH_RETRY_WAIT_SEC = 5.0
+
+
+class CalendarFetchError(RuntimeError):
+    """A calendar day could not be read (network, HTTP status, bad reply)."""
+
+
+def _request_day(day: date, timeout: float):
+    import requests
+    from finance_calendars.finance_calendars import headers
+    r = requests.get(CALENDAR_URL, headers=headers,
+                     params={"date": day.strftime("%Y-%m-%d")}, timeout=timeout)
+    if r.status_code != 200:
+        raise CalendarFetchError(f"HTTP {r.status_code}")
+    try:
+        return r.json()
+    except ValueError as exc:
+        raise CalendarFetchError(f"not JSON ({exc})") from exc
+
+
+def fetch_calendar_day(day: date, *, timeout: float = FETCH_TIMEOUT_SEC,
+                       retries: int = 1) -> Optional[pd.DataFrame]:
+    """One day of Nasdaq's earnings calendar, indexed by symbol (the shape
+    finance-calendars returns), or None when Nasdaq has published nothing
+    for that date. Raises CalendarFetchError when the day can't be read; a
+    network error is retried `retries` times first."""
+    attempt = 0
+    while True:
+        try:
+            payload = _request_day(day, timeout)
+            break
+        except CalendarFetchError:
+            raise
+        except Exception as exc:                     # network: retry once
+            if attempt >= retries:
+                raise CalendarFetchError(f"{type(exc).__name__}: {exc}") from exc
+            attempt += 1
+            time.sleep(FETCH_RETRY_WAIT_SEC)
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if data is None:
+        return None                                   # not published (yet)
+    if not isinstance(data, dict):
+        raise CalendarFetchError(f"unexpected reply: data is {type(data).__name__}")
+    rows = data.get("rows")
+    if rows is None:
+        return None
+    cols = data.get("headers")
+    df = pd.DataFrame(rows, columns=list(cols) if isinstance(cols, dict) else cols)
+    if len(df) and "symbol" in df.columns:
+        df = df.set_index("symbol")
+    return df
 
 
 def bulk_fill_nasdaq(
@@ -42,10 +106,9 @@ def bulk_fill_nasdaq(
     Cross-references results against ``universe_symbols`` so only known
     tickers are stored. Much faster than per-ticker yfinance calls.
 
-    Returns ``(filled_count, error_count)``.
+    Returns ``(filled_count, error_count)``. Days Nasdaq has not published
+    yet are not errors (9.4.0): they are counted and logged apart.
     """
-    from finance_calendars.finance_calendars import get_earnings_by_date
-
     universe_set = set(universe_symbols) - blacklist
     today = date.today()
     start = today - timedelta(days=days_back)
@@ -66,6 +129,7 @@ def bulk_fill_nasdaq(
     ticker_dates: dict[str, list[date]] = {}
     raw_rows: list[dict] = []
     errors = 0
+    unpublished: list[date] = []
     run_id = earnings_raw.new_run_id()
 
     for i, day in enumerate(dates):
@@ -74,8 +138,10 @@ def bulk_fill_nasdaq(
             break
 
         try:
-            df = get_earnings_by_date(day)
-            if df is not None and not df.empty:
+            df = fetch_calendar_day(day)
+            if df is None:
+                unpublished.append(day)
+            elif not df.empty:
                 # finance-calendars indexes by 'symbol'.
                 for sym in df.index:
                     sym_upper = str(sym).upper()
@@ -86,7 +152,7 @@ def bulk_fill_nasdaq(
                             "calendar_date": pd.Timestamp(day),
                         })
         except Exception as exc:
-            log.debug("Calendar fetch failed for %s: %s", day.isoformat(), exc)
+            log.info("Nasdaq calendar %s could not be read: %s", day.isoformat(), exc)
             errors += 1
 
         if progress_cb:
@@ -136,6 +202,10 @@ def bulk_fill_nasdaq(
             log.warning("Reconcile after Nasdaq bulk failed: %s", exc)
 
     filled = len(new_rows)
+    if unpublished:
+        log.info("Nasdaq bulk fill: %d day(s) not published yet (%s .. %s) - "
+                 "not errors", len(unpublished), unpublished[0].isoformat(),
+                 unpublished[-1].isoformat())
     log.info("Nasdaq bulk fill: %d tickers updated, %d day-fetch errors",
              filled, errors)
     return filled, errors

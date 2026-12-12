@@ -67,8 +67,8 @@ def test_bulk_fill_nasdaq_writes_consumer_and_raw(tmp_world, monkeypatch):
             index=pd.Index(syms, name="symbol"),
         )
 
-    import finance_calendars.finance_calendars as fc
-    monkeypatch.setattr(fc, "get_earnings_by_date", fake_get_earnings_by_date)
+    monkeypatch.setattr(nasdaq_fill, "fetch_calendar_day",
+                        lambda d, **_: fake_get_earnings_by_date(d))
 
     filled, errors = nasdaq_fill.bulk_fill_nasdaq(
         universe, blacklist=set(), days_back=30, days_forward=30, delay=0,
@@ -99,8 +99,8 @@ def test_bulk_fill_nasdaq_skips_blacklist(tmp_world, monkeypatch):
             index=pd.Index(["AAPL", "BAD"], name="symbol"),
         )
 
-    import finance_calendars.finance_calendars as fc
-    monkeypatch.setattr(fc, "get_earnings_by_date", fake_get_earnings_by_date)
+    monkeypatch.setattr(nasdaq_fill, "fetch_calendar_day",
+                        lambda d, **_: fake_get_earnings_by_date(d))
 
     filled, _ = nasdaq_fill.bulk_fill_nasdaq(
         ["AAPL", "BAD"], blacklist={"BAD"},
@@ -122,8 +122,8 @@ def test_bulk_fill_nasdaq_filters_to_universe(tmp_world, monkeypatch):
             index=pd.Index(["AAPL", "OBSCURE_PENNY"], name="symbol"),
         )
 
-    import finance_calendars.finance_calendars as fc
-    monkeypatch.setattr(fc, "get_earnings_by_date", fake_get_earnings_by_date)
+    monkeypatch.setattr(nasdaq_fill, "fetch_calendar_day",
+                        lambda d, **_: fake_get_earnings_by_date(d))
 
     nasdaq_fill.bulk_fill_nasdaq(
         ["AAPL"], blacklist=set(),  # OBSCURE_PENNY not in universe
@@ -138,8 +138,8 @@ def test_bulk_fill_nasdaq_calendar_exception_counts_as_day_error(tmp_world, monk
     def fake_get_earnings_by_date(d):
         raise RuntimeError("upstream is down")
 
-    import finance_calendars.finance_calendars as fc
-    monkeypatch.setattr(fc, "get_earnings_by_date", fake_get_earnings_by_date)
+    monkeypatch.setattr(nasdaq_fill, "fetch_calendar_day",
+                        lambda d, **_: fake_get_earnings_by_date(d))
 
     filled, errors = nasdaq_fill.bulk_fill_nasdaq(
         ["AAPL"], blacklist=set(), days_back=3, days_forward=2, delay=0,
@@ -155,8 +155,8 @@ def test_bulk_fill_nasdaq_stop_flag_halts_loop(tmp_world, monkeypatch):
         seen_days.append(d)
         return pd.DataFrame()
 
-    import finance_calendars.finance_calendars as fc
-    monkeypatch.setattr(fc, "get_earnings_by_date", fake_get_earnings_by_date)
+    monkeypatch.setattr(nasdaq_fill, "fetch_calendar_day",
+                        lambda d, **_: fake_get_earnings_by_date(d))
 
     stop = [False]
     call_count = {"n": 0}
@@ -188,8 +188,8 @@ def test_bulk_fill_nasdaq_triggers_reconcile_after_write(tmp_world, monkeypatch)
             index=pd.Index(["AAPL"], name="symbol"),
         )
 
-    import finance_calendars.finance_calendars as fc
-    monkeypatch.setattr(fc, "get_earnings_by_date", fake_get_earnings_by_date)
+    monkeypatch.setattr(nasdaq_fill, "fetch_calendar_day",
+                        lambda d, **_: fake_get_earnings_by_date(d))
 
     from trade_scanner_fh import earnings_reconcile
     reconcile_calls: list = []

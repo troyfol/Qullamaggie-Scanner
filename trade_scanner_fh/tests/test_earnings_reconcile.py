@@ -760,8 +760,8 @@ def test_audit_fix_zacks_then_nasdaq_round_trip_reconciles_under_new_chain(tmp_p
             )
         return pd.DataFrame()
 
-    import finance_calendars.finance_calendars as fc
-    monkeypatch.setattr(fc, "get_earnings_by_date", fake_get_earnings_by_date)
+    monkeypatch.setattr(nasdaq_fill, "fetch_calendar_day",
+                        lambda d, **_: fake_get_earnings_by_date(d))
     monkeypatch.setattr(nasdaq_fill.time, "sleep", lambda *_: None)
 
     nasdaq_fill.bulk_fill_nasdaq(
