@@ -1,0 +1,889 @@
+"""Data refreshes without the app window (9.4.0) — Qt-free.
+
+`Trade_Scanner_CLI refresh <target>` and a scheduled refresh job run these;
+so does the app itself when a scheduled refresh is handed to it while it is
+open, and the app's Command tab. Every target mirrors the Data-menu action it
+is named after, using the same fill functions:
+
+* `daily` — what the app does when you open it: the store passes, the
+  universe (7-day guard), the OHLCV update (skipped when no close has
+  happened since the last one), the split artifacts, the Nasdaq calendar
+  sweep (once a day; the Yahoo slice after it), the earnings smart refresh
+  (finviz + zacks). Then, when due, the two long sweeps the app OFFERS at
+  launch: finviz attributes (weekly, ~11 h) and estimate revisions (weekly,
+  ~5 h) — owner decision 2026-12-11; `--no-sweeps` leaves them out.
+* `universe`, `ohlcv` (`--force`, `--missing-only`, `--deep N`), `splits`,
+  `nasdaq`, `yahoo-dates`, `earnings` (the smart refresh), `zacks` /
+  `finviz` / `finnhub` (`--mode bulk|gap`, or `--tickers`), `reconcile`,
+  `sector-map` (`--mode bulk|gap`), `attributes` (`--mode stale|gap`),
+  `revisions`.
+
+Nobody can answer a dialog here, so where the app would ask:
+* an earnings smart refresh over ZACKS_SMART_REFRESH_BULK_THRESHOLD tickers
+  is skipped and reported (`--allow-bulk` runs it);
+* a Zacks block stops Zacks only (the app would open Firefox for cookies);
+* no Zacks cookies / no Finnhub key: that source is skipped and reported;
+* a store whose schema version doesn't match this build is refused.
+
+The caller holds the store's one-copy guard (`single_instance.hold`); this
+module never takes it. Progress goes to `refresh_state` (status file), a
+stop request is honoured at the next ticker, and every line goes to
+`logs/refresh_<stamp>.log`.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+import traceback
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Optional
+
+from . import app_prefs, config, refresh_state
+
+log = logging.getLogger("scanner.refresh")
+
+EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_STORE = 0, 1, 3, 4
+STATUS_EVERY_SEC = 2.0
+STOP_POLL_SEC = 2.0
+ZACKS_DELAY_SEC = 1.5            # the app's ZacksFillWorker defaults
+ZACKS_CONSEC_ERROR_LIMIT = 5
+BACKOFF_THRESHOLD, BACKOFF_WAIT, MAX_RETRIES = 10, 30, 3   # the app's session defaults
+RUN_LABEL = "scheduled refresh"  # names the run in the suspect-session record
+
+
+class RefreshError(Exception):
+    def __init__(self, message: str, code: int = EXIT_ERROR):
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass
+class Target:
+    name: str
+    title: str
+    help: str
+    modes: tuple = ()
+
+
+TARGETS = {t.name: t for t in (
+    Target("daily", "Daily refresh",
+           "what the app does at launch, then the weekly sweeps when due"),
+    Target("universe", "Universe refresh", "the ticker universe (7-day guard; --force)"),
+    Target("ohlcv", "OHLCV update",
+           "prices: the launch update (--force, --missing-only, --deep N, --tickers)"),
+    Target("splits", "Split artifacts", "rebuild the split seam list and momentum anchors"),
+    Target("nasdaq", "Nasdaq calendar", "the Nasdaq earnings-calendar sweep (+-90 days)"),
+    Target("yahoo-dates", "Yahoo dates", "the daily Yahoo slice of report dates"),
+    Target("earnings", "Earnings smart refresh",
+           "finviz + zacks for the tickers due (--allow-bulk, --with-finnhub)"),
+    Target("zacks", "Zacks earnings", "Zacks fill (--mode bulk|gap|smart, or --tickers)",
+           ("bulk", "gap", "smart")),
+    Target("finviz", "Finviz earnings", "Finviz fill (--mode bulk|gap|smart, or --tickers)",
+           ("bulk", "gap", "smart")),
+    Target("finnhub", "Finnhub earnings", "Finnhub fill (--mode bulk|gap|smart, or --tickers)",
+           ("bulk", "gap", "smart")),
+    Target("reconcile", "Reconcile dates", "rebuild earnings_dates.parquet from every source"),
+    Target("sector-map", "Sector map", "the sector map (--mode bulk|gap)", ("bulk", "gap")),
+    Target("attributes", "Finviz attributes",
+           "finviz attributes, sector and industry (--mode stale|gap; ~4 s a ticker)",
+           ("stale", "gap")),
+    Target("revisions", "Estimate revisions", "the estimate-revisions sweep (~4 s a ticker)"),
+)}
+
+# What each source's skip list is, where it lives, and how it is combined.
+_SKIP_FILES = {
+    "ohlcv": (lambda: Path(config.DATA_DIR) / "blacklist.txt", "csv", "blacklist"),
+    "zacks": (lambda: Path(config.DATA_DIR) / "zacks_blacklist.txt", "lines", "zacks skip list"),
+    "finviz": (lambda: Path(config.FINVIZ_BLACKLIST_FILE), "lines", "finviz skip list"),
+    "finnhub": (lambda: Path(config.FINNHUB_BLACKLIST_FILE), "lines", "finnhub skip list"),
+    "finviz_snapshot": (lambda: Path(config.FINVIZ_SNAPSHOT_BLACKLIST_FILE), "lines",
+                        "finviz snapshot skip list"),
+}
+
+
+@dataclass
+class Options:
+    force: bool = False
+    mode: str = ""
+    tickers: tuple = ()
+    deep_days: int = 0
+    overwrite: bool = True
+    missing_only: bool = False
+    allow_bulk: bool = False
+    with_finnhub: bool = False
+    sweeps: bool = True
+
+
+@dataclass
+class Step:
+    name: str
+    title: str
+    status: str = "pending"      # ok | skipped | warning | failed | stopped
+    summary: str = ""
+    counts: dict = field(default_factory=dict)
+    seconds: float = 0.0
+
+    def as_dict(self) -> dict:
+        return {"name": self.name, "title": self.title, "status": self.status,
+                "summary": self.summary, "counts": self.counts,
+                "seconds": round(self.seconds, 1)}
+
+
+# ── decisions shared with the app ─────────────────────────────────────────
+
+def nasdaq_sweep_ok(outcome, errors: int) -> tuple:
+    """Did a Nasdaq calendar sweep do its job? `(ok, why_not)` — the rule the
+    app's daily stamp uses (v9.0.0, README open issue 1): the sweep did not
+    crash and failed on no more than NASDAQ_SWEEP_MAX_FAIL_FRACTION of the
+    days it tried. With no outcome, only an error-free result counts."""
+    if not outcome:
+        if errors:
+            return False, f"{errors} day fetch(es) failed"
+        return True, ""
+    if outcome.get("crashed"):
+        return False, "the sweep crashed"
+    total = int(outcome.get("total") or 0)
+    errs = int(outcome.get("errors") or 0)
+    if total <= 0:
+        return False, "no calendar day was fetched"
+    if errs > config.NASDAQ_SWEEP_MAX_FAIL_FRACTION * total:
+        return False, f"{errs:,} of {total:,} calendar days failed"
+    return True, ""
+
+
+def trim_all_blocked(candidates, blocked_sets) -> tuple:
+    """`(kept, trimmed)`: drop candidates every RUNNING source has
+    permanently skip-listed (see the app's `_trim_all_blocked_candidates`)."""
+    sets = [set(s) for s in blocked_sets]
+    if not sets:
+        return list(candidates), 0
+    blocked = set(sets[0])
+    for s in sets[1:]:
+        blocked &= s
+    if not blocked:
+        return list(candidates), 0
+    kept = [t for t in candidates if t not in blocked]
+    return kept, len(candidates) - len(kept)
+
+
+# ── one run ───────────────────────────────────────────────────────────────
+
+class Run:
+    def __init__(self, target: str, opts: Options, *,
+                 on_line: Optional[Callable[[str], None]] = None,
+                 job: Optional[str] = None):
+        self.target = target
+        self.opts = opts
+        self.job = job
+        self.on_line = on_line
+        self.steps: list = []
+        self.lines: list = []
+        self.warnings: list = []
+        self.stop_event = threading.Event()
+        self.stop_flag = [False]
+        self.started = datetime.now()
+        self._universe = None
+        self._skips: dict = {}
+        self._reasons: dict = {}
+        self._dirty: set = set()
+        self._status_at = 0.0
+        self._step: Optional[Step] = None
+        self._lock = threading.Lock()
+
+    # -- reporting --
+    def say(self, msg: str) -> None:
+        self.lines.append(msg)
+        log.info("%s", msg)
+        if self.on_line:
+            try:
+                self.on_line(msg)
+            except Exception:
+                pass
+
+    def warn(self, msg: str) -> None:
+        self.warnings.append(msg)
+        self.say(f"WARNING: {msg}")
+
+    def status(self, *, force: bool = False, **fields) -> None:
+        now = time.monotonic()
+        if not force and now - self._status_at < STATUS_EVERY_SEC:
+            return
+        self._status_at = now
+        try:
+            refresh_state.write_status(
+                target=self.target, title=TARGETS[self.target].title, job=self.job,
+                started=self.started.isoformat(timespec="seconds"), **fields)
+        except Exception as exc:
+            log.debug("refresh status not written: %s", exc)
+
+    def progress(self, done, total) -> None:
+        step = self._step.title if self._step else None
+        self.status(step=step, done=int(done), total=int(total))
+
+    # -- stopping --
+    def request_stop(self) -> None:
+        self.stop_event.set()
+        self.stop_flag[0] = True
+
+    def stopped(self) -> bool:
+        if not self.stop_event.is_set() and refresh_state.stop_requested():
+            self.request_stop()
+        return self.stop_event.is_set()
+
+    # -- data --
+    def universe_df(self):
+        if self._universe is None:
+            from .ticker_universe import load_universe
+            try:
+                self._universe = load_universe()
+            except FileNotFoundError:
+                self._universe = False
+        return self._universe if self._universe is not False else None
+
+    def reload_universe(self) -> None:
+        self._universe = None
+
+    def universe_symbols(self) -> list:
+        df = self.universe_df()
+        if df is None or "symbol" not in df.columns:
+            return []
+        return [s for s in df["symbol"].tolist() if isinstance(s, str) and s.strip()]
+
+    def etf_adr(self) -> set:
+        df = self.universe_df()
+        if df is None or df.empty:
+            return set()
+        import pandas as pd
+        mask = pd.Series(False, index=df.index)
+        for col in ("etf", "adr"):
+            if col in df.columns:
+                mask |= df[col].fillna(False).astype(bool)
+        return {s.upper().strip() for s in df.loc[mask, "symbol"]
+                if isinstance(s, str) and s.strip()}
+
+    def skip(self, name: str) -> set:
+        if name not in self._skips:
+            from .skiplists import BlacklistManager
+            path, fmt, label = _SKIP_FILES[name]
+            self._skips[name] = set(BlacklistManager(path(), fmt=fmt, label=label).load())
+        return self._skips[name]
+
+    def add_skip(self, name: str, ticker: str, reason: str) -> None:
+        t = (ticker or "").upper().strip()
+        with self._lock:                  # two sources may add at once
+            if t and t not in self.skip(name):
+                self._skips[name].add(t)
+                self._reasons.setdefault(name, {})[t] = reason
+                self._dirty.add(name)
+
+    def save_skips(self) -> None:
+        from .skiplists import save_with_reasons
+        for name in sorted(self._dirty):
+            path, _fmt, label = _SKIP_FILES[name]
+            try:
+                save_with_reasons(path(), label, self._skips[name], self._reasons.get(name, {}))
+                self.say(f"{label}: {len(self._reasons.get(name, {}))} ticker(s) added")
+            except Exception as exc:
+                self.warn(f"could not save the {label}: {exc}")
+        self._dirty.clear()
+
+    def combined(self, source: str) -> set:
+        """The skip set a fill of `source` uses (the app's combined sets)."""
+        if source == "finviz_snapshot":
+            return {t.upper() for t in self.skip("finviz_snapshot") | self.skip("ohlcv") if t}
+        return set(self.skip(source)) | set(self.skip("ohlcv")) | self.etf_adr()
+
+    # -- steps --
+    def step(self, name: str, title: str, fn, *args, **kwargs):
+        st = Step(name, title)
+        self.steps.append(st)
+        if self.stopped():
+            st.status, st.summary = "stopped", "not started (stop requested)"
+            return None
+        self._step = st
+        self.say(f"── {title} ──")
+        self.status(force=True, step=title, done=None, total=None)
+        t0 = time.monotonic()
+        try:
+            out = fn(self, st, *args, **kwargs)
+            if st.status == "pending":
+                st.status = "stopped" if self.stopped() else "ok"
+        except RefreshError:
+            raise
+        except Exception as exc:                          # noqa: BLE001
+            st.status, st.summary = "failed", f"{type(exc).__name__}: {exc}"
+            self.say(f"{title} FAILED: {exc}")
+            log.error("refresh step %s failed:\n%s", name, traceback.format_exc())
+            out = None
+        st.seconds = time.monotonic() - t0
+        if st.summary:
+            self.say(f"{title}: {st.summary}")
+        self._step = None
+        return out
+
+
+# ── the steps ─────────────────────────────────────────────────────────────
+
+def _legacy(key: str):
+    return app_prefs.value(refresh_state.LEGACY_KEYS[key])
+
+
+def _schema(run: Run, st: Step):
+    from .data_engine import SCHEMA_OK, check_schema_version
+    status, stamped, expected = check_schema_version()
+    if status != SCHEMA_OK:
+        raise RefreshError(
+            f"the price store is schema v{stamped} but this build expects v{expected} "
+            f"({status}); open the app, which asks how to proceed", EXIT_STORE)
+    st.summary = f"price store schema v{expected}"
+    st.status = "ok"
+
+
+def _passes(run: Run, st: Step):
+    from . import startup_passes
+    plog = logging.getLogger("scanner.startup")
+    startup_passes.pre_schema_passes(plog)
+    _schema(run, Step("schema", "schema"))
+    startup_passes.post_schema_passes(plog)
+    st.summary = "store passes run (ACL, sector ETF re-map, raw prune, migrations, EPS flags)"
+
+
+def _universe(run: Run, st: Step):
+    from .ticker_universe import refresh_universe
+    first = not Path(config.TICKER_CSV).exists()
+    df = refresh_universe(force=bool(run.opts.force or first), skip_validation=True)
+    run.reload_universe()
+    st.counts = {"tickers": int(len(df)) if df is not None else 0}
+    st.summary = f"{st.counts['tickers']:,} tickers" + (" (first download)" if first else "")
+
+
+def _ohlcv(run: Run, st: Step, *, gate: bool):
+    from .data_engine import cached_symbols
+    from .ohlcv_update import OhlcvUpdate
+    o = run.opts
+    kwargs = dict(backoff_enabled_ref=[app_prefs.flag(app_prefs.BACKOFF_ENABLED, True)],
+                  backoff_threshold=BACKOFF_THRESHOLD, backoff_wait=BACKOFF_WAIT,
+                  max_retries=MAX_RETRIES, run_label=RUN_LABEL)
+    if o.deep_days:
+        syms = sorted(cached_symbols())
+        kwargs.update(force_days_back=int(o.deep_days), overwrite=bool(o.overwrite),
+                      run_label="Deep OHLCV Refresh")
+    elif o.tickers:
+        syms = [t.upper() for t in o.tickers]
+    elif o.missing_only:
+        cached = cached_symbols()
+        syms = [s for s in run.universe_symbols()
+                if s not in cached and s not in run.skip("ohlcv")]
+        if not syms:
+            st.status, st.summary = "skipped", "every ticker already has cached data"
+            return None
+    else:
+        if gate and not o.force:
+            last_iso = refresh_state.effective_stamp(refresh_state.OHLCV, _legacy(refresh_state.OHLCV))
+            due, last, close = refresh_state.ohlcv_due(last_iso)
+            if not due:
+                st.status = "skipped"
+                st.summary = (f"current (last completed update "
+                              f"{last.isoformat(timespec='minutes')}, last market close "
+                              f"{close.isoformat(timespec='minutes')})")
+                return None
+        all_syms = run.universe_symbols()
+        if not all_syms:
+            raise RefreshError("no universe file; run `refresh universe` first", EXIT_ERROR)
+        black = run.skip("ohlcv")
+        syms = [s for s in all_syms if s not in black]
+        have = set(syms)
+        for ref in config.REFERENCE_TICKERS:
+            if ref not in have and ref not in black:
+                syms.insert(0, ref)
+    upd = OhlcvUpdate(syms, on_log=run.say, on_progress=run.progress,
+                      stop_event=run.stop_event, **kwargs)
+    res = upd.run()
+    st.counts = {"updated": res.updated, "errors": res.errors,
+                 "failed": res.failed_tickers[:50]}
+    st.summary = f"{res.updated:,} updated, {res.errors:,} errors"
+    if any(ln.startswith("WARNING - SUSPECT OHLCV REFRESH") for ln in res.lines):
+        run.warn("the newest session came back null for many tickers (a suspect "
+                 "refresh); see the log, and run a Deep OHLCV Refresh once it settles")
+        st.status = "warning"
+    if res.crashed:
+        st.status = "failed"
+    elif res.stopped:
+        st.status = "stopped"
+    else:
+        refresh_state.set_stamp(refresh_state.OHLCV,
+                                datetime.now().astimezone().isoformat(timespec="seconds"))
+    return res
+
+
+def _splits(run: Run, st: Step):
+    from .data_engine import rebuild_split_artifacts
+    s = rebuild_split_artifacts()
+    st.counts = {k: s.get(k) for k in ("anchors", "seam_tickers") if k in s}
+    st.summary = (f"{s.get('anchors', 0):,} anchor(s), "
+                  f"{s.get('seam_tickers', 0):,} quarantined ticker(s)")
+
+
+def _nasdaq(run: Run, st: Step, *, scheduled: bool) -> bool:
+    from . import nasdaq_fill
+    if scheduled and not run.opts.force:
+        if not app_prefs.flag(app_prefs.NASDAQ_AUTO_REFRESH, config.NASDAQ_AUTO_REFRESH_ENABLED):
+            st.status, st.summary = "skipped", "the daily Nasdaq refresh is switched off in the app"
+            return False
+        if not refresh_state.calendar_days_due(refresh_state.NASDAQ, config.NASDAQ_REFRESH_DAYS,
+                                               _legacy(refresh_state.NASDAQ)):
+            st.status, st.summary = "skipped", "already done today"
+            return False
+    syms = run.universe_symbols()
+    if not syms:
+        st.status, st.summary = "skipped", "no universe"
+        return False
+    seen = {"total": 0}
+
+    def prog(d, t):
+        seen["total"] = int(t)
+        run.progress(d, t)
+    try:
+        filled, errors = nasdaq_fill.bulk_fill_nasdaq(
+            syms, set(run.skip("ohlcv")), progress_cb=prog, stop_flag=run.stop_flag)
+        crashed = False
+    except Exception:
+        filled, errors, crashed = 0, 0, True
+    ok, why = nasdaq_sweep_ok({"total": seen["total"], "errors": errors, "crashed": crashed}, errors)
+    st.counts = {"tickers": filled, "day_errors": errors, "days": seen["total"]}
+    st.summary = f"{filled:,} tickers updated, {errors:,} day(s) failed"
+    if run.stopped():
+        st.status = "stopped"
+    elif ok:
+        refresh_state.set_stamp(refresh_state.NASDAQ)
+    else:
+        st.status = "warning"
+        run.warn(f"the Nasdaq sweep did not count as done ({why}); it runs again next time")
+    return True
+
+
+def _yahoo(run: Run, st: Step):
+    from . import yahoo_fill
+    cap = int(config.YAHOO_DATES_REFRESH_CAP)
+    if cap <= 0:
+        st.status, st.summary = "skipped", "switched off (YAHOO_DATES_REFRESH_CAP = 0)"
+        return
+    black = set(run.skip("ohlcv"))
+    cands = yahoo_fill.find_stale_yahoo_dated_tickers(run.universe_symbols(), black, cap=cap)
+    if not cands:
+        st.status, st.summary = "skipped", "no Yahoo-dated ticker due"
+        return
+    filled, errors = yahoo_fill.targeted_fill_yahoo(cands, black, progress_cb=run.progress,
+                                                    stop_flag=run.stop_flag)
+    st.counts = {"due": len(cands), "updated": filled, "no_data": errors}
+    st.summary = f"{len(cands)} due, {filled} updated, {errors} without data"
+
+
+def _source_fill(run: Run, key: str, symbols: list, skip: set, *, mode: str) -> dict:
+    """One source's fill over `symbols`; returns its counts. Thread-safe the
+    way the app's concurrent workers are (the store's write lock)."""
+    out = {"source": key, "tickers": len(symbols), "filled": 0, "errors": 0}
+    if key == "zacks":
+        from .earnings_history import bulk_fill_zacks, targeted_fill_zacks
+        from .zacks_scraper import FAIL_NOT_FOUND, has_zacks_cookies
+        if not has_zacks_cookies():
+            run.warn("no Zacks cookies set - Zacks skipped (set them in the app: "
+                     "Data > Set Zacks Cookies)")
+            out["skipped"] = "no cookies"
+            return out
+        failures: dict = {}
+        blocked = {"n": 0}
+
+        def failed_cb(sym, kind, detail=None):
+            failures.setdefault(str(kind), []).append(sym)
+
+        def on_block(count, session):
+            blocked["n"] = count
+            return "stop"
+        fn = bulk_fill_zacks if mode == "bulk" else targeted_fill_zacks
+        filled, errors = fn(symbols, skip, progress_cb=run.progress, stop_flag=run.stop_flag,
+                            delay_sec=ZACKS_DELAY_SEC, consec_error_limit=ZACKS_CONSEC_ERROR_LIMIT,
+                            on_block_callback=on_block, failed_cb=failed_cb)
+        for t in failures.get(FAIL_NOT_FOUND, []) or []:
+            run.add_skip("zacks", t, "not_found")
+        if blocked["n"]:
+            run.warn(f"Zacks blocked the run after {blocked['n']} consecutive failures and "
+                     f"stopped; open the app and refresh the Zacks cookies "
+                     f"(Data > Refresh Zacks Cookies)")
+            out["blocked"] = True
+        out.update(filled=filled, errors=errors)
+        return out
+    import importlib
+    from . import earnings_sources
+    src = earnings_sources.get(key)
+    fill = importlib.import_module(f".{src.fill_module}", __package__)
+
+    def empty_cb(sym):
+        run.add_skip(key, sym, "empty")
+
+    def block_cb(consec, blocks_so_far):
+        run.warn(f"{src.name}: {blocks_so_far} block pause(s) - halted")
+        out["blocked"] = True
+        return "stop"
+    kwargs = dict(progress_cb=run.progress, stop_flag=run.stop_flag,
+                  on_block_callback=block_cb, failed_cb=lambda *a, **k: None,
+                  **{src.empty_kwarg: empty_cb})
+    if mode == "bulk":
+        filled, errors = getattr(fill, f"bulk_fill_{key}")(symbols, skip, **kwargs)
+    else:
+        filled, errors = getattr(fill, f"gap_fill_{key}")(symbols, skip, **kwargs)
+    out.update(filled=filled, errors=errors)
+    return out
+
+
+def _finnhub_ready(run: Run) -> bool:
+    from .finnhub_client import get_api_key
+    if get_api_key():
+        return True
+    run.warn("no Finnhub API key set - Finnhub skipped (Data > Set Finnhub API Key)")
+    return False
+
+
+def _smart_candidates(run: Run, sources: tuple) -> list:
+    from .earnings_history import find_smart_refresh_candidates
+    cand_skip = set(run.skip("ohlcv")) | run.etf_adr()
+    candidates = find_smart_refresh_candidates(run.universe_symbols(), cand_skip)
+    kept, trimmed = trim_all_blocked(candidates, [run.skip(s) for s in sources])
+    if trimmed:
+        run.say(f"Earnings smart refresh: skipped {trimmed:,} no-history ticker(s) every "
+                f"running source ({' + '.join(sources)}) has blacklisted.")
+    return kept
+
+
+def _earnings(run: Run, st: Step, *, sources: Optional[tuple] = None):
+    if sources is None:
+        sources = ("finviz", "zacks") + (
+            ("finnhub",) if (run.opts.with_finnhub or config.FINNHUB_IN_AUTO_REFRESH) else ())
+    if "finnhub" in sources and not _finnhub_ready(run):
+        sources = tuple(s for s in sources if s != "finnhub")
+    if not run.universe_symbols():
+        st.status, st.summary = "skipped", "no universe"
+        return
+    candidates = _smart_candidates(run, sources)
+    if not candidates:
+        st.status, st.summary = "ok", "no ticker due"
+        return
+    limit = int(config.ZACKS_SMART_REFRESH_BULK_THRESHOLD)
+    if len(candidates) > limit and not run.opts.allow_bulk:
+        st.status = "warning"
+        st.summary = f"{len(candidates):,} tickers due - over the {limit:,} limit, skipped"
+        run.warn(f"the earnings smart refresh found {len(candidates):,} tickers due (a "
+                 f"bulk-sized run, usually a first fill or a recovery); skipped. Run "
+                 f"`refresh earnings --allow-bulk`, or answer the app's prompt")
+        return
+    run.say(f"Earnings smart refresh: {len(candidates):,} due - refreshing "
+            f"{' + '.join(sources)} concurrently.")
+    results: dict = {}
+
+    def one(key):
+        try:
+            skip = run.combined(key) if key != "zacks" else (
+                set(run.skip("ohlcv")) | run.skip("zacks") | run.etf_adr())
+            results[key] = _source_fill(run, key, candidates, skip, mode="targeted")
+        except Exception as exc:                         # noqa: BLE001
+            results[key] = {"source": key, "error": f"{type(exc).__name__}: {exc}"}
+            log.error("smart refresh %s failed:\n%s", key, traceback.format_exc())
+    threads = [threading.Thread(target=one, args=(k,), name=f"refresh-{k}", daemon=True)
+               for k in sources]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    run.save_skips()
+    st.counts = {"due": len(candidates), "sources": results}
+    parts = [f"{k} {r.get('filled', 0)} filled" + (f" ({r['error']})" if r.get("error") else "")
+             for k, r in results.items()]
+    st.summary = f"{len(candidates):,} due; " + ", ".join(parts)
+    if any(r.get("error") for r in results.values()):
+        st.status = "failed"
+    elif any(r.get("blocked") or r.get("skipped") for r in results.values()):
+        st.status = "warning"
+
+
+def _source(run: Run, st: Step, key: str):
+    mode = run.opts.mode or "gap"
+    if key == "finnhub" and not _finnhub_ready(run):
+        st.status, st.summary = "warning", "no Finnhub API key"
+        return
+    if mode == "smart":
+        return _earnings(run, st, sources=(key,))
+    zacks_skip = set(run.skip("ohlcv")) | run.skip("zacks") | run.etf_adr()
+    skip = zacks_skip if key == "zacks" else run.combined(key)
+    if run.opts.tickers:
+        syms, skip, label = [t.upper() for t in run.opts.tickers], set(), "spot"
+        mode = "gap"
+    elif mode == "bulk":
+        syms, label = run.universe_symbols(), "bulk"
+    else:
+        if key == "zacks":
+            from .earnings_history import find_zacks_gap_tickers as find
+        elif key == "finviz":
+            from .finviz_fill import find_finviz_gap_tickers as find
+        else:
+            from .finnhub_fill import find_finnhub_gap_tickers as find
+        syms, label = find(run.universe_symbols(), skip), "gap"
+        if not syms:
+            st.status, st.summary = "ok", f"every ticker already has {key} history"
+            return
+    r = _source_fill(run, key, syms, skip, mode=mode)
+    run.save_skips()
+    st.counts = r
+    st.summary = f"{label}: {r.get('tickers', 0):,} ticker(s), {r.get('filled', 0)} filled, " \
+                 f"{r.get('errors', 0)} errors"
+    if r.get("blocked") or r.get("skipped"):
+        st.status = "warning"
+
+
+def _reconcile(run: Run, st: Step):
+    from .earnings_reconcile import reconcile_earnings_dates
+    res = reconcile_earnings_dates()
+    st.counts = {"result": list(res) if isinstance(res, tuple) else res}
+    st.summary = "earnings_dates.parquet rebuilt from every source"
+
+
+def _sector_map(run: Run, st: Step):
+    from .sector_map import bulk_fill_sectors, load_sector_map, stale_sector_tickers, \
+        targeted_fill_sectors
+    black = set(run.skip("ohlcv"))
+    syms = run.universe_symbols()
+    if (run.opts.mode or "gap") == "bulk":
+        filled, errors = bulk_fill_sectors(syms, black, progress_cb=run.progress,
+                                           stop_flag=run.stop_flag)
+    else:
+        existing = load_sector_map()
+        mapped = set(existing["ticker"]) if existing is not None else set()
+        gaps = [s for s in syms if s not in mapped and s not in black]
+        in_universe = set(syms) - black
+        stale = [t for t in stale_sector_tickers(existing)
+                 if t in in_universe][:config.SECTOR_STALE_MAX_PER_RUN]
+        have = set(gaps)
+        gaps += [t for t in stale if t not in have]
+        filled, errors = targeted_fill_sectors(gaps, black, progress_cb=run.progress,
+                                               stop_flag=run.stop_flag)
+    st.counts = {"filled": filled, "errors": errors}
+    st.summary = f"{filled} filled, {errors} errors / no data"
+
+
+def _attributes(run: Run, st: Step, *, scheduled: bool):
+    from . import finviz_snapshot as fvs
+    from . import finviz_snapshot_fill as ff
+    from . import sector_industry as si
+    gap = (run.opts.mode or "stale") == "gap" and not scheduled
+    if scheduled and not run.opts.force and not refresh_state.calendar_days_due(
+            refresh_state.FINVIZ_SWEEP, config.FINVIZ_SNAPSHOT_STALE_DAYS,
+            _legacy(refresh_state.FINVIZ_SWEEP)):
+        st.status, st.summary = "skipped", "not due (weekly)"
+        return
+    universe = [str(x).upper().strip() for x in run.universe_symbols() if str(x).strip()]
+    skip = run.combined("finviz_snapshot")
+    base = fvs.missing_symbols(universe, skip=skip) if gap else fvs.stale_symbols(universe, skip=skip)
+    have = set(base)
+    try:
+        extra = [s for s in si.missing_symbols(universe, skip=skip) if s not in have]
+    except Exception as exc:                             # noqa: BLE001
+        log.debug("sector/industry due list failed: %s", exc)
+        extra = []
+    todo = base + extra
+    if not gap:
+        refresh_state.set_stamp(refresh_state.FINVIZ_SWEEP)   # stamped when a sweep STARTS
+    if not todo:
+        st.status, st.summary = "ok", "nothing stale"
+        return
+    hours = len(todo) * config.FINVIZ_SNAPSHOT_MIN_INTERVAL_SEC / 3600.0
+    run.say(f"Finviz attributes: {len(todo):,} ticker(s) (~{hours:.1f} h)")
+    summary = ff.run_sweep(todo, skip=skip,
+                           on_not_found=lambda s: run.add_skip("finviz_snapshot", s, "not_found"),
+                           progress=lambda d, t, _s: run.progress(d, t), should_stop=run.stopped)
+    run.save_skips()
+    st.counts = {k: v for k, v in (summary or {}).items() if isinstance(v, (int, float, str))}
+    st.summary = f"{len(todo):,} due; " + ", ".join(f"{k} {v}" for k, v in st.counts.items())
+    if (summary or {}).get("error"):
+        st.status = "failed"
+
+
+def _revisions(run: Run, st: Step, *, scheduled: bool):
+    from . import revisions_sweep as rsw
+    if scheduled and not run.opts.force and not refresh_state.calendar_days_due(
+            refresh_state.REVISIONS_SWEEP, config.ESTIMATE_REVISIONS_STALE_DAYS,
+            _legacy(refresh_state.REVISIONS_SWEEP)):
+        st.status, st.summary = "skipped", "not due (weekly)"
+        return
+    covered = rsw.covered_symbols()
+    if not covered:
+        st.status, st.summary = "skipped", "no finviz-covered ticker"
+        return
+    skip = run.combined("finviz")
+    stale = rsw.stale_symbols(sorted(covered), max_age_days=config.ESTIMATE_REVISIONS_STALE_DAYS,
+                              skip=skip)
+    refresh_state.set_stamp(refresh_state.REVISIONS_SWEEP)    # stamped when a sweep STARTS
+    if not stale:
+        st.status, st.summary = "ok", "nothing stale"
+        return
+    hours = len(stale) * config.FINVIZ_SNAPSHOT_MIN_INTERVAL_SEC / 3600.0
+    run.say(f"Estimate revisions: {len(stale):,} of {len(covered):,} covered ticker(s) (~{hours:.1f} h)")
+    summary = rsw.run_refresh(stale, progress=lambda d, t, _s: run.progress(d, t),
+                              should_stop=run.stopped)
+    st.counts = {k: v for k, v in (summary or {}).items() if isinstance(v, (int, float, str))}
+    st.summary = f"{len(stale):,} due; " + ", ".join(f"{k} {v}" for k, v in st.counts.items())
+    if (summary or {}).get("error"):
+        st.status = "failed"
+
+
+def _daily(run: Run):
+    run.step("passes", "Store passes", _passes)
+    run.step("universe", "Universe", _universe)
+    res = run.step("ohlcv", "OHLCV update", _ohlcv, gate=True)
+    run.step("splits", "Split artifacts", _splits)
+    swept = run.step("nasdaq", "Nasdaq calendar", _nasdaq, scheduled=True)
+    if swept:
+        run.step("yahoo-dates", "Yahoo dates", _yahoo)
+    # A stopped or partial OHLCV update suppresses the earnings refresh, as in
+    # the app (`_on_update_done`: want_smart = auto-refresh and not stopped).
+    if res is not None and res.stopped:
+        run.steps.append(Step("earnings", "Earnings smart refresh", "skipped",
+                              "the OHLCV update was stopped"))
+    else:
+        run.step("earnings", "Earnings smart refresh", _earnings)
+    if run.opts.sweeps:
+        run.step("attributes", "Finviz attributes", _attributes, scheduled=True)
+        run.step("revisions", "Estimate revisions", _revisions, scheduled=True)
+
+
+_SINGLE = {
+    "universe": ("Universe", _universe, {}),
+    "ohlcv": ("OHLCV update", _ohlcv, {"gate": False}),
+    "splits": ("Split artifacts", _splits, {}),
+    "nasdaq": ("Nasdaq calendar", _nasdaq, {"scheduled": False}),
+    "yahoo-dates": ("Yahoo dates", _yahoo, {}),
+    "earnings": ("Earnings smart refresh", _earnings, {}),
+    "zacks": ("Zacks earnings", _source, {"key": "zacks"}),
+    "finviz": ("Finviz earnings", _source, {"key": "finviz"}),
+    "finnhub": ("Finnhub earnings", _source, {"key": "finnhub"}),
+    "reconcile": ("Reconcile dates", _reconcile, {}),
+    "sector-map": ("Sector map", _sector_map, {}),
+    "attributes": ("Finviz attributes", _attributes, {"scheduled": False}),
+    "revisions": ("Estimate revisions", _revisions, {"scheduled": False}),
+}
+
+
+# ── the entry point ───────────────────────────────────────────────────────
+
+def _open_log() -> Optional[logging.Handler]:
+    try:
+        d = Path(config.LOG_DIR)
+        d.mkdir(parents=True, exist_ok=True)
+        h = logging.FileHandler(d / f"refresh_{datetime.now():%Y%m%d_%H%M%S}.log",
+                                encoding="utf-8")
+        h.setFormatter(logging.Formatter("%(asctime)s  %(name)-24s %(levelname)-8s %(message)s",
+                                         "%H:%M:%S"))
+        h.setLevel(logging.INFO)
+        logging.getLogger("scanner").addHandler(h)
+        return h
+    except Exception as exc:
+        log.debug("refresh log not opened: %s", exc)
+        return None
+
+
+def _watch_stop(run: Run, done: threading.Event) -> None:
+    while not done.wait(STOP_POLL_SEC):
+        if refresh_state.stop_requested():
+            run.request_stop()
+            return
+
+
+def run(target: str, opts: Optional[Options] = None, *,
+        on_line: Optional[Callable[[str], None]] = None,
+        job: Optional[str] = None, run_obj: Optional[Run] = None) -> dict:
+    """Run one refresh in this process and return its report. The caller
+    holds the store's one-copy guard. Never raises for a step's failure; a
+    refusal (unknown target, store schema) comes back with its exit code."""
+    opts = opts or Options()
+    if target not in TARGETS:
+        raise RefreshError(f"unknown refresh {target!r}; choose one of: "
+                           + ", ".join(TARGETS), EXIT_REFUSED)
+    r = run_obj or Run(target, opts, on_line=on_line, job=job)
+    refresh_state.clear_stop()
+    handler = _open_log()
+    done = threading.Event()
+    watcher = threading.Thread(target=_watch_stop, args=(r, done), name="refresh-stop", daemon=True)
+    watcher.start()
+    code, refused = EXIT_OK, None
+    r.status(force=True, step="starting")
+    try:
+        if target == "daily":
+            _daily(r)
+        else:
+            r.step("schema", "Store check", _schema)
+            title, fn, kw = _SINGLE[target]
+            r.step(target, title, fn, **kw)
+    except RefreshError as exc:
+        refused, code = str(exc), exc.code
+        r.say(f"Refused: {exc}")
+    finally:
+        done.set()
+        try:
+            r.save_skips()
+        except Exception:
+            pass
+    finished = datetime.now()
+    failed = [s for s in r.steps if s.status == "failed"]
+    if code == EXIT_OK and failed:
+        code = EXIT_ERROR
+    report = {
+        "command": "refresh", "target": target, "title": TARGETS[target].title,
+        "ok": code == EXIT_OK, "exit_code": code, "refused": refused,
+        "stopped": r.stop_event.is_set(),
+        "started": r.started.isoformat(timespec="seconds"),
+        "finished": finished.isoformat(timespec="seconds"),
+        "seconds": round((finished - r.started).total_seconds(), 1),
+        "steps": [s.as_dict() for s in r.steps], "warnings": list(r.warnings),
+        "data_dir": str(config.DATA_DIR), "job": job,
+    }
+    try:
+        refresh_state.write_status(finished=True, ok=report["ok"],
+                                   summary=summary_line(report))
+    except Exception:
+        pass
+    refresh_state.clear_stop()
+    if handler is not None:
+        logging.getLogger("scanner").removeHandler(handler)
+        handler.close()
+    return report
+
+
+def _fmt_duration(sec: float) -> str:
+    sec = int(sec or 0)
+    h, rem = divmod(sec, 3600)
+    m = rem // 60
+    return f"{h}h{m:02d}m" if h else f"{m}m" if m else f"{sec}s"
+
+
+def summary_line(report: dict) -> str:
+    """One line for the toast / the job record."""
+    title = report.get("title") or "Data refresh"
+    if report.get("refused"):
+        return f"{title}: refused - {report['refused']}"
+    if report.get("handed_off"):
+        return f"{title}: the app is open - it runs the refresh itself"
+    bits = []
+    for s in report.get("steps", []):
+        if s["name"] in ("schema", "passes"):
+            continue
+        if s["status"] in ("ok", "warning", "failed", "stopped") and s.get("summary"):
+            tag = {"failed": " FAILED", "stopped": " (stopped)"}.get(s["status"], "")
+            bits.append(f"{s['title']}: {s['summary']}{tag}")
+    head = f"{title} " + ("stopped" if report.get("stopped") else
+                          "finished" if report.get("ok") else "finished with errors")
+    head += f" in {_fmt_duration(report.get('seconds', 0))}"
+    text = head + (". " + "; ".join(bits) if bits else ".")
+    if report.get("warnings"):
+        text += f" ({len(report['warnings'])} warning(s) - see the log)"
+    return text

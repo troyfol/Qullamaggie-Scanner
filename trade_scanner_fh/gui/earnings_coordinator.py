@@ -390,16 +390,8 @@ class EarningsRefreshCoordinator(QObject):
             getattr(self.win, self._SOURCE_BLACKLIST_ATTRS[n], set())
             for n in names if n in self._SOURCE_BLACKLIST_ATTRS
         ]
-        if not sets:
-            return list(candidates)
-        all_blocked = set(sets[0])
-        for s in sets[1:]:
-            all_blocked &= s
-        if not all_blocked:
-            return list(candidates)
-        before_n = len(candidates)
-        filtered = [t for t in candidates if t not in all_blocked]
-        trimmed = before_n - len(filtered)
+        from ..refresh import trim_all_blocked
+        filtered, trimmed = trim_all_blocked(candidates, sets)
         if trimmed:
             self.win.log_panel.write_line(
                 f"Earnings smart refresh: skipped {trimmed:,} no-history "
@@ -709,19 +701,10 @@ class EarningsRefreshCoordinator(QObject):
         days it tried. With no outcome report (a caller that doesn't have
         one), only an error-free result counts.
         """
-        if not outcome:
-            if errors:
-                return False, f"{errors} day fetch(es) failed"
-            return True, ""
-        if outcome.get("crashed"):
-            return False, "the sweep crashed"
-        total = int(outcome.get("total") or 0)
-        errs = int(outcome.get("errors") or 0)
-        if total <= 0:
-            return False, "no calendar day was fetched"
-        if errs > config.NASDAQ_SWEEP_MAX_FAIL_FRACTION * total:
-            return False, f"{errs:,} of {total:,} calendar days failed"
-        return True, ""
+        # 9.4.0: the rule lives in `refresh` (the command line's daily
+        # refresh applies the same one).
+        from ..refresh import nasdaq_sweep_ok
+        return nasdaq_sweep_ok(outcome, errors)
 
     def _on_nasdaq_auto_refresh_done(self, filled: int, errors: int):
         win = self.win
