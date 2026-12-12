@@ -230,6 +230,20 @@ def test_ohlcv_variants_pick_their_tickers(world, monkeypatch, opts, expect):
     assert set(FakeUpdate.calls[0].symbols) == expect
 
 
+def test_only_a_full_update_marks_the_prices_current(world, monkeypatch):
+    """Found in the 2026-12-12 smoke: `refresh ohlcv --tickers SPY,AAPL,MSFT`
+    stamped the OHLCV clock, so the app's next launch would have skipped its
+    update for every other ticker."""
+    from trade_scanner_fh import data_engine
+    monkeypatch.setattr(data_engine, "cached_symbols", lambda: set())
+    R.run("ohlcv", R.Options(tickers=("SPY",)))
+    assert RS.get_stamp(RS.OHLCV) is None
+    R.run("ohlcv", R.Options(missing_only=True))
+    assert RS.get_stamp(RS.OHLCV) is None
+    R.run("ohlcv", R.Options(force=True))
+    assert RS.get_stamp(RS.OHLCV) is not None
+
+
 def test_deep_refresh_takes_every_cached_ticker(world, monkeypatch):
     from trade_scanner_fh import data_engine
     monkeypatch.setattr(data_engine, "cached_symbols", lambda: {"AAA", "SPY"})

@@ -413,7 +413,10 @@ def _ohlcv(run: Run, st: Step, *, gate: bool):
         st.status = "failed"
     elif res.stopped:
         st.status = "stopped"
-    else:
+    elif not (o.tickers or o.missing_only):
+        # Only a run over the launch update's tickers (or a deep refresh of
+        # every cached one) says "the prices are current": a few tickers, or
+        # the missing ones, must not make the app's next launch skip its update.
         refresh_state.set_stamp(refresh_state.OHLCV,
                                 datetime.now().astimezone().isoformat(timespec="seconds"))
     return res
