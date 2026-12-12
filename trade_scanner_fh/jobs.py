@@ -57,6 +57,9 @@ TASK_ROOT = "\\Trade Scanner FH"
 KEEP_RUNS = 30
 SCHEDULABLE = ("scan", "validate", "describe", "backtest", "refresh")   # 9.4.0: + refresh
 EXECUTION_LIMIT = "PT24H"        # a stuck run is stopped after a day
+REFRESH_EXECUTION_LIMIT = "PT72H"  # 9.4.1: a first daily refresh with both weekly
+                                   # sweeps due can run ~21-25 hours
+PROMPT_SECONDS = 60              # 9.4.1: the start-time choice, then the background
 RUN_SWITCH = "--run-job"
 APP_EXE = "Trade_Scanner_FH.exe"
 CREATE_NO_WINDOW = 0x08000000
@@ -342,6 +345,8 @@ def normalize_argv(argv: list, *, name: str) -> list:
         out = cli.refresh_argv(a)
         if a.no_handoff:
             out.append("--no-handoff")
+        if a.no_prompt:
+            out.append("--no-prompt")
         if a.quiet:
             out.append("--quiet")
     return out
@@ -457,7 +462,7 @@ def task_xml(job: Job, *, command: str, arguments: str, workdir: str,
     <Hidden>false</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
-    <ExecutionTimeLimit>{EXECUTION_LIMIT}</ExecutionTimeLimit>
+    <ExecutionTimeLimit>{REFRESH_EXECUTION_LIMIT if job.command == "refresh" else EXECUTION_LIMIT}</ExecutionTimeLimit>
     <Priority>7</Priority>
   </Settings>
   <Actions Context="Author">
@@ -739,6 +744,104 @@ def _prune(folder: Path) -> None:
 
 # ── the runner (what a task starts) ────────────────────────────────────────
 
+# ── 9.4.1: the start-time choice of a scheduled refresh ────────────────────
+#
+# When a scheduled refresh starts and the app is NOT open, a small window asks
+# "Run in the background" or "Open the app" (owner, 2026-12-12), counting down
+# PROMPT_SECONDS and then running in the background, so an unattended night
+# still runs. "Open the app" starts the app instead: its launch sequence does
+# the same update and offers the weekly sweeps as usual. With the app open
+# there is no question (the refresh is handed to the app), a typed command
+# line never asks, and `--no-prompt` in a job's command turns it off.
+# `_ASK(job, seconds)` shows the window (gui.start_prompt; tests seal it).
+
+_ASK = None
+
+
+def _default_ask(job: "Job", seconds: int) -> str:
+    try:
+        from .gui.start_prompt import ask
+    except Exception:                                  # no Qt here: never ask
+        return "background"
+    try:
+        return ask(job.name, seconds=seconds)
+    except Exception as exc:                           # noqa: BLE001
+        log.warning("start prompt failed (%s); running in the background", exc)
+        return "background"
+
+
+def start_choice(job: "Job") -> str:
+    """"app" or "background" for this run of `job` (see above)."""
+    if job.command != "refresh" or "--no-prompt" in job.argv:
+        return "background"
+    from . import single_instance
+    if single_instance.held_elsewhere(_config().DATA_DIR):
+        return "background"            # the app is open: the refresh is handed to it
+    ask = _ASK if _ASK is not None else _default_ask
+    return "app" if ask(job, PROMPT_SECONDS) == "app" else "background"
+
+
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+_LAUNCH = None
+
+
+def launch_app() -> str:
+    """Start the app so it outlives this job's process. Returns how.
+    Measured 2026-12-12 from a real task (tools/probe_launch_from_task.py):
+    Task Scheduler refuses CREATE_BREAKAWAY_FROM_JOB (access denied), and a
+    plain DETACHED_PROCESS child keeps running after the task has ended, so
+    breakaway is tried and detached is the fallback."""
+    if _LAUNCH is not None:
+        return _LAUNCH()
+    cfg = _config()
+    if getattr(sys, "frozen", False):
+        exe = Path(sys.executable).resolve().with_name(APP_EXE)
+        cmd, cwd, env = [str(exe)], str(exe.parent), None
+    else:
+        py = Path(sys.executable)
+        pyw = py.with_name("pythonw.exe")
+        cmd = [str(pyw if pyw.exists() else py), "-m", "trade_scanner_fh"]
+        cwd = str(Path(__file__).resolve().parent.parent)
+        env = dict(os.environ, TRADE_SCANNER_FH_DATA_DIR=str(Path(cfg.DATA_DIR).resolve()))
+    flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    try:
+        subprocess.Popen(cmd, cwd=cwd, env=env, close_fds=True,
+                         creationflags=flags | CREATE_BREAKAWAY_FROM_JOB)
+        return "breakaway"
+    except OSError:
+        pass
+    subprocess.Popen(cmd, cwd=cwd, env=env, close_fds=True, creationflags=flags)
+    return "detached"
+
+
+def _opened_app_instead(job: "Job", folder: Path, stamp: str, started: datetime) -> int:
+    how = "?"
+    try:
+        how = launch_app()
+        summary = (f"{job.name}: you chose to open the app; it runs the same update "
+                   f"when it opens")
+        ok, code = True, 0
+    except Exception as exc:                           # noqa: BLE001
+        summary = f"{job.name}: the app could not be started ({exc})"
+        ok, code = False, 1
+        from . import notify
+        notify.toast(summary, warning=True)
+    finished = datetime.now()
+    record = {"job": job.name, "argv": list(job.argv),
+              "started": started.isoformat(timespec="seconds"),
+              "finished": finished.isoformat(timespec="seconds"),
+              "seconds": round((finished - started).total_seconds(), 1),
+              "exit_code": code, "ok": ok, "summary": summary, "opened_app": True,
+              "launched_by": how, "toast_shown": None}
+    with contextlib.suppress(OSError):
+        _config().atomic_write_text(folder / f"{stamp}.json",
+                                    json.dumps(record, indent=1, default=str))
+        _prune(folder)
+    return code
+
+
 def run_job(name: str, *, toast: bool = True) -> int:
     """Run one job in this process: the CLI command, its record, the toast.
     Returns the command's exit code (Task Scheduler shows it as the result)."""
@@ -759,6 +862,8 @@ def run_job(name: str, *, toast: bool = True) -> int:
     folder = runs_dir(job.name)
     folder.mkdir(parents=True, exist_ok=True)
     stamp = started.strftime("%Y%m%d-%H%M%S")
+    if start_choice(job) == "app":
+        return _opened_app_instead(job, folder, stamp, started)
     log_path = folder / f"{stamp}.log"
     out_path = folder / f"{stamp}.out.json"
     captured = io.StringIO()

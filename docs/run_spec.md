@@ -114,6 +114,10 @@ the finviz attribute and estimate-revisions sweeps when they are due
 - **Exit codes:** 0 done (warnings included); 1 a step failed; 2 an invalid
   option for that target; 3 refused (a refresh is running, or `--no-handoff`
   with the app open); 4 the store's schema doesn't match this build.
+- **Scheduled runs (9.4.1):** when the app is closed, a refresh job first asks
+  "Run in the background" or "Open the app" (60 seconds, then the background);
+  `--no-prompt` in the job's command turns that off. A typed `refresh` never
+  asks. Refresh jobs may run up to 72 hours.
 
 **Exit codes**
 

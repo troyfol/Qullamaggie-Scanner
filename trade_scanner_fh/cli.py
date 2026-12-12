@@ -270,6 +270,8 @@ def cmd_schedule(args) -> int:
                     cmd.append("--no-sweeps")
                 if args.allow_bulk:
                     cmd.append("--allow-bulk")
+                if args.no_prompt:
+                    cmd.append("--no-prompt")
             else:
                 name, cmd = args.name, list(args.cmd)
             job = jobs.add_job(name, cmd, at=args.at, days=args.days,
@@ -551,6 +553,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="daily: leave out the weekly finviz attribute / revisions sweeps")
     rf.add_argument("--no-handoff", action="store_true",
                     help="refuse (exit 3) instead of handing the refresh to an open app")
+    rf.add_argument("--no-prompt", action="store_true",
+                    help="scheduled runs: don't ask at the start whether to open the app "
+                         "instead (9.4.1; a typed command never asks)")
     rf.add_argument("--quiet", action="store_true", help="no progress lines")
     _toast_args(rf)
     rf.set_defaults(func=cmd_refresh)
@@ -589,6 +594,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="leave out the weekly finviz attribute / revisions sweeps")
     dr.add_argument("--allow-bulk", action="store_true",
                     help="run a bulk-sized earnings smart refresh instead of skipping it")
+    dr.add_argument("--no-prompt", action="store_true",
+                    help="don't ask at the start whether to open the app instead")
     dr.add_argument("--disabled", action="store_true", help="add it switched off")
     dr.add_argument("--replace", action="store_true",
                     help="change the existing job of this name")

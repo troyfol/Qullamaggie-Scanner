@@ -226,6 +226,8 @@ a = Analysis(
         'trade_scanner_fh.refresh', 'trade_scanner_fh.refresh_state',
         'trade_scanner_fh.app_prefs', 'trade_scanner_fh.ohlcv_update',
         'trade_scanner_fh.startup_passes', 'trade_scanner_fh.gui.app_refresh',
+        # 9.4.1: the start-time choice of a scheduled refresh (lazy import).
+        'trade_scanner_fh.gui.start_prompt',
         'trade_scanner_fh.gui.filter_favorites',
         # NOTE: Playwright was originally planned per TINYEARNINGS_FORK.md
         # §2 but live testing showed Zacks's Imperva front blocks every

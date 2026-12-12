@@ -1146,6 +1146,16 @@ scheduled refresh the app skips what is already done. (Up to 9.3.0 these
 times were in the registry only, shared by every data folder of your user;
 the app still writes both.)
 
+**When a scheduled refresh starts (9.4.1).** If the app is closed, a small
+window asks **Run in the background** or **Open the app**, and counts down
+60 seconds before running in the background (so an unattended night still
+runs). *Open the app* starts the app instead: its launch sequence does the same
+update and offers the weekly sweeps as usual. With the app open there is no
+question (see below), a typed command line never asks, and `--no-prompt`
+(or unticking *Ask at the start…* in the Background jobs form) turns the window
+off for a job. A refresh job may run up to 72 hours before Task Scheduler stops
+it (other jobs: 24).
+
 **One writer at a time.** A refresh writes the store, so it holds the app's
 one-copy guard for its whole run:
 
@@ -5073,6 +5083,18 @@ therefore refreshes that ticker's attributes at no extra cost, independently
 of whether the sweep ever runs.
 
 ## Changelog
+
+### v9.4.1 — a scheduled refresh asks before it starts (2026-12)
+
+- **Run in the background, or open the app?** When a scheduled refresh starts
+  and the app is closed, a small window asks; after 60 seconds it runs in the
+  background. *Open the app* starts the app instead, whose launch does the same
+  update. `--no-prompt` (or the form's *Ask at the start…* box) turns it off
+  for a job; a typed `refresh` never asks; with the app open the app runs it.
+- **Refresh jobs may run up to 72 hours** in Task Scheduler (24 before). A
+  first daily refresh with both weekly finviz sweeps due can take ~21–25 hours.
+  A refresh job added with 9.4.0 keeps 24 hours until it is registered again
+  (`schedule sync`, or edit and save it).
 
 ### v9.4.0 — data refreshes from the command line and on a schedule, report-date and split fixes (2026-12)
 

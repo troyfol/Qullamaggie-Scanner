@@ -156,6 +156,13 @@ def _isolate_main_window(monkeypatch, tmp_path_factory):
                         lambda: (state_dir if _cfg.DATA_DIR == _import_data_dir
                                  else Path(_cfg.DATA_DIR)))
     monkeypatch.setattr(_prefs, "_BACKEND", {})
+    # 9.4.1: a scheduled refresh's start-time window never shows in a test, and
+    # "Open the app" never starts the real app.
+    monkeypatch.setattr(_jobs, "_ASK", lambda job, seconds: "background")
+
+    def _no_launch():
+        raise AssertionError("a test reached the real app launch; install a fake _LAUNCH")
+    monkeypatch.setattr(_jobs, "_LAUNCH", _no_launch)
     # 9.2.0: every finished window scan saves an in-app run file beside
     # DATA_DIR (gui/app_runs.py) - for a test that would be the package
     # folder or the shared pytest base folder. Each test gets its own.

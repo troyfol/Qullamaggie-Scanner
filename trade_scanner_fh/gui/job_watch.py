@@ -87,7 +87,7 @@ class JobWatcher(QObject):
             self.seen.add(str(path))
             # 9.4.0: a refresh the app ran itself (it toasted and logged it),
             # and the job run that only handed it over, need no bar.
-            if rec.get("ran_in") == "app" or rec.get("handed_off"):
+            if rec.get("ran_in") == "app" or rec.get("handed_off") or rec.get("opened_app"):
                 continue
             try:
                 self.win._on_background_job_finished(rec)

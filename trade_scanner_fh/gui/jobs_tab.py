@@ -66,7 +66,7 @@ def _opt(argv: list, flag: str) -> str:
 
 def build_argv(kind: str, *, preset="", path="", out="", allow_writes=False,
                custom="", styled=False, target="", mode="", no_sweeps=False,
-               allow_bulk=False) -> list:
+               allow_bulk=False, prompt=True) -> list:
     """The CLI command a form describes (checked later by jobs.normalize_argv)."""
     if kind in ("daily", "refresh"):
         argv = ["refresh", "daily" if kind == "daily" else (target or "ohlcv")]
@@ -76,6 +76,8 @@ def build_argv(kind: str, *, preset="", path="", out="", allow_writes=False,
             argv.append("--no-sweeps")
         if allow_bulk and argv[1] in ("daily", "earnings"):
             argv.append("--allow-bulk")
+        if not prompt:
+            argv.append("--no-prompt")
         return argv
     if kind == "preset":
         argv = ["scan", "--preset", preset]
@@ -177,6 +179,12 @@ class JobEntryDialog(QDialog):
         self.chk_bulk = QCheckBox(
             "Run a bulk-sized earnings refresh (over 1,000 tickers) instead of skipping it")
         form.addRow("", self.chk_bulk)
+        # 9.4.1: the start-time choice (app closed): background or open the app.
+        self.chk_prompt = QCheckBox(
+            f"Ask at the start whether to open the app instead (runs in the background "
+            f"after {jobs.PROMPT_SECONDS} s)")
+        self.chk_prompt.setChecked(True)
+        form.addRow("", self.chk_prompt)
 
         self.edit_custom = QLineEdit()
         self.edit_custom.setPlaceholderText(
@@ -233,6 +241,7 @@ class JobEntryDialog(QDialog):
         self.combo_mode.currentIndexChanged.connect(self._refresh)
         self.chk_no_sweeps.toggled.connect(self._refresh)
         self.chk_bulk.toggled.connect(self._refresh)
+        self.chk_prompt.toggled.connect(self._refresh)
         self.time_edit.timeChanged.connect(self._refresh)
         for chk in self.day_checks:
             chk.toggled.connect(self._refresh)
@@ -257,6 +266,7 @@ class JobEntryDialog(QDialog):
                     self.combo_mode.setCurrentIndex(self.combo_mode.findData(mode))
             self.chk_no_sweeps.setChecked("--no-sweeps" in job.argv)
             self.chk_bulk.setChecked("--allow-bulk" in job.argv)
+            self.chk_prompt.setChecked("--no-prompt" not in job.argv)
         else:
             preset = _opt(job.argv, "--preset")
             if preset:
@@ -286,7 +296,8 @@ class JobEntryDialog(QDialog):
                           target=self.combo_target.currentData() or "",
                           mode=self.combo_mode.currentData() or "",
                           no_sweeps=self.chk_no_sweeps.isChecked(),
-                          allow_bulk=self.chk_bulk.isChecked())
+                          allow_bulk=self.chk_bulk.isChecked(),
+                          prompt=self.chk_prompt.isChecked())
 
     def days(self) -> list:
         return [i for i, c in enumerate(self.day_checks) if c.isChecked()]
@@ -313,8 +324,8 @@ class JobEntryDialog(QDialog):
 
     def _refresh(self):
         k = self.kind()
-        refresh_rows = {"daily": (self.chk_no_sweeps, self.chk_bulk),
-                        "refresh": (self.combo_target, self.combo_mode)
+        refresh_rows = {"daily": (self.chk_no_sweeps, self.chk_bulk, self.chk_prompt),
+                        "refresh": (self.combo_target, self.combo_mode, self.chk_prompt)
                         + ((self.chk_bulk,) if self.combo_target.currentData() == "earnings" else ())}
         show = {
             "preset": (self.combo_preset, self._out_row, self.chk_writes, self.chk_styled),
@@ -328,7 +339,7 @@ class JobEntryDialog(QDialog):
             show = tuple(w for w in show if w is not self.combo_mode)
         for w in (self.combo_preset, self._path_row, self._out_row, self.chk_writes,
                   self.chk_styled, self.edit_custom, self.combo_target, self.combo_mode,
-                  self.chk_no_sweeps, self.chk_bulk):
+                  self.chk_no_sweeps, self.chk_bulk, self.chk_prompt):
             self._form.setRowVisible(w, w in show)
         try:
             notes = jobs.timing_warnings(self.at(), self.days(), self.argv())
