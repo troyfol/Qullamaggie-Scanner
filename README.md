@@ -29,6 +29,23 @@ features at a live order-entry platform.
 
 ## Highlights
 
+- **New in v9.4.1** — see the
+  [changelog](#v941--a-scheduled-refresh-asks-before-it-starts-2026-12):
+  - **A scheduled refresh asks before it starts** when the app is closed:
+    *Run in the background* or *Open the app*; after 60 seconds it runs in
+    the background. `--no-prompt` (or the Background jobs form's box) turns
+    the question off for a job.
+  - **Refresh jobs may run up to 72 hours** in Task Scheduler (24 before).
+- **New in v9.4.0** — see the
+  [changelog](#v940--data-refreshes-from-the-command-line-and-on-a-schedule-report-date-and-split-fixes-2026-12):
+  - **Data refreshes without the window:** `Trade_Scanner_CLI refresh daily`
+    does what the app does at launch (plus the weekly finviz sweeps when
+    due), and every refresh in the Data menu is a target.
+  - **Scheduled refreshes with toasts:** `schedule daily-refresh --at HH:MM`,
+    also in the Background jobs form. If the app is open, the app runs it.
+  - **Fixes:** the daily Nasdaq sweep is marked done again; Days Since ER
+    and the current-quarter data describe the same report; EPS revisions
+    across a forward split have a value.
 - **New in v9.3.0** — see the
   [changelog](#v930--colour-rules-in-specs-custom-backtest-lookbacks-point-in-time-fixes-2026-12):
   - **Colour rules in run specs.** A spec's `color_rules` replaces the base
@@ -876,7 +893,7 @@ variable at the copy.
 | `validate --spec FILE` | Resolves the spec exactly as a scan would (defaults, then a base preset, then the spec's own keys) and checks it against the registry. Prints the resolved settings, the periods it would scan and the newest date in the price cache. Scans nothing. | Nothing |
 | `scan (--spec FILE \| --preset NAME) [--out FILE] [--allow-writes] [--quiet] [--styled] [--toast] [--label TEXT]` | Runs the scan. Results go to `--out` (or the spec's `output.path`, else `<spec>_results.csv`) as `.csv`, `.xlsx` (a sheet per period), `.parquet` or `.json`; the run report goes to stdout and beside the results as `<results>.report.json`. **9.1.0:** `--preset` runs a saved preset as it stands, with no spec file (results default to `<preset>_results.csv` in the current folder); `--toast` shows a Windows notification with the result. **9.2.0:** `--styled` also writes `<results>.tsfh.parquet`, the in-app file the Runs tab opens styled. | The results file and its report (and the in-app file with `--styled`) |
 | `backtest --config FILE [--out DIR] [--quiet] [--toast] [--label TEXT]` | Runs a backtest: point-in-time scans at past dates, then what followed. See [Backtesting](#backtesting-v900). | Its output folder and the ledger beside it |
-| `schedule add\|list\|remove\|enable\|disable\|run\|runs\|sync\|daily-refresh …` | **9.1.0.** Runs any of the commands above at set times through Windows Task Scheduler. See [Scheduled jobs and toasts](#scheduled-jobs-and-toasts-v910). **9.4.0:** `daily-refresh --at HH:MM` schedules the daily refresh. | Its job list (`scheduled_jobs.json`) and the Task Scheduler tasks; each run's record in `job_runs/` |
+| `schedule add\|list\|remove\|enable\|disable\|run\|runs\|sync\|daily-refresh …` | **9.1.0.** Runs any of the commands above at set times through Windows Task Scheduler. See [Scheduled jobs and toasts](#scheduled-jobs-and-toasts-v910). **9.4.0:** `daily-refresh --at HH:MM` schedules the daily refresh. **9.4.1:** `--no-prompt` (no start window). | Its job list (`scheduled_jobs.json`) and the Task Scheduler tasks; each run's record in `job_runs/` |
 | `refresh daily\|universe\|ohlcv\|…\|status\|stop` | **9.4.0.** The app's data refreshes without the window; `daily` is what the app does at launch. See [Data refreshes without the app](#data-refreshes-without-the-app-940). | The data stores (it holds the app's one-copy guard; while the app is open it hands the refresh to the app) |
 
 `--version` prints the version. Progress goes to **stderr**; the JSON result
@@ -1007,7 +1024,7 @@ Any command above can run on its own at a set time on set days, through
 Windows Task Scheduler: **whether or not the app is open**, as long as you
 are logged on (the toast needs your desktop). A run missed while the PC was
 off or asleep starts as soon as it can; a job never overlaps itself; a run
-still going after 24 hours is stopped.
+still going after 24 hours is stopped (a refresh job: 72 hours, since 9.4.1).
 
 ```text
 Trade_Scanner_CLI schedule add "Evening sweep" --at 17:30 --days mon-fri scan --preset "breakout 1d-6m"
@@ -1041,8 +1058,10 @@ Trade_Scanner_CLI schedule sync                    # re-register every job (afte
 
 **What a run does.** The task starts `Trade_Scanner_FH.exe --run-job "<name>"`.
 That switch never opens the window or loads its libraries, so there is no
-window and no console, and it works beside an open app. It runs the command,
-then:
+window and no console, and it works beside an open app. (Since 9.4.1 a
+refresh job first shows a small start window when the app is closed: see
+[Data refreshes without the app](#data-refreshes-without-the-app-940).) It
+runs the command, then:
 
 - shows a toast with the result: `Evening sweep: 42 results, 7 new` (the
   first period's count, the others after it; "new" once there is a previous
@@ -4505,7 +4524,7 @@ never touched by a rebuild.
 | `refresh_state.json` | JSON | The app's launch and `refresh` (9.4.0) | When the OHLCV update, the Nasdaq sweep and the two weekly sweeps last ran, for THIS data folder (the app also keeps its old registry values) |
 | `refresh_status.json`, `refresh_stop.request` | JSON / text | A running `refresh` | What it is doing (the app's "already running" message, `refresh status`); a request to stop it |
 | `refresh_requests/*.json` | JSON | A refresh that found the app open | **9.4.0.** The command handed to the open app, which runs it and removes the file |
-| `job_runs/<job>/<time>.{json,log,out.json}` | JSON / text | Each background job run | **9.1.0.** The run's record (summary, exit code, seconds, results paths, `toast_shown`), everything it printed, and the command's JSON output. Newest 30 runs kept per job |
+| `job_runs/<job>/<time>.{json,log,out.json}` | JSON / text | Each background job run | **9.1.0.** The run's record (summary, exit code, seconds, results paths, `toast_shown`; 9.4.x: `handed_off` when a refresh went to the open app, `ran_in: "app"` for the app's own run of it, `opened_app` when you chose *Open the app*), everything it printed, and the command's JSON output. Newest 30 runs kept per job |
 | `earnings_history.parquet.pre_impossible_periods_v1`, `impossible_period_rows_removed_v1.csv`, `.impossible_periods_v1.done` | parquet / CSV / sentinel | 9.1.0's one-time launch pass | The store as it was before the rows whose quarter ends after its report date were removed, the list of those rows, and the marker. Never overwritten |
 
 **Outside `scanner_data/` (v9.0.0).** The command line and the backtest never
@@ -4609,8 +4628,8 @@ data directory.
 
 ## Testing
 
-Test suite at `trade_scanner_fh/tests/`: **3543 tests, all passing** for
-v9.0.0. v9 added about 960 across the filter registry (a drift guard, a
+Test suite at `trade_scanner_fh/tests/`: **3,840 tests, all passing** for
+v9.4.1 (3,543 at v9.0.0). v9.0.0 added about 960 across the filter registry (a drift guard, a
 property test that the funnel stage and the Display Only flag always agree,
 and parity fixtures generated by the real v8.2.0 code), every new family
 against hand computations, estimate revisions, the score, the run spec and the
@@ -4618,18 +4637,19 @@ command line (including a fuzz test that the window and the command line
 resolve any spec identically), the backtest and its statistics (brute-force
 references), the filter pane, and sector / industry. New behaviour is
 mutation-checked: each rule is broken on purpose and a test must fail. v8.2.0
-had 2,599. Run all:
+had 2,599. Run all from inside `trade_scanner_fh/` (one test imports
+`tests.conftest`, which resolves only from there):
 
 ```bash
-cd c:/python/EDA_Project/Trade_Scanner_FH
-c:/python/envs/eda-pipeline/python.exe -m pytest trade_scanner_fh/tests -q
+cd c:/python/EDA_Project/Trade_Scanner_FH/trade_scanner_fh
+c:/python/envs/eda-pipeline/python.exe -m pytest tests -q
 ```
 
 **Coverage**: `pytest-cov` is wired in — line coverage was **78%** at the
 last measure (2026-06):
 
 ```bash
-c:/python/envs/eda-pipeline/python.exe -m pytest trade_scanner_fh/tests -q \
+c:/python/envs/eda-pipeline/python.exe -m pytest tests -q \
     --cov=trade_scanner_fh --cov-report=term
 ```
 
@@ -5003,7 +5023,7 @@ sector / industry.
 | `cli.py` + `launch_cli.py` | `Trade_Scanner_CLI`: scan / validate / describe / backtest |
 | `tickers.py`, `lookup_core.py`, `skiplists.py`, `export_safety.py` | The ticker parser, lookup report, skip-list manager and formula neutraliser, moved out of `gui/` (re-exported from their old homes) |
 | `single_instance.py` | One running app per data folder (a named mutex). 9.1.0: `hold()` (a writing command-line run takes it for its whole run) and `held_elsewhere()` (a probe that never creates it) |
-| `jobs.py` (9.1.0) | Background jobs: the job list, checking a job's command, Task Scheduler through `schtasks` (one folder per data folder), the runner a task starts (`Trade_Scanner_FH.exe --run-job NAME`, branched off in `launch_scanner.py` before Qt), run records |
+| `jobs.py` (9.1.0) | Background jobs: the job list, checking a job's command, Task Scheduler through `schtasks` (one folder per data folder), the runner a task starts (`Trade_Scanner_FH.exe --run-job NAME`, branched off in `launch_scanner.py` before Qt), run records; 9.4.1: the start window's choice and starting the app (`start_choice`, `launch_app`), 72 hours for refresh tasks |
 | `runfile.py` (9.2.0) | In-app run files (`.tsfh.parquet`): every column of every period, hidden ones JSON-encoded with type tags, the report and settings in the parquet metadata |
 | `runs_index.py` (9.2.0) | What the Runs tab lists: discovery, grouping a run's files, ticker search, the default folders |
 | `notify.py` (9.1.0) | Windows toasts without Qt (`Shell_NotifyIconW` through ctypes, the call Qt's tray icon makes) and the toast texts for scan / backtest / failure |
@@ -5045,7 +5065,8 @@ sector / industry.
 | `gui/run_view.py` (9.2.0) | Viewing a saved run in the Results tab: the banner, Load its settings, Back to live |
 | `gui/runs_tab.py` (9.2.0) | The Runs tab: folders, search, previews (rendered Markdown, tables, reports, text) |
 | `gui/job_watch.py` (9.2.0) | Noticing background jobs that finish while the app is open; the Open / Dismiss bar |
-| `gui/jobs_tab.py` (9.1.0) | Scans → Schedule… → Background jobs: the jobs table and the add / edit form (built on first view of the tab); 9.4.0: the refresh kinds and timing notes |
+| `gui/jobs_tab.py` (9.1.0) | Scans → Schedule… → Background jobs: the jobs table and the add / edit form (built on first view of the tab); 9.4.0: the refresh kinds and timing notes; 9.4.1: the *Ask at the start…* box |
+| `gui/start_prompt.py` (9.4.1) | The start window of a scheduled refresh: *Run in the background* (the default, also Esc) or *Open the app*, counting down 60 seconds to the background; loaded only by the job runner |
 | `gui/app_refresh.py` (9.4.0) | Data refreshes inside the open app: the hand-off poll, the refresh thread, the toast / record / reload when done |
 | `gui/revisions_refresh.py` | Refresh / Stop / Coverage for estimate revisions, the passer pre-pass |
 | `gui/multi_pick.py`, `gui/sector_overrides.py` | The name-list picker; Set sector / industry and the overrides list |
@@ -6645,6 +6666,11 @@ These are properties the codebase depends on. Breaking any one is a regression w
 101. **Days Since ER and the current-quarter data describe the same report**
     (9.4.0): the newest real history report known at End overrides the
     calendar when it is the same report (≤ 3 days) or a newer quarter.
+102. **A scheduled refresh never waits for a person** (9.4.1). Its start
+    window defaults to the background after 60 seconds (closing it or Esc
+    is the background too), it never shows with the app open or for a
+    typed command, and the tests seal it (`jobs._ASK`, `jobs._LAUNCH`) so
+    no test can show it or start the app.
 
 ---
 
