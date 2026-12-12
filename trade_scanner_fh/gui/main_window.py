@@ -9476,31 +9476,10 @@ def main():
             config.DATA_DIR,
         )
 
-    # Audit 2026-08-12 (SEC-1): DATA_DIR sits beside the application, so it
-    # inherits "Authenticated Users: Modify" on every file the app trusts
-    # implicitly. Restrict it to the current user + SYSTEM. Sentinel-gated
-    # (walks 14k+ files), never raises.
-    try:
-        _acl_changed, _acl_detail = config.harden_data_dir_acl()
-        if _acl_changed:
-            _startup_log.info("scanner_data ACL hardened: %s", _acl_detail)
-        else:
-            _startup_log.debug("scanner_data ACL unchanged: %s", _acl_detail)
-    except Exception as exc:          # defence in depth — must never block launch
-        _startup_log.warning("ACL hardening skipped: %s", exc)
-
-    # Audit 2026-08-12 (INT-13): re-derive sector_etf for rows whose sector is
-    # now covered by SECTOR_ETF_MAP. `sector_etf == ""` was indistinguishable
-    # from "not yet mapped" and was never revisited, so those tickers silently
-    # lost sector-relative strength. Network-free (one parquet read + a dict
-    # lookup) and self-suppressing once there is nothing left to fix.
-    try:
-        from .. import sector_map as _sector_map
-        _remapped = _sector_map.remap_missing_sector_etfs()
-        if _remapped:
-            _startup_log.info("Re-mapped sector_etf for %d ticker(s)", _remapped)
-    except Exception as exc:
-        _startup_log.warning("sector_etf re-map skipped: %s", exc)
+    # 9.4.0: the launch's store passes live in `startup_passes` (the command
+    # line's daily refresh runs the same ones), in the same order.
+    from .. import startup_passes
+    startup_passes.pre_schema_passes(_startup_log)
 
     # Phase 4 R18: stamp / verify the parquet cache schema version.
     # Audit 2026-08-16 (F11): the verdict is now surfaced to the user rather
@@ -9509,87 +9488,7 @@ def main():
     # can't be shown from here).
     _schema_status, _schema_stamped, _schema_expected = check_schema_version()
 
-    # Prune raw earnings audit files older than the retention window so
-    # they don't accumulate forever. Cheap (mtime-only walk); failures
-    # are logged but never block startup.
-    try:
-        from .. import earnings_raw
-        earnings_raw.prune_old_raw()
-    except Exception as exc:
-        # Use root logger here — scanner.* loggers may not be configured yet.
-        import logging
-        logging.getLogger("scanner.startup").debug(
-            "Raw-layer prune skipped: %s", exc,
-        )
-
-    # One-time migration: re-dedup the on-disk earnings_history.parquet
-    # under the new gap-fill per-(ticker, period_ending) source priority.
-    # No-op after the first successful run (gated on a sentinel file).
-    try:
-        from .. import earnings_history
-        earnings_history.migrate_to_gap_fill_dedup()
-    except Exception as exc:
-        import logging
-        logging.getLogger("scanner.startup").warning(
-            "gap_fill_dedup migration skipped: %s", exc,
-        )
-
-    # One-time migration: drop calendar-vs-fiscal phantom duplicates —
-    # calendar-normed finnhub rows whose calendar quarter is already covered
-    # by a fiscal-accurate finviz/zacks row (separate sentinel from the
-    # gap-fill dedup above so installs whose gap-fill flag is already set
-    # still run this once).
-    try:
-        from .. import earnings_history
-        earnings_history.migrate_calendar_dedup()
-    except Exception as exc:
-        import logging
-        logging.getLogger("scanner.startup").warning(
-            "calendar_dedup migration skipped: %s", exc,
-        )
-
-    # One-time migration: backfill deeper finviz history from the raw layer
-    # after the EARNINGS_HISTORY_YEARS cap was raised 5y → 10y. Network-free
-    # (replays raw rows through the production converter); no-op after the
-    # first successful run (sentinel-gated).
-    try:
-        from .. import earnings_history
-        earnings_history.migrate_backfill_finviz_history_from_raw()
-    except Exception as exc:
-        import logging
-        logging.getLogger("scanner.startup").warning(
-            "finviz_backfill migration skipped: %s", exc,
-        )
-
-    # 9.1.0, one-time (owner sign-off 2026-12-04): remove rows whose quarter
-    # ends after its report date, after a dedicated backup + a CSV of what was
-    # removed. New ones are refused on every save from now on.
-    try:
-        from .. import earnings_history
-        earnings_history.migrate_drop_impossible_periods()
-    except Exception as exc:
-        import logging
-        logging.getLogger("scanner.startup").warning(
-            "impossible-period pass skipped: %s", exc,
-        )
-
-    # RECURRING (not one-shot): stamp `eps_flag` on rows whose EPS is
-    # implausible against the price on their OWN period_ending. Alters no value
-    # and writes only when a verdict changes.
-    #
-    # Still placed after the backfill so a single launch flags the recovered
-    # quarters too — but correctness no longer DEPENDS on that ordering, which
-    # is the point. When these were two sentinel-gated one-shots, a backfill
-    # that deferred to a later launch landed after this pass had permanently
-    # retired, and silently reinstated everything it had just cleaned.
-    try:
-        from .. import earnings_history
-        earnings_history.migrate_sanitize_absurd_eps()
-    except Exception as exc:
-        import logging
-        logging.getLogger("scanner.startup").warning(
-            "eps_flag pass skipped: %s", exc,
-        )
+    startup_passes.post_schema_passes(_startup_log)
 
     app = QApplication(sys.argv)
     # After QApplication: the spin-box arrow assets are painted with

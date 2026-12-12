@@ -138,11 +138,16 @@ def test_no_readable_history_is_not_stamped(tmp_parquets):
 
 def test_the_app_runs_the_pass_at_launch():
     import inspect
+    from trade_scanner_fh import startup_passes
     from trade_scanner_fh.gui import main_window as mw
+    # 9.4.0: the passes live in startup_passes (the daily refresh runs them
+    # too); main() calls them after taking the one-copy guard.
     src = inspect.getsource(mw.main)
-    assert src.index("single_instance.acquire") < src.index("migrate_drop_impossible_periods")
-    assert src.index("migrate_drop_impossible_periods") < \
-        src.index("migrate_sanitize_absurd_eps()")
+    assert src.index("single_instance.acquire") < src.index("startup_passes.post_schema_passes")
+    passes = inspect.getsource(startup_passes.post_schema_passes)
+    assert "migrate_drop_impossible_periods" in passes
+    assert passes.index("migrate_drop_impossible_periods") < \
+        passes.index("migrate_sanitize_absurd_eps()")
 
 
 # ── Finnhub ingest ────────────────────────────────────────────────────────
