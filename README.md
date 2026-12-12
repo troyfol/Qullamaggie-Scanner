@@ -401,10 +401,24 @@ too. The session bar's **Refresh revisions for passers** (saved with presets)
 refreshes just the tickers that pass a scan before the revision filters run.
 `Data → Estimate Revisions Coverage…` shows how current it is.
 
+**Splits (9.4.0).** finviz restates a ticker's estimate history only partly
+after a split: from about a year before the ex-date, with stray days left on
+the old basis (NFLX's 2025 EPS mean drops ×0.1 on 2024-11-18 and flips back
+and forth after it). Up to 9.3.0 an EPS revision near any split was N/A, and
+on a backdated scan that looked past End. For a **whole-number forward split**
+(2-for-1, 10-for-1…) the revision now undoes those flips, which it finds in
+the mean itself: a change of exactly the split ratio, within 3%, inside the
+split's window. So the revision has a value, and it is point-in-time. A jump
+near the ratio but not on it leaves the revision N/A. On 100 forward-split
+tickers this recovered 96% of the blanked revisions, with no more outliers
+than those tickers' ordinary revisions. Reverse splits, 3-for-2 splits,
+spin-offs and the forward P/E keep the guard.
+
 ### What runs automatically, and what you start
 
-The app's launch is a chain. Nothing in it runs while the app is closed, and
-the command line never starts any of it.
+The app's launch is a chain. Since 9.4.0 the same chain can also run with the
+app closed: `Trade_Scanner_CLI refresh daily`, or a scheduled daily refresh
+([Data refreshes without the app](#data-refreshes-without-the-app-940)).
 
 | Job | When it runs | How |
 |---|---|---|
@@ -417,7 +431,7 @@ the command line never starts any of it.
 | Earnings smart refresh (finviz + Zacks) | After the calendars, for tickers due a new quarter; asks first above 1,000 tickers | Automatic |
 | Finviz attributes, sector and industry | **Offered** at launch when the last refresh is 7+ days old | Asks; never starts on its own |
 | Estimate revisions | **Offered** weekly at launch | Asks; never starts on its own |
-| Background jobs (9.1.0): scans, backtests… | At the times you set, through Windows Task Scheduler, app open or closed. They read the store; they never update it | Automatic once you add them ([Scheduled jobs](#scheduled-jobs-and-toasts-v910)) |
+| Background jobs (9.1.0): scans, backtests, and since 9.4.0 data refreshes | At the times you set, through Windows Task Scheduler, app open or closed. Scans and backtests read the store; a refresh job updates it (handed to the app when the app is open) | Automatic once you add them ([Scheduled jobs](#scheduled-jobs-and-toasts-v910)) |
 | Deep OHLCV Refresh, Force OHLCV Refresh, Download Missing Tickers Only, Rebuild Tickers… | When you choose them | Manual |
 | Every Bulk / Gap / Spot earnings fill (finviz, Zacks, Finnhub) | When you choose them. **Finnhub never runs on its own** | Manual |
 | Bulk / Targeted Fill Earnings Dates, Bulk / Targeted Fill Sector Map, Gap Fill Finviz Attributes, Re-check Stale Skips, Reconcile | When you choose them | Manual |
@@ -862,7 +876,8 @@ variable at the copy.
 | `validate --spec FILE` | Resolves the spec exactly as a scan would (defaults, then a base preset, then the spec's own keys) and checks it against the registry. Prints the resolved settings, the periods it would scan and the newest date in the price cache. Scans nothing. | Nothing |
 | `scan (--spec FILE \| --preset NAME) [--out FILE] [--allow-writes] [--quiet] [--styled] [--toast] [--label TEXT]` | Runs the scan. Results go to `--out` (or the spec's `output.path`, else `<spec>_results.csv`) as `.csv`, `.xlsx` (a sheet per period), `.parquet` or `.json`; the run report goes to stdout and beside the results as `<results>.report.json`. **9.1.0:** `--preset` runs a saved preset as it stands, with no spec file (results default to `<preset>_results.csv` in the current folder); `--toast` shows a Windows notification with the result. **9.2.0:** `--styled` also writes `<results>.tsfh.parquet`, the in-app file the Runs tab opens styled. | The results file and its report (and the in-app file with `--styled`) |
 | `backtest --config FILE [--out DIR] [--quiet] [--toast] [--label TEXT]` | Runs a backtest: point-in-time scans at past dates, then what followed. See [Backtesting](#backtesting-v900). | Its output folder and the ledger beside it |
-| `schedule add\|list\|remove\|enable\|disable\|run\|runs\|sync …` | **9.1.0.** Runs any of the commands above at set times through Windows Task Scheduler. See [Scheduled jobs and toasts](#scheduled-jobs-and-toasts-v910). | Its job list (`scheduled_jobs.json`) and the Task Scheduler tasks; each run's record in `job_runs/` |
+| `schedule add\|list\|remove\|enable\|disable\|run\|runs\|sync\|daily-refresh …` | **9.1.0.** Runs any of the commands above at set times through Windows Task Scheduler. See [Scheduled jobs and toasts](#scheduled-jobs-and-toasts-v910). **9.4.0:** `daily-refresh --at HH:MM` schedules the daily refresh. | Its job list (`scheduled_jobs.json`) and the Task Scheduler tasks; each run's record in `job_runs/` |
+| `refresh daily\|universe\|ohlcv\|…\|status\|stop` | **9.4.0.** The app's data refreshes without the window; `daily` is what the app does at launch. See [Data refreshes without the app](#data-refreshes-without-the-app-940). | The data stores (it holds the app's one-copy guard; while the app is open it hands the refresh to the app) |
 
 `--version` prints the version. Progress goes to **stderr**; the JSON result
 goes to **stdout**, so a script can parse stdout and still show progress.
@@ -965,7 +980,9 @@ removed how many tickers.
 ### Read-only by default
 
 A scan never writes the store. It does not download prices or earnings, does
-not run the app's start-up passes, and keeps no scan history. Results can
+not run the app's start-up passes, and keeps no scan history. (Updating the
+data is a separate command, `refresh` (9.4.0, [below](#data-refreshes-without-the-app-940)),
+which writes by design.) Results can
 never be written inside the data folder. The single exception is
 `refresh.revisions = "passers"` (refresh the estimate revisions of the
 tickers that pass before scoring them), which fetches from finviz and writes
@@ -1065,20 +1082,107 @@ the run record's `toast_shown` says whether Windows accepted one.
 | Results | Quick Export to `scanner_data\exports\`; the window's Chg / watch-list diff | The command's own output; `new` in the report |
 | Managed in | `Scans → Schedule…` → In-app scans | `Scans → Schedule…` → Background jobs, or `schedule` |
 
+### Data refreshes without the app (9.4.0)
+
+`Trade_Scanner_CLI refresh` runs the app's data refreshes with no window, and
+so can a background job. The shortcut most people want:
+
+```text
+Trade_Scanner_CLI schedule daily-refresh --at 17:05
+```
+
+That schedules **the daily refresh** for 17:05 on weekdays (`--days` changes
+that): **what the app does when you open it**:
+
+1. the store passes;
+2. the universe (when 7+ days old);
+3. the OHLCV update (skipped when no market close has happened since the
+   last one);
+4. the split artifacts;
+5. the Nasdaq calendar (once a day) and the Yahoo slice after it;
+6. the earnings smart refresh (finviz + Zacks).
+
+When they are due, it also runs the two long weekly sweeps the app only
+*offers* at launch: finviz attributes (~11 hours) and estimate revisions
+(~5 hours). `--no-sweeps` leaves them out; schedule them on their own if you
+prefer (`refresh attributes`, `refresh revisions`). It is the same as
+`schedule add "Daily refresh" --at 17:05 refresh daily`, and the app's
+`Scans → Schedule… → Background jobs` form has it as *Daily refresh (what the
+app does at launch)*.
+
+Every refresh the Data menu has is a target:
+
+| Command | Does |
+|---|---|
+| `refresh daily` | The launch sequence above (`--no-sweeps`, `--allow-bulk`) |
+| `refresh universe` | The ticker universe (7-day guard; `--force` downloads now) |
+| `refresh ohlcv` | Prices: the launch update; `--force` ignores the "already current" check, `--missing-only`, `--deep N` (the Deep OHLCV Refresh; `--no-overwrite`), `--tickers AAPL,MSFT` |
+| `refresh splits` | The split seam list and momentum anchors |
+| `refresh nasdaq` / `refresh yahoo-dates` | The earnings calendars |
+| `refresh earnings` | The earnings smart refresh (`--allow-bulk`, `--with-finnhub`) |
+| `refresh zacks` / `finviz` / `finnhub` | One source: `--mode bulk`, `--mode gap` (the default), `--mode smart`, or `--tickers` (a spot fill) |
+| `refresh reconcile` | Rebuild `earnings_dates.parquet` from every source |
+| `refresh sector-map` | The sector map (`--mode bulk` or `gap`) |
+| `refresh attributes` | Finviz attributes, sector and industry (`--mode stale` or `gap`) |
+| `refresh revisions` | The estimate-revisions sweep |
+| `refresh status` / `refresh stop` | What a running refresh is doing; ask it to stop at the next ticker |
+
+**Where the app would ask, a refresh decides.**
+- An earnings smart refresh of more than 1,000 tickers (usually a first fill
+  or a recovery) is skipped and reported; `--allow-bulk` runs it.
+- A Zacks block stops Zacks only (the app would open Firefox for new
+  cookies); the toast says to refresh the cookies in the app.
+- No Zacks cookies or no Finnhub key: that source is skipped and reported.
+- A price store whose schema doesn't match this build is refused (exit 4);
+  open the app, which asks.
+
+The app's *Auto-refresh Nasdaq calendar daily* switch is honoured. Tickers a
+source doesn't cover go on its skip list with a reason, as in the app.
+
+**The app and a refresh share one clock.** When the OHLCV update, the Nasdaq
+sweep and the two weekly sweeps last ran is kept per data folder in
+`scanner_data\refresh_state.json`. The app's launch reads it too, so after a
+scheduled refresh the app skips what is already done. (Up to 9.3.0 these
+times were in the registry only, shared by every data folder of your user;
+the app still writes both.)
+
+**One writer at a time.** A refresh writes the store, so it holds the app's
+one-copy guard for its whole run:
+
+- **The app is open when it starts.** The refresh is **handed to the app**:
+  the job leaves its command in `scanner_data\refresh_requests\`, and the app
+  runs it within a minute or so (once its own launch update and fills have
+  finished), shows the toast and logs the result. `--no-handoff` refuses
+  instead (exit 3). In the app, the Command tab's `refresh …` runs the same
+  way.
+- **You open the app while a refresh runs.** The app says what it is doing
+  ("Daily refresh - OHLCV update 8,200 of 14,776 (started 17:05)") and offers
+  **Stop it and open the app**: the refresh stops at the next ticker (what it
+  fetched is kept) and the app opens.
+
+**When to schedule it.** The first refresh after a market close updates every
+ticker's prices, which takes about 2 hours, so pick a time when you won't
+want the app. `schedule add` / `daily-refresh` and the form warn about two
+bad times (New York time):
+
+- **Before 17:00 on a weekday:** today's bar isn't settled, so the update
+  stops at the previous session.
+- **About 20:00–21:20 on a weekday:** Yahoo serves the newest session null
+  for many tickers, and an update then can store null prices (the next update
+  repairs them).
+
+Between 17:05 and 19:30, or after 21:30, avoids both.
+
+Each run shows a toast like `Daily refresh done (2h04m): OHLCV 14,776
+updated; calendar 4,732 tickers; earnings 52 due, 41 filled`, keeps the usual
+job record, and logs every line to `scanner_data\logs\refresh_<time>.log`.
+
 ### Keeping the data fresh for unattended runs
 
-The command line, and so every background job, reads whatever the store
-holds. **It does not update prices, earnings or attributes**; that is the
-app's launch-time update (see
-[What runs automatically](#what-runs-automatically-and-what-you-start)). For
-scheduled runs:
-
-1. Launch the app after the close, or leave the in-app scheduler
-   (`Scans → Schedule…`) to do the whole job inside the app.
-2. Let the launch update finish (the OHLCV label turns green, and the
-   earnings bars complete).
-3. Schedule the job for after that. A report's `store.newest_ohlcv_date`
-   says how fresh the data was.
+Since 9.4.0, schedule the [daily refresh](#data-refreshes-without-the-app-940)
+before your scans: a background scan job reads whatever the store holds, and
+`daily-refresh` is what fills it. A report's `store.newest_ohlcv_date` says
+how fresh the data was.
 
 When a run must **refuse** a stale store, use a script instead of a
 background job (a background job runs one command, not a script). A
@@ -1163,7 +1267,8 @@ sessions. Good practice to put in the prompt:
 - Run an agent from source against a **copy** of the store
   (`TRADE_SCANNER_FH_DATA_DIR`). The command line is read-only anyway, but a
   copy keeps the original out of reach.
-- Never pass `--allow-writes` to an agent's runs.
+- Never pass `--allow-writes` to an agent's runs, and don't let an agent run
+  `refresh` (it writes the store, and fetches from the sources at their pace).
 - The model never needs the app's credentials (cookies, the SEC contact
   email, the Finnhub key): scanning and backtesting read only the stores.
   Don't paste any of them into a prompt.
@@ -1278,9 +1383,10 @@ actually came next) are refused unless `allow_non_pit` is set.
 
 **Data.**
 
-- **No headless data update.** The command line (and every background job)
-  scans the store as it is; prices, earnings and attributes are refreshed only
-  by the app's launch chain and its menus.
+- **A data refresh holds the store** (9.4.0). While `refresh` (or a scheduled
+  daily refresh) runs, the app can't open until you stop it from the app's
+  message; a full OHLCV update takes about 2 hours. Refreshing the Zacks
+  cookies still needs the app (it opens Firefox).
 - **Background jobs need you logged on** (9.1.0). They run through Task
   Scheduler as you, so the toast can reach your desktop; a job missed while
   the PC was off runs when it next can.
@@ -1323,10 +1429,10 @@ scheduling work instead).
 
 **In the backlog.**
 
-- A test of whether estimate revisions can be put on a common split basis, so
-  the per-share split guard need not look past a backdated End.
-- Candidate: a command-line data update, so a fully unattended pipeline need
-  not open the app.
+- Estimate revisions across a **reverse** split still use the split guard,
+  which looks past a backdated End (9.4.0 put forward splits on one basis; for
+  reverse splits the same method left extra outliers, and Yahoo's
+  reverse-split ratios are unreliable).
 
 ---
 
@@ -2359,6 +2465,34 @@ families (`hindsight`), so `describe` calls them not point-in-time (with a
 
 **Tests:** [`test_v93_after_close.py`](trade_scanner_fh/tests/test_v93_after_close.py),
 [`test_v93_pit.py`](trade_scanner_fh/tests/test_v93_pit.py).
+
+### Which report is the last one (9.4.0)
+
+Days Since ER reads the earnings **calendar** (the reconciled last / next
+dates); the current-quarter columns and Last Report Date read the **history**
+(the quarters with their numbers). Up to 9.3.0 the calendar always won the
+last report, so where the two disagreed the gate and the data could describe
+different reports. Measured on the 2026-12-06 store (5,496 tickers with both):
+
+- **89** carried the same report 1–3 days apart. Mostly Nasdaq listing the
+  day before a release finviz dates "before the open" next morning: CG
+  released on 11-05 before the open, and Nasdaq listed it on 11-04.
+- **130** had a newer quarter in the history that the calendar never picked
+  up, so Days Since counted from the previous quarter's report.
+
+Now the newest **real** history report known at End decides when it is the
+same report (a calendar date within `CALENDAR_SAME_REPORT_DAYS` = 3 days of it,
+after its quarter ended) or a newer quarter than the calendar's last date. Its
+time then feeds the after-close rule above, and such a calendar date can no
+longer show as an *upcoming* report. Otherwise the calendar stands: a finviz
+date weeks after the calendar's, for the same quarter, looks wrong more often
+than not. A finnhub proxy never overrides the calendar.
+
+One case can't be fixed without a time from Nasdaq, which reports none for
+past days: on the evening *before* a release Nasdaq lists a day early, a live
+scan still shows it as reported that day.
+
+**Tests:** [`test_v94_report_dates.py`](trade_scanner_fh/tests/test_v94_report_dates.py).
 
 ---
 
@@ -4358,6 +4492,9 @@ never touched by a rebuild.
 | `sector_overrides.csv` | CSV | You (right-click → Set sector / industry…, Data → Sector / Industry Overrides…, or by hand) | **v9.0.0.** `ticker,sector,industry` (blank = keep the scraped value; `#` comments allowed). Wins over every scraped value; global, never in a preset, never written by a fill |
 | `filter_favorites.json` | JSON | The ☆ on a filter row | **v9.0.0.** Favorite row keys, shared by every preset and never saved in one |
 | `scheduled_jobs.json` | JSON | `jobs.py` (`Trade_Scanner_CLI schedule`, Scans → Schedule… → Background jobs) | **9.1.0.** The background jobs of this data folder: name, the command (`argv`), time, days, on / off. An unreadable file is reported, never silently replaced. Each job is a Task Scheduler task under `\Trade Scanner FH\store-<id>\` |
+| `refresh_state.json` | JSON | The app's launch and `refresh` (9.4.0) | When the OHLCV update, the Nasdaq sweep and the two weekly sweeps last ran, for THIS data folder (the app also keeps its old registry values) |
+| `refresh_status.json`, `refresh_stop.request` | JSON / text | A running `refresh` | What it is doing (the app's "already running" message, `refresh status`); a request to stop it |
+| `refresh_requests/*.json` | JSON | A refresh that found the app open | **9.4.0.** The command handed to the open app, which runs it and removes the file |
 | `job_runs/<job>/<time>.{json,log,out.json}` | JSON / text | Each background job run | **9.1.0.** The run's record (summary, exit code, seconds, results paths, `toast_shown`), everything it printed, and the command's JSON output. Newest 30 runs kept per job |
 | `earnings_history.parquet.pre_impossible_periods_v1`, `impossible_period_rows_removed_v1.csv`, `.impossible_periods_v1.done` | parquet / CSV / sentinel | 9.1.0's one-time launch pass | The store as it was before the rows whose quarter ends after its report date were removed, the list of those rows, and the marker. Never overwritten |
 
@@ -4880,6 +5017,11 @@ sector / industry.
 | `backtest.py` | Studies: config validation, sweeps, point-in-time scans per date, outcomes, signals, outputs |
 | `backtest_stats.py` | The Scorecard: block bootstrap, trimmed means, effect sizes, Holm / Romano–Wolf, the ledger, holdout, placebo band, stability, rank IC |
 | `sector_industry.py` | finviz sector / industry parsing and store, overrides, the three-layer resolution |
+| `refresh.py` (9.4.0) | The data refreshes without the window: every target, `daily` (the launch sequence + due weekly sweeps), the unattended rules, the report and toast text |
+| `ohlcv_update.py` (9.4.0) | The OHLCV update (moved out of the app's `UpdateWorker`, which is now QThread + it) |
+| `refresh_state.py` (9.4.0) | Per-data-folder refresh clock, the running refresh's status, the stop request, the hand-off requests |
+| `startup_passes.py` (9.4.0) | The launch's store passes (moved out of `main()`): ACL, sector ETF re-map, raw prune, migrations, EPS flags |
+| `app_prefs.py` (9.4.0) | The app's menu switches read from the registry without Qt (read only) |
 
 **Window** (`gui/`)
 
@@ -4893,7 +5035,8 @@ sector / industry.
 | `gui/run_view.py` (9.2.0) | Viewing a saved run in the Results tab: the banner, Load its settings, Back to live |
 | `gui/runs_tab.py` (9.2.0) | The Runs tab: folders, search, previews (rendered Markdown, tables, reports, text) |
 | `gui/job_watch.py` (9.2.0) | Noticing background jobs that finish while the app is open; the Open / Dismiss bar |
-| `gui/jobs_tab.py` (9.1.0) | Scans → Schedule… → Background jobs: the jobs table and the add / edit form (built on first view of the tab) |
+| `gui/jobs_tab.py` (9.1.0) | Scans → Schedule… → Background jobs: the jobs table and the add / edit form (built on first view of the tab); 9.4.0: the refresh kinds and timing notes |
+| `gui/app_refresh.py` (9.4.0) | Data refreshes inside the open app: the hand-off poll, the refresh thread, the toast / record / reload when done |
 | `gui/revisions_refresh.py` | Refresh / Stop / Coverage for estimate revisions, the passer pre-pass |
 | `gui/multi_pick.py`, `gui/sector_overrides.py` | The name-list picker; Set sector / industry and the overrides list |
 | `gui/source_fills.py`, `gui/earnings_diagnostics.py` | Per-source fill menus and workers; the diagnostics dialogs (moved out of `main_window.py`) |
@@ -4930,6 +5073,42 @@ therefore refreshes that ticker's attributes at no extra cost, independently
 of whether the sweep ever runs.
 
 ## Changelog
+
+### v9.4.0 — data refreshes from the command line and on a schedule, report-date and split fixes (2026-12)
+
+- **`Trade_Scanner_CLI refresh`.** Every data refresh the app's Data menu has,
+  without the window: `daily` (what the app does at launch, plus the two weekly
+  finviz sweeps when due), `universe`, `ohlcv` (`--deep N`, `--missing-only`,
+  `--tickers`), `splits`, `nasdaq`, `yahoo-dates`, `earnings`, `zacks` /
+  `finviz` / `finnhub`, `reconcile`, `sector-map`, `attributes`, `revisions`;
+  `status` and `stop`. Where the app would ask, a refresh decides: a
+  bulk-sized earnings refresh is skipped (`--allow-bulk`); a Zacks block stops
+  Zacks only. See [Data refreshes without the app](#data-refreshes-without-the-app-940).
+- **Scheduled refreshes with toasts.** `refresh` can be a background job;
+  `schedule daily-refresh --at HH:MM` is the shortcut, also in the app's
+  Background jobs form. Times before 17:00 New York on a weekday, or in Yahoo's
+  20:00–21:20 null-bar window, get a note.
+- **The open app runs a scheduled refresh** that finds it open (hand-off), and
+  the Command tab runs `refresh …` in the app. Opening the app while a refresh
+  runs offers **Stop it and open the app**.
+- **One refresh clock per data folder** (`refresh_state.json`), shared by the
+  app and the command line.
+- **The daily Nasdaq sweep is marked done again** (it never was since 9.0.0).
+  Nasdaq publishes about eight weeks ahead and answers "no data" for later
+  dates; those ~25 days counted as failures, so every launch re-ran the
+  7-minute sweep and logged FAILED. A day not yet published is no longer a
+  failure, and the request has a 30-second timeout and one retry.
+- **Days Since ER and the quarter's data describe the same report.** Where the
+  calendar and the history disagree, the newest real history report decides
+  when it is the same report (dates up to 3 days apart: 89 tickers on the
+  2026-12-06 store) or a newer quarter the calendar missed (130). See
+  [Which report is the last one](#which-report-is-the-last-one-940).
+- **Estimate revisions across a forward split have a value.** finviz's partial
+  restatement is undone from the mean itself, so an EPS revision near a
+  whole-number forward split is no longer N/A and doesn't look past a
+  backdated End; reverse splits and spin-offs keep the guard.
+- Internal: the OHLCV update moved to `ohlcv_update.py`, the launch's store
+  passes to `startup_passes.py`; the app's behaviour is unchanged.
 
 ### v9.3.0 — colour rules in specs, custom backtest lookbacks, point-in-time fixes (2026-12)
 
@@ -6431,6 +6610,19 @@ These are properties the codebase depends on. Breaking any one is a regression w
     `DATA_DIR`-derived constant is registered in `config.DATA_DIR_PATHS` and
     redirected by the fixtures; newer paths resolve at call time
     (`config.data_path`), and the sector files are sealed in `conftest.py`.
+99. **One engine for every data refresh** (9.4.0). The command line, a
+    scheduled job and a refresh handed to the open app all run `refresh.run`;
+    the app's own launch chain and menus call the same fill functions, the
+    same OHLCV updater (`ohlcv_update`) and the same store passes
+    (`startup_passes`). A refresh holds the one-copy guard; with the app open
+    it is handed over, never run beside it.
+100. **The refresh clock belongs to the data folder** (9.4.0).
+    `refresh_state.json` is read with the app's registry value as a fallback
+    (the newer wins), and both are written; tests never read the real
+    registry (`app_prefs._BACKEND`).
+101. **Days Since ER and the current-quarter data describe the same report**
+    (9.4.0): the newest real history report known at End overrides the
+    calendar when it is the same report (≤ 3 days) or a newer quarter.
 
 ---
 

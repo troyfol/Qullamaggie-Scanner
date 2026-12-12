@@ -95,8 +95,8 @@ TARGETS = {t.name: t for t in (
 
 # What each source's skip list is, where it lives, and how it is combined.
 _SKIP_FILES = {
-    "ohlcv": (lambda: Path(config.DATA_DIR) / "blacklist.txt", "csv", "blacklist"),
-    "zacks": (lambda: Path(config.DATA_DIR) / "zacks_blacklist.txt", "lines", "zacks skip list"),
+    "ohlcv": (lambda: config.data_path("blacklist.txt"), "csv", "blacklist"),
+    "zacks": (lambda: config.data_path("zacks_blacklist.txt"), "lines", "zacks skip list"),
     "finviz": (lambda: Path(config.FINVIZ_BLACKLIST_FILE), "lines", "finviz skip list"),
     "finnhub": (lambda: Path(config.FINNHUB_BLACKLIST_FILE), "lines", "finnhub skip list"),
     "finviz_snapshot": (lambda: Path(config.FINVIZ_SNAPSHOT_BLACKLIST_FILE), "lines",

@@ -42,7 +42,8 @@ Trade_Scanner_CLI scan (--spec FILE | --preset NAME) [--out PATH] [--allow-write
                        [--styled] [--toast] [--label TEXT]
 Trade_Scanner_CLI validate --spec FILE
 Trade_Scanner_CLI describe [--out FILE]
-Trade_Scanner_CLI schedule add|list|remove|enable|disable|run|runs|sync ...
+Trade_Scanner_CLI schedule add|list|remove|enable|disable|run|runs|sync|daily-refresh ...
+Trade_Scanner_CLI refresh TARGET [options] | refresh status | refresh stop        (9.4.0)
 ```
 
 | Command | What it does |
@@ -50,7 +51,8 @@ Trade_Scanner_CLI schedule add|list|remove|enable|disable|run|runs|sync ...
 | `scan` | Runs the spec. Writes the results and a run report, and prints the report (JSON) to stdout. Progress goes to stderr. `--preset NAME` (9.1.0) runs a saved preset as it stands: the same as a spec that is only `{"spec_version": 1, "base": {"preset": NAME}}`, with results defaulting to `<preset>_results.csv` in the current folder. `--toast` shows a Windows notification with the result. `--styled` (9.2.0) also writes `<results>.tsfh.parquet` beside the results: every column, including the hidden ones behind the app's red-on-fail cells, match colours and Chg, so the app's Runs tab opens the run styled. |
 | `validate` | Resolves and checks the spec without scanning, and prints the periods it would scan and the resolved settings. |
 | `describe` | Prints every filter family, setting, range, default and output column as JSON. This is how a program (or an LLM) finds out what it can set. |
-| `schedule` | (9.1.0) Runs any of these commands (or `backtest`) at set times through Windows Task Scheduler, with a toast and a record of each run. See the README's *Scheduled jobs and toasts*. |
+| `schedule` | (9.1.0) Runs any of these commands (or `backtest`, or `refresh`) at set times through Windows Task Scheduler, with a toast and a record of each run. See the README's *Scheduled jobs and toasts*. 9.4.0: `schedule daily-refresh --at HH:MM [--days DAYS] [--name NAME] [--no-sweeps] [--allow-bulk] [--replace]` schedules the daily refresh. |
+| `refresh` | (9.4.0) The app's data refreshes, with no window. **Writes the data folder.** See [Data refreshes](#data-refreshes-940) below. |
 
 The same commands can be typed in the app's **Command** tab (9.2.0); there a
 `scan` runs in the window itself, so its filters and results show what ran.
@@ -72,6 +74,46 @@ is open on the same data folder, and the app cannot open while it runs.
 Avoid running a scan while the app is updating data (an OHLCV update or a
 fill): on Windows a file being read cannot be replaced, so the app's write of
 that one file would fail and be retried on its next update.
+
+### Data refreshes (9.4.0)
+
+```text
+Trade_Scanner_CLI refresh daily [--no-sweeps] [--allow-bulk] [--with-finnhub] [--force]
+Trade_Scanner_CLI refresh universe|ohlcv|splits|nasdaq|yahoo-dates|earnings|reconcile [--force]
+Trade_Scanner_CLI refresh ohlcv --deep N [--no-overwrite] | --missing-only | --tickers T1,T2
+Trade_Scanner_CLI refresh zacks|finviz|finnhub [--mode bulk|gap|smart] [--tickers T1,T2]
+Trade_Scanner_CLI refresh sector-map [--mode bulk|gap]
+Trade_Scanner_CLI refresh attributes [--mode stale|gap]
+Trade_Scanner_CLI refresh revisions
+Trade_Scanner_CLI refresh status | stop
+```
+
+Each target is the Data-menu action of the same name, run with the same code.
+`daily` is the app's launch sequence (store passes, universe, OHLCV update,
+split artifacts, Nasdaq calendar + Yahoo slice, earnings smart refresh), then
+the finviz attribute and estimate-revisions sweeps when they are due
+(`--no-sweeps` leaves those out). `--force` runs a step that isn't due.
+
+- **Unattended rules:**
+  - an earnings smart refresh over 1,000 tickers is skipped unless
+    `--allow-bulk`;
+  - a Zacks block stops Zacks only;
+  - a missing Zacks cookie or Finnhub key skips that source;
+  - a schema mismatch is refused.
+- **The one-copy guard:** a refresh holds it for its whole run. If the app is
+  open, the refresh is **handed to the app**, which runs it and toasts;
+  `--no-handoff` refuses with exit 3 instead. If another refresh is running,
+  it is refused (exit 3). `refresh stop` asks a running refresh to stop at the
+  next ticker; the app's start-up message offers the same.
+- **stdout** is the run report: `target`, `ok`, `exit_code`, `stopped`, and
+  `steps`, each with `name`, `title`, `status` (`ok` / `skipped` /
+  `warning` / `failed` / `stopped`), `summary`, `counts` and `seconds`. Then
+  `warnings`, plus `handed_off: true` when the app took the refresh over.
+  Progress goes to stderr, and every line also goes to
+  `scanner_data/logs/refresh_<time>.log`.
+- **Exit codes:** 0 done (warnings included); 1 a step failed; 2 an invalid
+  option for that target; 3 refused (a refresh is running, or `--no-handoff`
+  with the app open); 4 the store's schema doesn't match this build.
 
 **Exit codes**
 

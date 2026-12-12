@@ -222,6 +222,10 @@ a = Analysis(
         # v9.0.0 Phase 10: the filter pane, and the favorites file the
         # panel reads inside its constructor (a lazy import).
         'trade_scanner_fh.gui.filter_pane',
+        # 9.4.0: data refreshes without the window / handed to the app.
+        'trade_scanner_fh.refresh', 'trade_scanner_fh.refresh_state',
+        'trade_scanner_fh.app_prefs', 'trade_scanner_fh.ohlcv_update',
+        'trade_scanner_fh.startup_passes', 'trade_scanner_fh.gui.app_refresh',
         'trade_scanner_fh.gui.filter_favorites',
         # NOTE: Playwright was originally planned per TINYEARNINGS_FORK.md
         # §2 but live testing showed Zacks's Imperva front blocks every
@@ -297,6 +301,25 @@ b = Analysis(
         'trade_scanner_fh.runfile',
         # 9.3.0: colour rules in run specs (XLSX colours, --styled files).
         'trade_scanner_fh.coloring',
+        # 9.4.0: `refresh` - the app's data refreshes. The fill modules are
+        # imported by name (importlib) and the sources' libraries lazily, so
+        # every one is named. win32crypt: the Zacks cookies' DPAPI.
+        'trade_scanner_fh.refresh', 'trade_scanner_fh.refresh_state',
+        'trade_scanner_fh.app_prefs', 'trade_scanner_fh.ohlcv_update',
+        'trade_scanner_fh.startup_passes', 'trade_scanner_fh.config',
+        'trade_scanner_fh.indicators', 'trade_scanner_fh.nasdaq_fill',
+        'trade_scanner_fh.yahoo_fill', 'trade_scanner_fh.finnhub_fill',
+        'trade_scanner_fh.finnhub_client', 'trade_scanner_fh.zacks_scraper',
+        'trade_scanner_fh.earnings_cache', 'trade_scanner_fh.earnings_raw',
+        'trade_scanner_fh.earnings_reconcile', 'trade_scanner_fh.earnings_history',
+        'trade_scanner_fh.earnings_history.fills', 'trade_scanner_fh.earnings_history.store',
+        'trade_scanner_fh.earnings_history.migrations',
+        'trade_scanner_fh.earnings_history.eps_flags', 'trade_scanner_fh.sector_map',
+        'trade_scanner_fh.finviz_snapshot', 'trade_scanner_fh.finviz_snapshot_fill',
+        'trade_scanner_fh.sector_industry',
+        'yfinance', 'finance_calendars', 'finance_calendars.finance_calendars',
+        'keyring', 'keyring.backends', 'keyring.backends.Windows',
+        'win32api', 'win32con', 'win32crypt', 'psutil',
     ],
     hookspath=[],
     hooksconfig={},

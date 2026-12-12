@@ -217,6 +217,7 @@ def test_stop_it_and_open_the_app(tmp_parquets, monkeypatch, _qapp):
     from trade_scanner_fh import single_instance
     from trade_scanner_fh.gui import main_window as mw
     monkeypatch.setattr(mw, "QMessageBox", _FakeBox)
+    monkeypatch.setattr(mw, "STOP_WAIT_SEC", 3)
     _FakeBox.warnings = []
     # Not a refresh: the old message, no launch.
     monkeypatch.setattr(RS, "running_status", lambda: None)

@@ -123,6 +123,39 @@ def test_the_app_reads_a_stamp_the_command_line_wrote(store, _qapp):
     assert s.set[coord._NASDAQ_LAST_RUN_KEY] == RS.get_stamp(RS.NASDAQ)
 
 
+def test_the_app_ohlcv_gate_reads_a_command_line_stamp(store, _qapp):
+    """After a scheduled refresh updated the prices, the app's launch skips
+    the update although its registry knows nothing of it."""
+    from trade_scanner_fh.gui.main_window import MainWindow
+
+    class _S:
+        def __init__(self):
+            self.set = {}
+
+        def value(self, k, default=None):
+            return self.set.get(k)
+
+        def setValue(self, k, v):
+            self.set[k] = v
+
+    class _L:
+        def __init__(self):
+            self.lines = []
+
+        def write_line(self, s):
+            self.lines.append(s)
+    w = MainWindow.__new__(MainWindow)
+    s, w.log_panel = _S(), _L()
+    w._qsettings = lambda: s
+    assert w._is_ohlcv_due() is True
+    RS.set_stamp(RS.OHLCV, datetime.now().astimezone().isoformat(timespec="seconds"))
+    assert w._is_ohlcv_due() is False
+    RS.clear_status()
+    (store / RS.STATE_FILE).unlink()
+    w._stamp_ohlcv_run_now()
+    assert RS.get_stamp(RS.OHLCV) == s.set[w._OHLCV_LAST_RUN_KEY]
+
+
 def test_app_prefs_read_and_coerce(monkeypatch):
     monkeypatch.setattr(app_prefs, "_BACKEND", {app_prefs.NASDAQ_AUTO_REFRESH: "false",
                                                  app_prefs.BACKOFF_ENABLED: "true",
