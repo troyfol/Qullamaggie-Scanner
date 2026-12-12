@@ -852,6 +852,34 @@ def known_mask(report_dates, report_times, end_ts, *, after_close_cutoff: bool):
     return known & (~same_day | before_open)
 
 
+def _quarter_end(period_ending):
+    """`period_ending` is stored as day 1 of the quarter's last month."""
+    p = pd.Timestamp(period_ending)
+    return None if pd.isna(p) else (p.normalize() + pd.offsets.MonthEnd(0))
+
+
+def _newest_real_report(ticker_hist, known_real_dates):
+    """(report date, quarter end) of the newest real report known at End, or
+    None. Two quarters reported on one date: the later quarter."""
+    if known_real_dates is None or known_real_dates.empty or "period_ending" not in ticker_hist:
+        return None
+    newest = known_real_dates.max()
+    ends = [_quarter_end(ticker_hist.at[i, "period_ending"])
+            for i in known_real_dates.index[known_real_dates == newest]]
+    ends = [e for e in ends if e is not None]
+    if not ends:
+        return None
+    return pd.Timestamp(newest), max(ends)
+
+
+def _same_report(cal_date, newest_real) -> bool:
+    """A calendar date that is `newest_real` dated differently (9.4.0)."""
+    h_date, q_end = newest_real
+    c = pd.Timestamp(cal_date).normalize()
+    return (abs((c - h_date.normalize()).days) <= config.CALENDAR_SAME_REPORT_DAYS
+            and q_end < c)
+
+
 def _resolve_report_dates_as_of(last_e, next_e, end_ts, ticker_hist, *,
                                 after_close_cutoff: bool = False):
     """Resolve a ticker's (last report, next report) pair **as of the scan
@@ -892,15 +920,18 @@ def _resolve_report_dates_as_of(last_e, next_e, end_ts, ticker_hist, *,
       apply unconditionally: the history contains **zero** non-proxy rows
       dated after today, so on a current-date scan this cannot change any
       ticker's answer.
-    * **last report — fill only.** The calendar is the purpose-built,
-      five-source-reconciled record of past reports, so history is used
-      only where the calendar has nothing at or before `end_ts`. Taking
-      the newer of the two instead would change 98 tickers on a live scan
-      (cases where a company reported and the calendar has not caught up)
-      — a genuine staleness issue, but a separate one from this fix, and
-      not something to change silently. On a current-date scan the
-      fill-only rule fires for 0 tickers: only 22 of 7,267 lack a calendar
-      date at or before today, and none of those carry history.
+    * **last report — calendar first, history where it knows better**
+      (9.4.0, BUG-9.3.0-02; was "fill only"). The calendar decides unless
+      the newest REAL history report known at `end_ts` is (a) the same
+      report dated differently — a calendar date within
+      `CALENDAR_SAME_REPORT_DAYS` of it, after its quarter ended (89
+      tickers on the 2026-12-06 store, mostly Nasdaq listing the day before
+      a release finviz dates before the next open) — or (b) a newer quarter
+      than the calendar's last date (130 tickers: the calendar never caught
+      up; the 98 of 2026-09). The history's row then decides, with its time.
+      Before 9.4.0, Days Since ER and the current-quarter columns could
+      describe different reports. Where the calendar has nothing at or
+      before `end_ts`, the history fills in as before.
 
     9.3.0 (BUG-9.2.0-04): with `after_close_cutoff` (a bar after End), a
     date equal to End counts as known only for a report before the open (the
@@ -929,11 +960,10 @@ def _resolve_report_dates_as_of(last_e, next_e, end_ts, ticker_hist, *,
         return True
 
     cands = [d for d in (last_e, next_e) if d is not None and not pd.isna(d)]
-    last_r = max((d for d in cands if _known(d)), default=None)
-    future_dates = [d for d in cands if not _known(d)]
 
     hist_dates = None
     hist_known = None
+    newest_real = None          # (date, quarter end) of the newest REAL report known at End
     if have_hist:
         rd_all = pd.to_datetime(ticker_hist["report_date"], errors="coerce")
         if "report_date_proxy" in ticker_hist.columns:
@@ -957,6 +987,25 @@ def _resolve_report_dates_as_of(last_e, next_e, end_ts, ticker_hist, *,
         kn = kn.dropna()
         if not kn.empty:
             hist_known = kn
+        newest_real = _newest_real_report(ticker_hist, rd_all[known & real].dropna())
+
+    # 9.4.0 (BUG-9.3.0-02): the calendar no longer wins the last report outright.
+    # A calendar date that is the newest real report dated differently (within
+    # CALENDAR_SAME_REPORT_DAYS, after that report's quarter ended) is replaced by
+    # it — its date AND time (the after-close rule) — on both sides, so it can't
+    # also show as an upcoming report. A calendar last date older than a quarter
+    # the history already holds is stale: the history's report is the last one.
+    # Otherwise the calendar stands (a finviz date weeks after the calendar's for
+    # the same quarter looks wrong more often than not). Real rows only: a
+    # finnhub proxy never overrides the calendar.
+    if newest_real is not None:
+        cands = [d for d in cands if not _same_report(d, newest_real)]
+    last_r = max((d for d in cands if _known(d)), default=None)
+    future_dates = [d for d in cands if not _known(d)]
+    if newest_real is not None and last_r is not None:
+        h_date, q_end = newest_real
+        if q_end >= pd.Timestamp(last_r).normalize() and h_date > pd.Timestamp(last_r):
+            last_r = h_date
 
     if hist_known is not None and last_r is None:
         last_r = hist_known.max()

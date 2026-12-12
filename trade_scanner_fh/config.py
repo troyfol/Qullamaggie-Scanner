@@ -1447,6 +1447,13 @@ NASDAQ_SWEEP_MAX_FAIL_FRACTION = 0.10
 # same report dated a few days apart (15 such tickers on the 2026-11-06 store,
 # against 171 with a whole missing quarter — median gap 90 days).
 CALENDAR_FALLBACK_MIN_DAYS = 30
+# 9.4.0 (BUG-9.3.0-02): a calendar date within this many days of a real history
+# report, after that report's quarter ended, is the SAME report dated
+# differently — the history's date and time are used for both (Days Since ER and
+# the quarter's columns then always describe one report). Measured on the
+# 2026-12-06 store: 89 tickers 1-3 days apart, mostly Nasdaq listing the day
+# before a release finviz dates before the next open.
+CALENDAR_SAME_REPORT_DAYS = 3
 # v9.0.0 (README open issue 6): after each daily Nasdaq sweep, refresh the
 # report dates of up to this many Yahoo-dated tickers (the names the Nasdaq
 # calendar doesn't cover) before the earnings smart refresh runs. ~940 such
