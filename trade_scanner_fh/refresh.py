@@ -887,3 +887,46 @@ def summary_line(report: dict) -> str:
     if report.get("warnings"):
         text += f" ({len(report['warnings'])} warning(s) - see the log)"
     return text
+
+
+_SHORT = {"universe": "universe", "ohlcv": "OHLCV", "splits": None, "nasdaq": "calendar",
+          "yahoo-dates": "Yahoo dates", "earnings": "earnings", "zacks": "Zacks",
+          "finviz": "Finviz", "finnhub": "Finnhub", "reconcile": "dates reconciled",
+          "sector-map": "sector map", "attributes": "attributes", "revisions": "revisions"}
+
+
+def _short_step(s: dict) -> Optional[str]:
+    name, c, status = s["name"], s.get("counts") or {}, s["status"]
+    label = _SHORT.get(name)
+    if label is None or status == "skipped" and name not in ("earnings",):
+        return None
+    if status == "failed":
+        return f"{label} FAILED"
+    if name == "ohlcv":
+        txt = f"OHLCV {c.get('updated', 0):,} updated"
+        return txt + (f" ({c['errors']:,} err)" if c.get("errors") else "")
+    if name == "nasdaq":
+        return f"calendar {c.get('tickers', 0):,} tickers"
+    if name == "earnings":
+        if status in ("skipped", "warning") and "limit" in (s.get("summary") or ""):
+            return f"earnings skipped ({c.get('due', 0):,} due, over the limit)" if c.get("due") \
+                else "earnings skipped (bulk-sized)"
+        filled = sum(int(r.get("filled", 0) or 0) for r in (c.get("sources") or {}).values())
+        return f"earnings {c.get('due', 0):,} due, {filled:,} filled" if c.get("due") else "earnings none due"
+    if status == "stopped":
+        return f"{label} stopped"
+    return label if name in ("reconcile",) else f"{label} done"
+
+
+def toast_text(report: dict) -> str:
+    """The short form for a toast (256 characters) and the job record."""
+    title = report.get("title") or "Data refresh"
+    if report.get("refused") or report.get("handed_off"):
+        return summary_line(report)
+    head = f"{title} " + ("stopped" if report.get("stopped") else
+                          "done" if report.get("ok") else "finished with errors")
+    head += f" ({_fmt_duration(report.get('seconds', 0))})"
+    bits = [b for b in (_short_step(s) for s in report.get("steps", [])) if b]
+    text = head + (": " + "; ".join(bits) if bits else "")
+    n = len(report.get("warnings") or [])
+    return text + (f". {n} warning(s) - see the log" if n else "")

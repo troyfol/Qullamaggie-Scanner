@@ -262,6 +262,14 @@ def summary_for(command: str, label: str, payload: Optional[dict],
                 exit_code: int) -> tuple[str, bool]:
     """(text, warning) for a finished CLI command."""
     payload = payload if isinstance(payload, dict) else {}
+    # 9.4.0: a data refresh says what it did, step by step (refresh.toast_text);
+    # any failed or stopped step, or a warning, makes it a warning toast.
+    if command == "refresh" and ("steps" in payload or payload.get("handed_off")
+                                 or payload.get("refused")):
+        from .refresh import toast_text
+        warn = (exit_code != 0 or payload.get("ok") is False
+                or bool(payload.get("warnings")) or bool(payload.get("stopped")))
+        return toast_text(payload), warn
     if exit_code != 0 or payload.get("ok") is False:
         if command == "scan" and payload.get("periods"):
             return (scan_summary(label, payload) + " - finished with errors", True)

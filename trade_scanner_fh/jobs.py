@@ -55,7 +55,7 @@ RUNS_DIR = "job_runs"
 RESULTS_DIR = "job_results"
 TASK_ROOT = "\\Trade Scanner FH"
 KEEP_RUNS = 30
-SCHEDULABLE = ("scan", "validate", "describe", "backtest")
+SCHEDULABLE = ("scan", "validate", "describe", "backtest", "refresh")   # 9.4.0: + refresh
 EXECUTION_LIMIT = "PT24H"        # a stuck run is stopped after a day
 RUN_SWITCH = "--run-job"
 APP_EXE = "Trade_Scanner_FH.exe"
@@ -330,6 +330,52 @@ def normalize_argv(argv: list, *, name: str) -> list:
     elif cmd == "describe":
         if a.out:
             out += ["--out", _abs(a.out)]
+    elif cmd == "refresh":
+        # 9.4.0: the app's data refreshes. `stop` / `status` act on a running
+        # refresh and make no sense on a timetable.
+        from . import cli
+        if a.target in ("stop", "status"):
+            raise JobError(f"`refresh {a.target}` can't be scheduled")
+        problems = cli._refresh_problems(a)
+        if problems:
+            raise JobError(problems)
+        out = cli.refresh_argv(a)
+        if a.no_handoff:
+            out.append("--no-handoff")
+        if a.quiet:
+            out.append("--quiet")
+    return out
+
+
+DAILY_REFRESH_NAME = "Daily refresh"
+
+
+def timing_warnings(at: str, days, argv: list, *, now: Optional[datetime] = None) -> list:
+    """9.4.0: a scheduled price update at a bad time of day, in plain words.
+    Only for refreshes that update prices (`daily`, `ohlcv`). The job's time is
+    local; the market's clock is New York's."""
+    if not argv or argv[0] != "refresh" or (len(argv) > 1 and argv[1] not in ("daily", "ohlcv")):
+        return []
+    from zoneinfo import ZoneInfo
+    hh, mm = (int(x) for x in parse_time(at).split(":"))
+    # A time given with its zone is used as given (tests); otherwise local.
+    base = now if (now is not None and now.tzinfo) else (now or datetime.now()).astimezone()
+    local = base.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    et = local.astimezone(ZoneInfo("America/New_York"))
+    minute = et.hour * 60 + et.minute
+    if not any(int(d) < 5 for d in days):
+        return []
+    out = []
+    if 9 * 60 + 30 <= minute < 17 * 60:
+        out.append(f"{at} is {et:%H:%M} New York time, before 17:00 on a weekday: today's "
+                   f"bar is not settled, so the price update stops at the previous session "
+                   f"(a bar fetched for today is provisional). For today's prices, schedule "
+                   f"it after 17:00 New York time.")
+    if 20 * 60 <= minute < 21 * 60 + 30:
+        out.append(f"{at} is {et:%H:%M} New York time: Yahoo serves the newest session "
+                   f"null for many tickers about 20:00-21:20 on weekdays, so an update then "
+                   f"can store null prices (the next update repairs them). 17:05-19:30 or "
+                   f"after 21:30 New York time avoids it.")
     return out
 
 
@@ -747,6 +793,10 @@ def run_job(name: str, *, toast: bool = True) -> int:
     payload = None
     with contextlib.suppress(ValueError):
         payload = json.loads(text_out) if text_out.strip() else None
+    # 9.4.0: a refresh handed to the open app toasts when the APP finishes it;
+    # a toast now would only say "handed over".
+    if isinstance(payload, dict) and payload.get("handed_off"):
+        toast = False
     with contextlib.suppress(OSError):
         out_path.write_text(text_out, encoding="utf-8")
     summary, warning = notify.summary_for(job.command, job.name, payload, code)

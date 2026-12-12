@@ -6,6 +6,12 @@
     Trade_Scanner_CLI describe [--out FILE]
     Trade_Scanner_CLI backtest --config FILE [--out DIR] [--quiet] [--toast] [--label TEXT]
     Trade_Scanner_CLI schedule add|list|remove|enable|disable|run|runs|sync ...  (9.1.0)
+    Trade_Scanner_CLI refresh daily|universe|ohlcv|...|stop|status [options]  (9.4.0)
+
+9.4.0: `refresh` runs the app's data refreshes without its window (refresh.py)
+- `refresh daily` is what the app does when you open it. It writes the data
+folder, holds the app's one-copy guard while it runs, and hands itself to the
+app when the app is open (`--no-handoff` refuses instead, exit 3).
 
 9.1.0: `--toast` shows a Windows notification with the result (notify.py, no
 Qt); `scan --preset` runs a saved preset with no spec file; `schedule` runs
@@ -256,14 +262,31 @@ def cmd_schedule(args) -> int:
     from . import jobs, runspec
     act = args.action
     try:
-        if act == "add":
-            job = jobs.add_job(args.name, list(args.cmd), at=args.at, days=args.days,
+        if act in ("add", "daily-refresh"):
+            if act == "daily-refresh":
+                # 9.4.0: the shortcut for the app's launch sequence on a timetable.
+                name, cmd = args.name, ["refresh", "daily"]
+                if args.no_sweeps:
+                    cmd.append("--no-sweeps")
+                if args.allow_bulk:
+                    cmd.append("--allow-bulk")
+            else:
+                name, cmd = args.name, list(args.cmd)
+            job = jobs.add_job(name, cmd, at=args.at, days=args.days,
                                enabled=not args.disabled,
-                               replace=args.name if args.replace else None)
+                               replace=name if args.replace else None)
             _err(f"scheduled '{job.name}': {job.time} {job.days_text()} -> "
                  f"Trade_Scanner_CLI {job.command_line()}")
+            warnings = jobs.timing_warnings(job.time, job.days, job.argv)
+            for w in warnings:
+                _err(f"  note: {w}")
+            if job.argv[:2] == ["refresh", "daily"]:
+                _err("  The first run after a market close updates every ticker's prices "
+                     "(about 2 hours) and the app can't be opened meanwhile - its "
+                     "'already running' message offers to stop the refresh. If the app is "
+                     "open at that time, the app runs the refresh itself.")
             _emit({"ok": True, "exit_code": 0, "job": job.to_dict(),
-                   "task": jobs.task_path(job.name)})
+                   "task": jobs.task_path(job.name), "warnings": warnings})
         elif act == "list":
             rows = jobs.status()
             if not args.quiet:
@@ -314,9 +337,140 @@ def cmd_schedule(args) -> int:
     return 0
 
 
+# ── refresh (9.4.0) ───────────────────────────────────────────────────────
+
+_TICKER_TARGETS = ("ohlcv", "zacks", "finviz", "finnhub")
+
+
+def _refresh_problems(args) -> list:
+    from . import refresh
+    t = args.target
+    if t in ("stop", "status"):
+        return []
+    tgt = refresh.TARGETS[t]
+    out = []
+    if args.mode and args.mode not in tgt.modes:
+        out.append(f"--mode {args.mode}: {t} takes " + (" | ".join(tgt.modes) or "no mode"))
+    if args.deep is not None:
+        if t != "ohlcv":
+            out.append("--deep is for `refresh ohlcv`")
+        elif not 1 <= args.deep <= 400:
+            out.append("--deep N: 1 to 400 market days")
+    if args.missing_only and t != "ohlcv":
+        out.append("--missing-only is for `refresh ohlcv`")
+    if args.no_overwrite and args.deep is None:
+        out.append("--no-overwrite goes with --deep N")
+    if args.tickers and t not in _TICKER_TARGETS:
+        out.append("--tickers is for " + ", ".join(_TICKER_TARGETS))
+    if sum(bool(x) for x in (args.deep is not None, args.missing_only, args.tickers)) > 1:
+        out.append("pick one of --deep, --missing-only, --tickers")
+    if args.allow_bulk and t not in ("daily", "earnings", "zacks", "finviz", "finnhub"):
+        out.append("--allow-bulk is for the earnings smart refresh (daily, earnings)")
+    if args.with_finnhub and t not in ("daily", "earnings"):
+        out.append("--with-finnhub is for daily / earnings")
+    if args.no_sweeps and t != "daily":
+        out.append("--no-sweeps is for `refresh daily`")
+    return out
+
+
+def _refresh_options(args):
+    from . import refresh
+    from .tickers import parse_ticker_list
+    return refresh.Options(
+        force=bool(args.force), mode=args.mode or "",
+        tickers=tuple(parse_ticker_list(args.tickers)) if args.tickers else (),
+        deep_days=int(args.deep or 0), overwrite=not args.no_overwrite,
+        missing_only=bool(args.missing_only), allow_bulk=bool(args.allow_bulk),
+        with_finnhub=bool(args.with_finnhub), sweeps=not args.no_sweeps)
+
+
+def refresh_argv(args) -> list:
+    """The command line of this refresh, for a hand-off request."""
+    out = ["refresh", args.target]
+    for flag, on in (("--force", args.force), ("--missing-only", args.missing_only),
+                     ("--no-overwrite", args.no_overwrite), ("--allow-bulk", args.allow_bulk),
+                     ("--with-finnhub", args.with_finnhub), ("--no-sweeps", args.no_sweeps)):
+        if on:
+            out.append(flag)
+    if args.mode:
+        out += ["--mode", args.mode]
+    if args.deep is not None:
+        out += ["--deep", str(args.deep)]
+    if args.tickers:
+        out += ["--tickers", args.tickers]
+    return out
+
+
+def cmd_refresh(args) -> int:
+    """9.4.0: the app's data refreshes without its window (see refresh.py)."""
+    import os
+    from . import config, refresh, refresh_state, single_instance
+    from .runspec import JOB_ENV
+    t = args.target
+    if t == "status":
+        st = refresh_state.running_status()
+        if st and not args.quiet:
+            _err(refresh_state.describe(st))
+        elif not args.quiet:
+            _err("no refresh is running on this data folder")
+        _emit({"ok": True, "exit_code": 0, "running": bool(st), "status": st or {},
+               "data_dir": str(config.DATA_DIR)})
+        return 0
+    if t == "stop":
+        st = refresh_state.running_status()
+        if st:
+            refresh_state.request_stop()
+            _err(f"asked it to stop: {refresh_state.describe(st)} - it stops at the next ticker")
+        else:
+            refresh_state.clear_stop()
+            _err("no refresh is running on this data folder")
+        _emit({"ok": True, "exit_code": 0, "stop_requested": bool(st)})
+        return 0
+    problems = _refresh_problems(args)
+    if problems:
+        return _failure(2, "invalid refresh", problems)
+    job = os.environ.get(JOB_ENV) or None
+    with single_instance.hold(config.DATA_DIR) as ok:
+        if not ok:
+            running = refresh_state.running_status()
+            if running:
+                return _failure(3, "refused", [
+                    f"a refresh is already running: {refresh_state.describe(running)}"])
+            if args.no_handoff:
+                return _failure(3, "refused", [
+                    "the app (or another writing run) is open on this data folder; "
+                    "close it, or leave out --no-handoff and the app runs the refresh"])
+            req = refresh_state.write_request(refresh_argv(args), job=job)
+            _err("The app is open on this data folder: the refresh was handed to it. "
+                 "It runs it within a minute and shows a toast when done.")
+            _emit({"ok": True, "exit_code": 0, "command": "refresh", "target": t,
+                   "title": refresh.TARGETS[t].title, "handed_off": True,
+                   "request": req.name, "job": job, "data_dir": str(config.DATA_DIR)})
+            return 0
+        config.ensure_dirs()
+        # The OHLCV update both emits its lines (printed through the refresh's
+        # own logger) and logs some of them; only the emitted copy is shown.
+        logging.getLogger("scanner.gui").setLevel(logging.WARNING)
+        try:
+            report = refresh.run(t, _refresh_options(args), job=job)
+        except refresh.RefreshError as exc:
+            return _failure(exc.code, "refused", [str(exc)])
+        finally:
+            logging.getLogger("scanner.gui").setLevel(logging.NOTSET)
+    if not args.quiet:
+        _err(refresh.summary_line(report))
+    _emit(report)
+    return int(report["exit_code"])
+
+
 def _toast_label(args) -> str:
     if getattr(args, "label", None):
         return args.label
+    if args.command == "refresh":
+        from .refresh import TARGETS
+        tgt = TARGETS.get(args.target)
+        if tgt is not None:
+            return tgt.title
     for attr in ("preset", "spec", "config"):
         v = getattr(args, attr, None)
         if v:
@@ -366,6 +520,41 @@ def build_parser() -> argparse.ArgumentParser:
     _toast_args(b)
     b.set_defaults(func=cmd_backtest)
 
+    from .refresh import TARGETS
+    rf = sub.add_parser(
+        "refresh", help="the app's data refreshes, without the app (9.4.0)",
+        description="Refresh the data stores the way the app's Data menu does. "
+                    "`refresh daily` is what the app does when you open it (plus the "
+                    "weekly finviz sweeps when due). Writes the data folder; while the "
+                    "app is open the refresh is handed to the app.",
+        epilog="targets: " + "; ".join(f"{t.name} - {t.help}" for t in TARGETS.values())
+               + "; stop - ask a running refresh to stop; status - what is running")
+    rf.add_argument("target", choices=list(TARGETS) + ["stop", "status"])
+    rf.add_argument("--force", action="store_true",
+                    help="run even when not due (the OHLCV gate, the daily Nasdaq "
+                         "sweep, the weekly sweeps; a universe download)")
+    rf.add_argument("--mode", help="bulk | gap | smart (zacks/finviz/finnhub), bulk | gap "
+                                   "(sector-map), stale | gap (attributes)")
+    rf.add_argument("--tickers", help="these tickers only, e.g. AAPL,MSFT (ohlcv and the "
+                                      "earnings sources: a spot fill)")
+    rf.add_argument("--deep", type=int, metavar="N",
+                    help="ohlcv: re-pull the last N market days for every cached ticker")
+    rf.add_argument("--no-overwrite", action="store_true",
+                    help="with --deep: keep cached bars that disagree (default overwrites)")
+    rf.add_argument("--missing-only", action="store_true",
+                    help="ohlcv: only tickers with no cached prices")
+    rf.add_argument("--allow-bulk", action="store_true",
+                    help="run an earnings smart refresh even when over the bulk limit")
+    rf.add_argument("--with-finnhub", action="store_true",
+                    help="include Finnhub in the earnings smart refresh")
+    rf.add_argument("--no-sweeps", action="store_true",
+                    help="daily: leave out the weekly finviz attribute / revisions sweeps")
+    rf.add_argument("--no-handoff", action="store_true",
+                    help="refuse (exit 3) instead of handing the refresh to an open app")
+    rf.add_argument("--quiet", action="store_true", help="no progress lines")
+    _toast_args(rf)
+    rf.set_defaults(func=cmd_refresh)
+
     sc = sub.add_parser(
         "schedule", help="run any of the commands above at set times, through "
                          "Windows Task Scheduler (with a toast)",
@@ -387,6 +576,22 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--replace", action="store_true",
                    help="change the existing job of this name")
     a.set_defaults(cmd=[])     # COMMAND ... is split off by `split_job_command`
+    dr = ss.add_parser(
+        "daily-refresh", help="schedule the daily data refresh (what the app does at "
+                              "launch) - a shortcut for: schedule add \"Daily refresh\" "
+                              "--at HH:MM refresh daily",
+        epilog="example: schedule daily-refresh --at 17:05")
+    dr.add_argument("--at", required=True, help="local time, 24-hour HH:MM")
+    dr.add_argument("--days", default="mon-fri", help="mon-fri (default), daily, ...")
+    dr.add_argument("--name", default="Daily refresh", help='the job\'s name (default '
+                                                            '"Daily refresh")')
+    dr.add_argument("--no-sweeps", action="store_true",
+                    help="leave out the weekly finviz attribute / revisions sweeps")
+    dr.add_argument("--allow-bulk", action="store_true",
+                    help="run a bulk-sized earnings smart refresh instead of skipping it")
+    dr.add_argument("--disabled", action="store_true", help="add it switched off")
+    dr.add_argument("--replace", action="store_true",
+                    help="change the existing job of this name")
     lst = ss.add_parser("list", help="every job, its next start and last result")
     lst.add_argument("--quiet", action="store_true", help="JSON only")
     rm = ss.add_parser("remove", help="remove a job and its task (or --all)")
