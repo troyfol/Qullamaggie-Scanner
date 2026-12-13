@@ -228,9 +228,11 @@ def test_the_window_stays_down_while_a_trial_waits_for_the_network(monkeypatch):
     def slow(cookies, age):
         b.clock.t += 12                              # each trial times out
         return None if len(b.tried) < 3 else True
-    b = Browser(monkeypatch, plan=[(0, OLD), (4, NEW)], works=slow)
+    # The second trial starts after QUIET_SEC, with the first one unanswered.
+    b = Browser(monkeypatch, plan=[(0, OLD), (14, NEW)], works=slow)
     res = b.renew()
     assert res.ok and not res.shown and res.seconds > zb.QUIET_SEC
+    assert b.events.count("launched") == 1           # nor loaded again
 
 
 def test_no_firefox(monkeypatch):

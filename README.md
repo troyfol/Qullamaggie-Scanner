@@ -30,7 +30,7 @@ features at a live order-entry platform.
 ## Highlights
 
 - **New in v9.5.0** — see the
-  [changelog](#v950--see-what-a-background-job-is-doing-2026-12):
+  [changelog](#v950--watch-chain-and-trust-your-background-jobs-2026-12):
   - **A progress window for background jobs.** Any scheduled scan, backtest
     or refresh that lasts more than a few seconds shows how far it is: the
     step, the count, the time left, a Stop button. It starts as a tray icon,
@@ -38,6 +38,11 @@ features at a live order-entry platform.
   - **"Running now"** in the Background jobs tab, and `schedule progress` on
     the command line.
   - **A stopped scan keeps your last results** instead of writing half a scan.
+  - **Jobs can run one after another**: a scan when the daily refresh has
+    finished, skipped when the refresh failed or was stopped.
+  - **Zacks gets its new cookies by itself.** Firefox works out of sight and
+    closes when the cookies have been tried; its window comes up only when the
+    page needs you. Scheduled refreshes do it too (they used to stop Zacks).
 - **New in v9.4.1** — see the
   [changelog](#v941--a-scheduled-refresh-asks-before-it-starts-2026-12):
   - **A scheduled refresh asks before it starts** when the app is closed:
@@ -240,7 +245,7 @@ features at a live order-entry platform.
 - [The Zacks scraper subsystem](#the-zacks-scraper-subsystem)
   - [Failure taxonomy](#failure-taxonomy-v630)
 - [The Finviz earnings scraper](#the-finviz-earnings-scraper-top-priority-source)
-- [Cookie acquisition flow](#cookie-acquisition-flow-firefox--mid-flight-capture)
+- [Cookie acquisition flow](#cookie-acquisition-flow-firefox)
 - [GUI subsystem](#gui-subsystem)
 
 ### Reference
@@ -330,9 +335,11 @@ subsystem.
 **Getting Zacks cookies.** Open <https://zacks.com> in a logged-in browser →
 DevTools → Application → Cookies → copy the full `key=value; key=value; …`
 header string → paste it into the dialog. When Zacks' Imperva layer later
-starts blocking, use `Data → Refresh Zacks Cookies (Open Browser)…`: it
-launches a managed Firefox profile, you solve any challenge, and fresh
-cookies are captured automatically, even mid-session.
+starts blocking, a fill gets new cookies by itself (9.5.0, also in a scheduled
+refresh): Firefox, on a profile of its own, loads a page out of sight, and
+closes once the cookies work. Its window comes up only when the page needs you.
+`Data → Refresh Zacks Cookies (Open Browser)…` does the same on request. See
+[Cookie acquisition flow](#cookie-acquisition-flow-firefox).
 
 **SEC contact email.** SEC EDGAR's fair-access policy requires a real contact
 email in the request User-Agent. Without one the scanner simply skips the SEC
@@ -1039,6 +1046,7 @@ still going after 24 hours is stopped (a refresh job: 72 hours, since 9.4.1).
 ```text
 Trade_Scanner_CLI schedule add "Evening sweep" --at 17:30 --days mon-fri scan --preset "breakout 1d-6m"
 Trade_Scanner_CLI schedule add "Weekly study" --at 06:00 --days sat backtest --config C:\Scans\study.json
+Trade_Scanner_CLI schedule add "Morning scan" --after "Daily refresh" scan --preset "breakout 1d-6m"
 Trade_Scanner_CLI schedule list                    # every job, its next start and last result
 Trade_Scanner_CLI schedule run "Evening sweep"     # start it now, exactly as a scheduled start
 Trade_Scanner_CLI schedule runs "Evening sweep"    # its recent runs
@@ -1053,6 +1061,18 @@ Trade_Scanner_CLI schedule sync                    # re-register every job (afte
   wraps (`fri-mon`). `--disabled` adds a job switched off; `--replace` changes
   the job of that name. Everything after the job's name and options is the
   command it runs (put `--` before it if you like).
+- **One after another (9.5.0).** `--after "Daily refresh"` instead of `--at`
+  runs the job when that one has finished; in the form, *When: After another
+  job has finished*. It starts when **all** of the first job has ended, so on
+  the days a daily refresh also runs the weekly Finviz sweeps that can be the
+  next evening (`--no-sweeps` on the refresh, with the sweeps as jobs of their
+  own, keeps it to the nightly part). It is **skipped** when the first job
+  failed or was stopped, and that job's toast says so; a job that only had
+  warnings counts as finished. Jobs can follow one another in a row, and
+  several can follow the same one (they start together). A loop is refused,
+  and so is removing a job that others run after. If the open app runs the
+  refresh, or you picked *Open the app*, the app starts what follows once its
+  own update is over.
 - The command is checked when you add the job: its spec or config must exist
   and a spec must validate; a saved preset must exist. Every path is made
   absolute, because a task does not start in the folder you typed it in. A
@@ -1194,8 +1214,11 @@ Every refresh the Data menu has is a target:
 **Where the app would ask, a refresh decides.**
 - An earnings smart refresh of more than 1,000 tickers (usually a first fill
   or a recovery) is skipped and reported; `--allow-bulk` runs it.
-- A Zacks block stops Zacks only (the app would open Firefox for new
-  cookies); the toast says to refresh the cookies in the app.
+- A Zacks block gets new cookies from Firefox, out of sight, and the fill
+  carries on (9.5.0; it used to stop Zacks). If that doesn't work, the window
+  comes up for 5 minutes; then Zacks alone stops, and the toast and the log
+  say how many tickers were left. A source that answered nothing at all is
+  reported as a warning.
 - No Zacks cookies or no Finnhub key: that source is skipped and reported.
 - A price store whose schema doesn't match this build is refused (exit 4);
   open the app, which asks.
@@ -1525,7 +1548,8 @@ scheduling work instead).
 | Cached bar is present but wrong (null price, stale volume) | `Data → Deep OHLCV Refresh…`. `Force OHLCV Refresh` will **not** fix it — it re-checks staleness, which passes on any file whose last date is current however bad its values. |
 | Universe missing SEC tickers | No SEC contact email — see [Credentials](#credentials). |
 | Earnings filters all blank | Earnings parquets not filled — see [Filling the data stores](#filling-the-data-stores). |
-| Zacks fill keeps pausing | Imperva is blocking — `Data → Refresh Zacks Cookies (Open Browser)…`. |
+| Zacks fill keeps pausing | Imperva is blocking. Since 9.5.0 the fill gets new cookies by itself; a Firefox window that comes up needs you: answer what it asks, or press F5 if it says *Pardon Our Interruption*. Blocked again and again: wait an hour or so, zacks.com may be holding back your connection. |
+| A job that runs after another one didn't run | The first one failed, was stopped, or is switched off: the first job's toast and `Trade_Scanner_CLI schedule runs "<job>"` say which (9.5.0). |
 | Prices look wrong (e.g. post-split) | `Data → Rebuild Tickers…` for the affected symbols. |
 | A saved preset reports as unreadable | Check the file's ACL, not its contents — see the v5.5.0 note in the [Changelog](#changelog). |
 | Need to re-pull the universe now | `Data → Force Universe Refresh` (ignores the 7-day staleness guard). |
@@ -1607,6 +1631,7 @@ Per-session logs land in `scanner_data/logs/` (`scan_*`, `ohlcv_*`,
 │   finnhub_fill.py       Finnhub deep-history bulk/gap/spot       │
 │   finviz_fill.py        Finviz earnings bulk/gap/spot (top pri)  │
 │   zacks_scraper.py      HTTP scraper (curl_cffi + Imperva bypass)│
+│   zacks_browser.py      New Zacks cookies from Firefox, unseen   │
 │   finnhub_client.py     Finnhub REST primitives                  │
 │   finviz_client.py      Finviz ty=ea earningsData scrape         │
 └──────────────────────────────────────────────────────────────────┘
@@ -1897,7 +1922,7 @@ modules, 12 `gui/` modules, 1 `tools/` helper, 74 files under `tests/`).
 | `sector_map.py` | 463 | Sector mapping persistence | `bulk_fill_sectors`, `targeted_fill_sectors`, `load_sector_map` |
 | `earnings_cache.py` | 234 | Schema/IO for earnings_dates.parquet (bulk + targeted fills now live in nasdaq_fill / yahoo_fill) | `load_earnings_cache`, `save_earnings_cache`, `get_earnings_dates`, `_merge_and_save`, `COLUMNS` |
 | `earnings_history.py` | 2720 | Schema/IO for earnings_history.parquet + Zacks bulk/targeted fills + write-side per-slot priority dedup (finviz > zacks > finnhub) + one-time migration + YoY columns + integrity diagnostics + disagreement report | `bulk_fill_zacks`, `targeted_fill_zacks`, `find_gap_tickers`, `find_smart_refresh_candidates`, `compute_consecutive_beats`, `compute_yoy_columns`, `dedupe_history`, `get_ticker_history`, `load_earnings_history`, `save_earnings_history`, `migrate_to_gap_fill_dedup`, `verify_integrity`, `fix_integrity_issues`, `coverage_report`, `find_cross_source_disagreements`, `report_cross_source_disagreements` |
-| `fill_framework.py` | 666 | Shared checkpoint/flush/finalize/backoff-rewind orchestrator for the finviz/finnhub fill pair (hooks resolved through the calling module at call time so test monkeypatching of private names keeps working) | `run_fill_loop`, `FillSpec`, `Checkpoint`, `save_checkpoint` / `load_checkpoint` / `clear_checkpoint`, `flush_pending_to_disk`, `find_gap_tickers`, `finalize_fill` |
+| `fill_framework.py` | 772 | Shared checkpoint/flush/finalize/backoff-rewind orchestrator for the finviz/finnhub fill pair (hooks resolved through the calling module at call time so test monkeypatching of private names keeps working) | `run_fill_loop`, `FillSpec`, `Checkpoint`, `save_checkpoint` / `load_checkpoint` / `clear_checkpoint`, `flush_pending_to_disk`, `find_gap_tickers`, `finalize_fill` |
 | `finviz_client.py` | 263 | Finviz earnings scrape — fetch `quote.ashx?t=SYM&ty=ea`, extract the `earningsData` JSON array (curl_cffi Chrome impersonation, slow jittered rate limiter, failure-kind sentinels, two-marker block-vs-empty classification) | `fetch_earnings`, `_extract_earnings_data`, `is_configured`, `last_failure_kind` |
 | `finviz_fill.py` | 581 | Bulk / gap / spot finviz fills (top-priority adjusted source) — adjusted-field mapping, forward-row skip, history-years cap, checkpoint resume, block backoff (loop delegated to `fill_framework.run_fill_loop`) | `bulk_fill_finviz`, `gap_fill_finviz`, `spot_fill_finviz`, `find_finviz_gap_tickers` |
 | `earnings_series.py` | 393 | Quarter-run analytics shared by the six consecutive-growth / accelerating-quarters filters: pool construction from a ticker's history (quarter cap, missing-slot detection), the shared gap + sign step rules, longest-run counting, and two-pass series construction with Longest / Most Recent / Backward Only selection | `build_quarter_points`, `consecutive_growth_run`, `accelerating_series`, `QuarterPoint`, `AcceleratingSeries`, `METRIC_COLUMNS` |
@@ -1907,6 +1932,7 @@ modules, 12 `gui/` modules, 1 `tools/` helper, 74 files under `tests/`).
 | `yahoo_fill.py` | 216 | yfinance gap + spot fills (writes earnings_dates only) | `targeted_fill_yahoo`, `spot_fill_yahoo` |
 | `finnhub_fill.py` | 644 | Finnhub deep-history bulk/gap/spot with step-back-on-block + resumable checkpoint + period_ending day-1 normalization + fiscal-year multi-record dedup (loop delegated to `fill_framework.run_fill_loop`) | `bulk_fill_finnhub`, `gap_fill_finnhub`, `spot_fill_finnhub`, `find_finnhub_gap_tickers` |
 | `zacks_scraper.py` | 1178 | HTTP scraper + Firefox cookie path (strict + drift-tolerant fallback `obj_data` parsers) | `ZacksSession`, `fetch_earnings_history`, `launch_firefox_for_zacks_cookies`, `read_cookies_from_firefox_profile`, `set_zacks_cookies` |
+| `zacks_browser.py` | 581 | **9.5.0.** New Zacks cookies by themselves: Firefox out of sight, the trial request, when its window comes up, a background fill's block handler. Qt-free | `renew_cookies`, `try_cookies`, `BlockHandler`, `park_new_window`, `show_window`, `pinned_monitor` |
 | `finnhub_client.py` | 409 | Finnhub REST primitives (rate limiter, key storage, /stock/earnings, /calendar/earnings, /stock/profile2, failure-kind sentinels) | `fetch_earnings_history`, `fetch_calendar_earnings_window`, `fetch_earnings_dates`, `fetch_company_profile`, `fetch_sector`, `verify_api_key`, `get_api_key`, `set_api_key`, `last_failure_kind` |
 | `hotkey.py` | 522 | Qt-free per-row HOTKEY ticker sender (testable headless) | `HotkeyConfig`, `send_ticker` |
 | `tradestation.py` | 237 | TradeStation watchlist bridge | `TradeStationBridge` |
@@ -1922,7 +1948,7 @@ modules, 12 `gui/` modules, 1 `tools/` helper, 74 files under `tests/`).
 | `columns.py` | 281 | Manual column order + hidden-set state and the cross-scan reconcile rules | `ColumnManager` |
 | `scheduler.py` | 762 | In-app scan scheduler (F3): persistence, due-entry math, manager dialog, tray-icon toasts | `ScanScheduler`, `ScheduleEntry`, `ScheduleDialog`, `ScheduleEntryDialog`, `load_schedules` / `save_schedules`, `entry_is_due` |
 | `widgets.py` | 2936 | Reusable widgets | `IndicatorRow`, `IndicatorPanel`, `ResultsTable`, `ReorderableHeader`, `LogPanel`, `RESULT_COLUMNS`, `_ALIGN_PALETTE`, `_safe_streak`, `_anchor_date_value`, `restore_rows_at_positions` |
-| `workers.py` | 1393 | All QThread workers | `ScanWorker`, `ZacksFillWorker`, `FinnhubFillWorker`, `FinvizFillWorker`, `FirefoxCookieWaitWorker`, `UpdateWorker`, `PrefetchWorker`, `UniverseWorker`, `UniverseRefreshWorker`, `SectorFillWorker`, `EarningsFillWorker`, `BridgeWorker` |
+| `workers.py` | 1052 | All QThread workers | `ScanWorker`, `ZacksFillWorker`, `FinnhubFillWorker`, `FinvizFillWorker`, `FirefoxCookieWaitWorker`, `UpdateWorker`, `PrefetchWorker`, `UniverseWorker`, `UniverseRefreshWorker`, `SectorFillWorker`, `EarningsFillWorker`, `BridgeWorker` |
 | `dialogs.py` | 770 | Modal dialogs | `WatchlistDialog`, `ExcelExportDialog`, `SequencedRunDialog`, `ColumnsManagerDialog` |
 | `hotkey_dialog.py` | 568 | Per-row HOTKEY settings UI | `HotkeySettingsDialog`, `PositionCaptureCountdown` |
 | `theme.py` | 52 | Dark stylesheet | `DARK_STYLESHEET` |
@@ -3698,29 +3724,70 @@ cost a request.
 
 ---
 
-## Cookie acquisition flow (Firefox + mid-flight capture)
+## Cookie acquisition flow (Firefox)
 
-When Imperva starts blocking (5 consecutive `FAIL_BLOCKED` failures — the `consec_error_limit` default), the worker pauses and the GUI launches Firefox at the persistent profile (`scanner_data/firefox_zacks_profile/`). The user solves any CAPTCHA / login challenge.
+zacks.com answers with its bot check once the saved cookies have gone stale
+(within a day, or about 20 minutes into a bulk fill). A browser passes
+that check by loading a page, so new cookies come from Firefox on a profile of
+its own (`scanner_data/firefox_zacks_profile/`). Since 9.5.0 the app and a
+background refresh share one step, `zacks_browser.renew_cookies()`; before, a
+background refresh had none and the app's window was left for you to close.
 
-### Mid-flight capture (May 2026)
+### When it runs
 
-`FirefoxCookieWaitWorker` (workers.py:945-1137) polls `cookies.sqlite` via stdlib `sqlite3` with `mode=ro&immutable=1` — works while Firefox holds the file. Two completion paths in one loop:
+- A Zacks fill meets 5 blocks in a row (`FAIL_BLOCKED`; nothing else counts),
+  or its list **ends** in a shorter run of them (9.5.0: with fewer than five
+  tickers due, or when the cookies ran out within the last few, those tickers
+  used to just fail).
+- You pick `Data → Refresh Zacks Cookies (Open Browser)…`.
 
-1. **Mid-flight**: cookies.sqlite contains BOTH `reese84` AND `visid_incap_*` AND the signature differs from pre-launch → capture immediately, persist via `set_zacks_cookies()`, emit `finished(success=True)` while Firefox stays open.
-2. **On-close fallback**: psutil cmdline-match detects Firefox closed → final read + persist.
+In the app `ZacksFillWorker` pauses and `FirefoxCookieWaitWorker` gets the
+cookies; in a background refresh `zacks_browser.BlockHandler` does, on the
+fill's own thread. Either way the fill then retries the whole run of blocked
+tickers, so none is lost.
 
-The pre-signature check prevents insta-capture of stale cookies the profile carried over.
+### What it does
 
-### Firefox launch (Issue #3 hardening)
+1. **Firefox starts out of sight**: its window is put beyond the edge of the
+   desktop and the keyboard goes straight back. Not *minimised*: Firefox holds
+   back a minimised page and the check then never finishes (measured: nothing
+   in 25 seconds, 4–6 seconds once the window was up). It ignores a request to
+   start hidden and shows its window up to three times while starting, so
+   about a quarter of a second of it can be seen.
+2. **The cookies are tried with one real request** (the AAPL page). Only
+   cookies that get a page are saved, and Firefox is closed. A complete-looking
+   set is not proof: zacks.com hands out a token with a CAPTCHA page too.
+3. After 25 seconds without success **the page is loaded once more**: "Pardon
+   Our Interruption" has nothing to answer, it asks for a reload.
+4. If that didn't help either, **the window comes up** on the pinned monitor.
+   Answer what the page asks (or press F5); it closes by itself once the
+   cookies work. In the app it waits for you; a background refresh waits 5
+   minutes, then stops Zacks, says how many tickers were left, and the other
+   sources carry on. A refresh also gives up when new cookies got no ticker
+   past the check.
 
-`launch_firefox_for_zacks_cookies` (zacks_scraper.py:739-840) uses:
-- Persistent profile dir at `scanner_data/firefox_zacks_profile/`
-- `user.js` written each launch (`_USER_JS_CONTENT`, zacks_scraper.py:432-469) suppresses first-run dialogs AND forces `browser.startup.page=0` + `browser.sessionstore.resume_session_once=false` so the cmdline URL is the only thing Firefox loads
-- Launch argv: `firefox -no-remote -foreground -profile <path> -new-window <url>`. The explicit `-new-window` defeats sessionstore restoration that some Firefox versions apply to trailing positional URLs.
+Cookies are read from `cookies.sqlite` with stdlib `sqlite3`
+(`mode=ro&immutable=1`, so it works while Firefox holds the file). Firefox now
+stores expiries in milliseconds; both units are understood. Only Firefox
+processes started on the Zacks profile are ever moved or closed, never your
+own Firefox.
 
-### Optional monitor placement
+### Firefox launch
 
-`Settings → Set Cookie Browser Monitor to Current Window` captures the scanner's current monitor geometry and persists via `QSettings`. Future Firefox launches open maximized on that monitor. Useful for multi-monitor setups.
+`launch_firefox_for_zacks_cookies` uses the persistent profile and writes
+`user.js` at each launch (`_USER_JS_CONTENT`): no first-run dialogs,
+`browser.startup.page=0` and no session restore, so the URL on the command line
+is the only page, and no holding back of a covered window. The command line is
+`firefox -no-remote -profile <path> -new-window <url>`; without the explicit
+`-new-window` some Firefox versions restored old tabs instead.
+
+### The monitor
+
+`Settings → Set Cookie Browser Monitor to Current Window` pins the window, for
+when it has to come up, to the monitor the app is on; background refreshes use
+it too. Up to 9.4.1 the pin was saved with its position multiplied by the
+display scaling and pointed beside every monitor on a scaled display; such a
+pin is recognised, so it needn't be set again.
 
 ---
 
@@ -3753,7 +3820,7 @@ helper module, not back into MainWindow.
 | FinvizFillWorker | Finviz bulk / gap / spot fills (top-priority source) |
 | UpdateWorker / UniverseWorker / UniverseRefreshWorker / SectorFillWorker / EarningsFillWorker | Background data refreshes |
 | PrefetchWorker | Opt-in launch-time OHLCV cache warm (`data_engine.prefetch_ohlcv`); starts only after the startup update finishes or is skipped; stoppable |
-| FirefoxCookieWaitWorker | Polls Firefox + cookies.sqlite |
+| FirefoxCookieWaitWorker | Gets new Zacks cookies (`zacks_browser.renew_cookies`) |
 | BridgeWorker | TradeStation watchlist push |
 
 Cross-thread coordination uses Qt signals (queued connections) for one-way flow and `threading.Event` for the auto-pause two-way coordination (worker blocks on Event, main thread sets Event after dialog).
@@ -4572,6 +4639,7 @@ never touched by a rebuild.
 | `refresh_state.json` | JSON | The app's launch and `refresh` (9.4.0) | When the OHLCV update, the Nasdaq sweep and the two weekly sweeps last ran, for THIS data folder (the app also keeps its old registry values) |
 | `refresh_status.json`, `refresh_stop.request` | JSON / text | A running `refresh` | What it is doing (the app's "already running" message, `refresh status`); a request to stop it |
 | `refresh_requests/*.json` | JSON | A refresh that found the app open | **9.4.0.** The command handed to the open app, which runs it and removes the file |
+| `job_chain.json` | JSON | A job whose start window was answered *Open the app* | **9.5.0.** Which job's followers the app starts once its launch update is over; removed then, or after 24 hours |
 | `job_progress/<run>.json`, `.stop` | JSON / text | A background job while it runs | **9.5.0.** Its step, count and latest line, for the progress window and the Background jobs tab; `.stop` asks that run to stop. Removed about 10 minutes after the run ends |
 | `job_runs/<job>/<time>.{json,log,out.json}` | JSON / text | Each background job run | **9.1.0.** The run's record (summary, exit code, seconds, results paths, `toast_shown`; 9.4.x: `handed_off` when a refresh went to the open app, `ran_in: "app"` for the app's own run of it, `opened_app` when you chose *Open the app*), everything it printed, and the command's JSON output. Newest 30 runs kept per job |
 | `earnings_history.parquet.pre_impossible_periods_v1`, `impossible_period_rows_removed_v1.csv`, `.impossible_periods_v1.done` | parquet / CSV / sentinel | 9.1.0's one-time launch pass | The store as it was before the rows whose quarter ends after its report date were removed, the list of those rows, and the marker. Never overwritten |
@@ -4677,7 +4745,7 @@ data directory.
 
 ## Testing
 
-Test suite at `trade_scanner_fh/tests/`: **3,877 tests, all passing** for
+Test suite at `trade_scanner_fh/tests/`: **3,941 tests, all passing** for
 v9.5.0 (3,543 at v9.0.0). v9.0.0 added about 960 across the filter registry (a drift guard, a
 property test that the funnel stage and the Display Only flag always agree,
 and parity fixtures generated by the real v8.2.0 code), every new family
@@ -4753,7 +4821,9 @@ client's rate limiter).
 | `test_nasdaq_weekly_auto.py` | Daily calendar-day auto-trigger (`_is_nasdaq_refresh_due` fresh/same-day/prior-day/stale/corrupt-ISO), toggle persistence, `_maybe_run_nasdaq_refresh` gating, and same-launch smart-refresh chaining (`_pending_smart_refresh` armed/disabled/not-due paths) |
 | `test_yahoo_fill.py` | yfinance gap + spot fills |
 | `test_imperva_pause.py` | Auto-pause heuristic on Zacks block streak |
-| `test_browser_cookie_autorefresh.py` | Firefox launcher, cookie capture, mid-flight capture |
+| `test_browser_cookie_autorefresh.py` | Firefox launcher, reading its cookies, the monitor pin, the menu action |
+| `test_v95_zacks_cookies.py` | **9.5.0.** New Zacks cookies by themselves: the trial request, the reload, when the window comes up, the fill that carries on, short runs of blocks, the window's place |
+| `test_v95_job_chain.py` | **9.5.0.** A job that runs after another: loops, renames, failure / stop / warnings, the open app, the form and `--after` |
 | `test_cookie_dialog_smoke.py` | Cookie-paste dialog |
 | `test_zacks_failure_breakdown.py` | FAIL_* sentinel classification |
 | `test_smart_refresh.py` | Candidate selection (gap / just-reported / long-stale) |
@@ -5072,7 +5142,7 @@ sector / industry.
 | `cli.py` + `launch_cli.py` | `Trade_Scanner_CLI`: scan / validate / describe / backtest |
 | `tickers.py`, `lookup_core.py`, `skiplists.py`, `export_safety.py` | The ticker parser, lookup report, skip-list manager and formula neutraliser, moved out of `gui/` (re-exported from their old homes) |
 | `single_instance.py` | One running app per data folder (a named mutex). 9.1.0: `hold()` (a writing command-line run takes it for its whole run) and `held_elsewhere()` (a probe that never creates it) |
-| `jobs.py` (9.1.0) | Background jobs: the job list, checking a job's command, Task Scheduler through `schtasks` (one folder per data folder), the runner a task starts (`Trade_Scanner_FH.exe --run-job NAME`, branched off in `launch_scanner.py` before Qt), run records; 9.4.1: the start window's choice and starting the app (`start_choice`, `launch_app`), 72 hours for refresh tasks |
+| `jobs.py` (9.1.0) | Background jobs: the job list, checking a job's command, Task Scheduler through `schtasks` (one folder per data folder), the runner a task starts (`Trade_Scanner_FH.exe --run-job NAME`, branched off in `launch_scanner.py` before Qt), run records; 9.4.1: the start window's choice and starting the app (`start_choice`, `launch_app`), 72 hours for refresh tasks. 9.5.0: a job that runs after another (`follow`, `owed`) |
 | `runfile.py` (9.2.0) | In-app run files (`.tsfh.parquet`): every column of every period, hidden ones JSON-encoded with type tags, the report and settings in the parquet metadata |
 | `runs_index.py` (9.2.0) | What the Runs tab lists: discovery, grouping a run's files, ticker search, the default folders |
 | `job_progress.py` (9.5.0) | What a running background job is doing: its progress file, whether it is still alive (a named mutex Windows frees however the process ends), the request to stop it. Qt-free |
@@ -5118,7 +5188,7 @@ sector / industry.
 | `gui/jobs_tab.py` (9.1.0) | Scans → Schedule… → Background jobs: the jobs table and the add / edit form (built on first view of the tab); 9.4.0: the refresh kinds and timing notes; 9.4.1: the *Ask at the start…* box |
 | `gui/progress_window.py` (9.5.0) | The progress window and its tray icon (`Trade_Scanner_FH.exe --job-progress`): its own process, one per data folder, reads `job_progress/` only |
 | `gui/start_prompt.py` (9.4.1) | The start window of a scheduled refresh: *Run in the background* (the default, also Esc) or *Open the app*, counting down 60 seconds to the background; loaded only by the job runner |
-| `gui/app_refresh.py` (9.4.0) | Data refreshes inside the open app: the hand-off poll, the refresh thread, the toast / record / reload when done |
+| `gui/app_refresh.py` (9.4.0) | Data refreshes inside the open app: the hand-off poll, the refresh thread, the toast / record / reload when done; 9.5.0: starts what runs after it |
 | `gui/revisions_refresh.py` | Refresh / Stop / Coverage for estimate revisions, the passer pre-pass |
 | `gui/multi_pick.py`, `gui/sector_overrides.py` | The name-list picker; Set sector / industry and the overrides list |
 | `gui/source_fills.py`, `gui/earnings_diagnostics.py` | Per-source fill menus and workers; the diagnostics dialogs (moved out of `main_window.py`) |
@@ -5156,7 +5226,7 @@ of whether the sweep ever runs.
 
 ## Changelog
 
-### v9.5.0 — see what a background job is doing (2026-12)
+### v9.5.0 — watch, chain and trust your background jobs (2026-12)
 
 - **The progress window.** Every schedulable command reports while it runs as
   a background job: a refresh its steps and ticker counts, a scan its periods,
@@ -5164,6 +5234,25 @@ of whether the sweep ever runs.
   step, Stop and Open log. It starts in the tray (on screen only when you have
   just clicked *Run in the background*); closing it leaves the jobs running.
   See [Watching a job run](#watching-a-job-run-950).
+- **Jobs that run after another one.** `schedule add NAME --after JOB …`, or
+  *After another job has finished* in the form: a scan when the daily refresh
+  is done. It starts once all of the first job has ended, is skipped when that
+  job failed or was stopped (the toast says so), and works when the open app
+  did the refresh. See [Scheduled jobs and toasts](#scheduled-jobs-and-toasts-v910).
+- **Zacks gets new cookies by itself, in scheduled refreshes too.** A
+  scheduled refresh used to stop Zacks at the first bot check, so it lost
+  Zacks as soon as the saved cookies were stale. In the app, Firefox opened
+  over everything and was left for you to close. Now Firefox works out of
+  sight, the cookies are tried with one real request, and it closes by itself;
+  the window comes up only when the page needs you. See
+  [Cookie acquisition flow](#cookie-acquisition-flow-firefox).
+- **The last few blocked tickers of a Zacks fill are no longer lost.** New
+  cookies were asked for only after five blocks in a row: with fewer tickers
+  due, or near the end of a fill, they just failed.
+- **A Zacks step that got no answer for any ticker** is reported as a warning;
+  it used to end as "ok".
+- **Set Cookie Browser Monitor** saved a position beside every monitor on a
+  display with scaling. Fixed; an old pin is recognised.
 - **Stop for background scans and backtests** (refreshes had `refresh stop`).
   A stopped scan writes no results, so the last file stays; a stopped
   backtest keeps its finished scans. Both exit with the new code **5**.
@@ -6752,6 +6841,14 @@ These are properties the codebase depends on. Breaking any one is a regression w
 104. **A stopped scan writes nothing** (9.5.0). Half a scan would replace the
     last good results file and the baseline of `new`
     (`runspec.Stopped`, exit code 5).
+105. **Cookies count when a real request has passed with them** (9.5.0). The
+    Zacks Firefox works where nobody sees it, so "the tokens are there" is not
+    enough to close it: refused cookies would send it round for ever. Tests
+    never start a browser or try cookies (the conftest seals both).
+106. **A job that follows another starts from that job's own end** (9.5.0):
+    after everything in it, never after a failure or a stop, and only once.
+    What the open app takes over, the app finishes (`jobs.follow`,
+    `jobs.owed`).
 
 ---
 

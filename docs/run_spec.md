@@ -52,7 +52,7 @@ Trade_Scanner_CLI refresh TARGET [options] | refresh status | refresh stop      
 | `validate` | Resolves and checks the spec without scanning, and prints the periods it would scan and the resolved settings. |
 | `describe` | Prints every filter family, setting, range, default and output column as JSON. This is how a program (or an LLM) finds out what it can set. |
 | `schedule` | (9.1.0) Runs any of these commands (or `backtest`, or `refresh`) at set times through Windows Task Scheduler, with a toast and a record of each run. See the README's *Scheduled jobs and toasts*. 9.4.0: `schedule daily-refresh --at HH:MM [--days DAYS] [--name NAME] [--no-sweeps] [--allow-bulk] [--replace]` schedules the daily refresh. 9.5.0: `schedule progress` prints what every running job is doing (JSON on stdout: step, done, total); `--window` opens the progress window. |
-| `refresh` | (9.4.0) The app's data refreshes, with no window. **Writes the data folder.** See [Data refreshes](#data-refreshes-940) below. |
+| `refresh` | (9.4.0) The app's data refreshes, with no window. **Writes the data folder.** See [Data refreshes](#data-refreshes-940) below. 9.5.0: `schedule add NAME --after JOB ...` runs a job when another has finished, and skips it when that one failed or was stopped |
 
 The same commands can be typed in the app's **Command** tab (9.2.0); there a
 `scan` runs in the window itself, so its filters and results show what ran.
@@ -97,7 +97,8 @@ the finviz attribute and estimate-revisions sweeps when they are due
 - **Unattended rules:**
   - an earnings smart refresh over 1,000 tickers is skipped unless
     `--allow-bulk`;
-  - a Zacks block stops Zacks only;
+  - a Zacks block gets new cookies from Firefox, out of sight (9.5.0); if that
+    doesn't work, Zacks alone stops;
   - a missing Zacks cookie or Finnhub key skips that source;
   - a schema mismatch is refused.
 - **The one-copy guard:** a refresh holds it for its whole run. If the app is
