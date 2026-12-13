@@ -201,8 +201,10 @@ def test_a_window_its_user_closes_ends_the_wait(monkeypatch):
     res = b.renew(attended=True)
     assert not res.ok and res.seconds < zb.QUIET_SEC + 60
     # ... with one last look at what Firefox wrote on the way out.
-    b = Browser(monkeypatch, plan=[(0, OLD), (40, NEW)], works={NEW})
+    b = Browser(monkeypatch, works={NEW})
     b.closes_at = 40
+    # (closed once for the reload, once at the end)
+    b.cookies = lambda: NEW if b.events.count(("closed", None)) == 2 else OLD
     assert b.renew(attended=True).ok and b.saved == NEW
 
 
@@ -438,14 +440,19 @@ def test_closing_is_polite_first(tmp_path, monkeypatch):
     def ask(pids):
         state["asked"] = pids
         if state["polite"]:
-            state["up"] = False
+            state["gone_at"] = clock.t + 3           # it saves its cookies first
         return 1
+
+    def processes(p):
+        if clock.t >= state.get("gone_at", 1e9):
+            state["up"] = False
+        return [P()] if state["up"] else []
     monkeypatch.setattr(zb, "time", clock)
-    monkeypatch.setattr(zb, "_profile_processes", lambda p: [P()] if state["up"] else [])
+    monkeypatch.setattr(zb, "_profile_processes", processes)
     monkeypatch.setattr(zb, "_ask_windows_to_close", ask)
     assert zb.close_firefox(tmp_path) is True
     assert state["asked"] == {7} and "killed" not in state
-    state.update(polite=False, up=True)
+    state.update(polite=False, up=True, gone_at=1e9)
     assert zb.close_firefox(tmp_path, wait_sec=0) is False and "killed" not in state
     assert zb.close_firefox(tmp_path) is True and state["killed"]
 
