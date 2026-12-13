@@ -10,6 +10,9 @@ Two ways in, one engine (`refresh.run`, the command line's own):
   writers never race. When it finishes: a toast, a line in the log, a run
   record for the job, and the app re-reads what it caches (the universe, the
   skip lists, the latest-data date).
+  9.5.0: the jobs that run after it start then, too; and when someone picked
+  "Open the app" at the start of a job, they start once the app's own launch
+  update is over (`jobs.owed`).
 * **The Command tab.** `refresh ...` typed there runs the same way (a separate
   command-line process would be refused by the guard the app holds).
 
@@ -24,6 +27,7 @@ from datetime import datetime, timedelta
 from typing import Callable, Optional
 
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal
+from PyQt6.QtWidgets import QApplication
 
 from .. import job_progress, refresh, refresh_state
 
@@ -118,6 +122,7 @@ class AppRefresh(QObject):
         self._on_done: Optional[Callable] = None
         self._timer: Optional[QTimer] = None
         self._waiting_logged = False
+        self._idle_polls = 0
 
     # -- the poll --
     def start_polling(self) -> None:
@@ -138,6 +143,7 @@ class AppRefresh(QObject):
 
     def poll(self) -> Optional[str]:
         """Take one waiting request when the app is idle. Returns what it did."""
+        self._settle_owed()
         reqs = refresh_state.pending_requests()
         if not reqs or self.running():
             return None
@@ -155,6 +161,8 @@ class AppRefresh(QObject):
         if created and datetime.now() - created > timedelta(hours=STALE_REQUEST_HOURS):
             self._say(f"Dropped a data refresh handed over {created:%Y-%m-%d %H:%M} - "
                       f"more than {STALE_REQUEST_HOURS} hours ago.")
+            if req.get("job"):
+                self._after_job(req["job"], ok=False, why="did not run", text="", warning=True)
             return "stale"
         try:
             target, opts = parse_request(req["argv"])
@@ -165,6 +173,48 @@ class AppRefresh(QObject):
         self._say(f"Running a data refresh handed over by {who}: {' '.join(req['argv'])}")
         self.start(target, opts, origin="handoff", job=req.get("job"))
         return "started"
+
+    def _settle_owed(self) -> Optional[bool]:
+        """9.5.0: "Open the app" was chosen for a job that others run after. Once
+        the launch update and what it led to (the fills, a sweep you accepted)
+        are over - idle at two polls in a row, no question on the screen - start
+        them; or, when the prices didn't get updated, record them as skipped.
+        Returns whether they were started (None: nothing to do yet)."""
+        from .. import app_prefs, jobs
+        try:
+            name = jobs.owed()
+        except Exception as exc:                          # noqa: BLE001
+            log.debug("job chain not read: %s", exc)
+            return None
+        if name is None:
+            return None
+        if self.running() or busy_reason(self.win) or QApplication.activeModalWidget():
+            self._idle_polls = 0
+            return None
+        self._idle_polls += 1
+        if self._idle_polls < 2:
+            return None
+        self._idle_polls = 0
+        due = refresh_state.ohlcv_due(refresh_state.effective_stamp(
+            refresh_state.OHLCV, app_prefs.value(refresh_state.LEGACY_KEYS[refresh_state.OHLCV])))[0]
+        jobs.clear_owed()
+        self._after_job(name, ok=not due, why="the app's price update did not finish",
+                        text="", warning=bool(due))
+        return not due
+
+    def _after_job(self, job: Optional[str], *, ok: bool, why: str, text: str,
+                   warning: bool) -> None:
+        """Start (or skip) what runs after `job`, then toast `text` - off the GUI
+        thread: Task Scheduler takes a moment and a toast holds for seconds."""
+        def go():
+            from .. import jobs
+            got = jobs.follow(job, ok=ok, why=why) if job else {}
+            bad = bool(got.get("failed") or got.get("skipped"))
+            if text:
+                self._toast_now(text + got.get("note", ""), warning or bad)
+            elif bad:
+                self._toast_now(f"{job}:{got['note']}", True)
+        threading.Thread(target=go, name="refresh-toast", daemon=True).start()
 
     # -- running --
     def start(self, target: str, opts, *, origin: str, job: Optional[str] = None,
@@ -211,7 +261,11 @@ class AppRefresh(QObject):
         warn = (not report.get("ok")) or bool(report.get("warnings")) or bool(report.get("stopped"))
         self._say(refresh.summary_line(report))
         if self._origin == "handoff":
-            self._toast(text, warn)
+            stopped = bool(report.get("stopped"))
+            self._after_job(job, ok=bool(report.get("ok")) and not stopped,
+                            why="was stopped" if stopped else
+                            "did not run" if report.get("refused") else "failed",
+                            text=text, warning=warn)
         if job:
             try:
                 from .. import jobs
@@ -227,15 +281,12 @@ class AppRefresh(QObject):
         self.thread = None
 
     @staticmethod
-    def _toast(text: str, warning: bool) -> None:
-        """A toast holds its icon a few seconds: never on the GUI thread."""
-        def show():
-            try:
-                from .. import notify
-                notify.toast(text, warning=warning)
-            except Exception as exc:                      # noqa: BLE001
-                log.debug("refresh toast failed: %s", exc)
-        threading.Thread(target=show, name="refresh-toast", daemon=True).start()
+    def _toast_now(text: str, warning: bool) -> None:
+        try:
+            from .. import notify
+            notify.toast(text, warning=warning)
+        except Exception as exc:                          # noqa: BLE001
+            log.debug("refresh toast failed: %s", exc)
 
     def _reload_window(self) -> None:
         """Re-read what the window caches from the stores the refresh wrote."""

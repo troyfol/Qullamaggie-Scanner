@@ -109,7 +109,8 @@ def build_argv(kind: str, *, preset="", path="", out="", allow_writes=False,
 class JobEntryDialog(QDialog):
     """Add / Edit one background job."""
 
-    def __init__(self, presets: list, job: Optional[jobs.Job] = None, parent=None):
+    def __init__(self, presets: list, job: Optional[jobs.Job] = None, parent=None,
+                 others: Optional[list] = None):
         super().__init__(parent)
         self.setWindowTitle("Edit Background Job" if job else "Add Background Job")
         self.setModal(True)
@@ -194,6 +195,24 @@ class JobEntryDialog(QDialog):
             'e.g. scan --spec "C:\\specs\\momo.json" --out "C:\\results\\momo.xlsx"')
         form.addRow("Command:", self.edit_custom)
 
+        # 9.5.0: at a time, or after another job. `others` = the names this job
+        # may follow (not itself, nor a job that already follows it).
+        self.combo_when = QComboBox()
+        self.combo_when.addItem("At a set time", "time")
+        others = list(others or [])
+        if others or (job is not None and job.after):
+            self.combo_when.addItem("After another job has finished", "after")
+        else:
+            self.combo_when.setToolTip("Add another job first to run one after it.")
+        form.addRow("When:", self.combo_when)
+        self.combo_after = QComboBox()
+        self.combo_after.addItems(others)
+        self.combo_after.setToolTip(
+            "Starts when all of that job has ended (a daily refresh's weekly Finviz "
+            "sweeps too).\nSkipped, with a note in the toast, when it failed or was "
+            "stopped; warnings don't count.")
+        form.addRow("After:", self.combo_after)
+
         self.time_edit = QTimeEdit()
         self.time_edit.setDisplayFormat("HH:mm")
         self.time_edit.setTime(QTime(17, 30))
@@ -207,7 +226,10 @@ class JobEntryDialog(QDialog):
             self.day_checks.append(chk)
             days.addWidget(chk)
         days.addStretch()
-        form.addRow("Days:", days)
+        days.setContentsMargins(0, 0, 0, 0)
+        self._days_row = QWidget()
+        self._days_row.setLayout(days)
+        form.addRow("Days:", self._days_row)
 
         self.chk_enabled = QCheckBox("Enabled")
         self.chk_enabled.setChecked(True)
@@ -238,6 +260,7 @@ class JobEntryDialog(QDialog):
             w.textChanged.connect(self._refresh)
         self.combo_kind.currentIndexChanged.connect(self._refresh)
         self.combo_preset.currentIndexChanged.connect(self._refresh)
+        self.combo_when.currentIndexChanged.connect(self._refresh)
         self.chk_writes.toggled.connect(self._refresh)
         self.chk_styled.toggled.connect(self._refresh)
         self.combo_target.currentIndexChanged.connect(self._on_target)
@@ -285,6 +308,15 @@ class JobEntryDialog(QDialog):
         for i, chk in enumerate(self.day_checks):
             chk.setChecked(i in job.days)
         self.chk_enabled.setChecked(job.enabled)
+        if job.after:
+            if self.combo_after.findText(job.after) < 0:      # a job that is gone
+                self.combo_after.insertItem(0, job.after)
+            self.combo_after.setCurrentText(job.after)
+            self.combo_when.setCurrentIndex(self.combo_when.findData("after"))
+
+    def after(self) -> str:
+        """The job this one runs after, or "" for a set time."""
+        return self.combo_after.currentText() if self.combo_when.currentData() == "after" else ""
 
     def kind(self) -> str:
         return self.combo_kind.currentData()
@@ -344,8 +376,14 @@ class JobEntryDialog(QDialog):
                   self.chk_styled, self.edit_custom, self.combo_target, self.combo_mode,
                   self.chk_no_sweeps, self.chk_bulk, self.chk_prompt):
             self._form.setRowVisible(w, w in show)
+        after = bool(self.after())
+        self._form.setRowVisible(self.combo_after, after)
+        self._form.setRowVisible(self.time_edit, not after)
+        self._form.setRowVisible(self._days_row, not after)
+        if after:                                  # it is never asked about
+            self._form.setRowVisible(self.chk_prompt, False)
         try:
-            notes = jobs.timing_warnings(self.at(), self.days(), self.argv())
+            notes = [] if after else jobs.timing_warnings(self.at(), self.days(), self.argv())
         except jobs.JobError:
             notes = []
         self.timing.setText("\n".join(f"Note: {n}" for n in notes))
@@ -381,7 +419,7 @@ class JobEntryDialog(QDialog):
             self.edit_out.setText(str(Path(p)))
 
     def _on_accept(self):
-        if not self.days():
+        if not self.after() and not self.days():
             QMessageBox.warning(self, "Background Job", "Please check at least one day.")
             return
         self.accept()
@@ -395,7 +433,8 @@ class BackgroundJobsTab(QWidget):
         lay = QVBoxLayout(self)
         intro = QLabel(
             "Background jobs run through Windows Task Scheduler at the set time on "
-            "the checked days, <b>whether or not the app is open</b> (while you are "
+            "the checked days, or one after another (9.5.0: a scan when the daily refresh "
+            "has finished), <b>whether or not the app is open</b> (while you are "
             "logged on). Anything the command line can run can be scheduled: a "
             "preset or spec scan, a data refresh (9.4.0; the daily refresh is what the "
             "app does at launch - while the app is open, the app runs it), a backtest, "
@@ -523,11 +562,12 @@ class BackgroundJobsTab(QWidget):
                 last = row.get("last_run") or {}
                 last_text = (f"{(last.get('started') or '').replace('T', ' ')[:16]}  "
                              f"{last.get('summary', '')}" if last else "not run yet")
-                nxt = (row.get("next_run") or "").replace("T", " ") or "-"
+                nxt = jobs.next_text(row)
                 if row.get("registered") is False:
                     nxt = "task missing - Refresh re-registers"
-                cells = (row["name"], row["command"], row["time"], row["days"], nxt,
-                         last_text)
+                cells = (row["name"], row["command"],
+                         f"after {row['after']}" if row.get("after") else row["time"],
+                         row["days"] or "-", nxt, last_text)
                 for c, text in enumerate(cells, start=1):
                     item = QTableWidgetItem(text)
                     item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
@@ -552,13 +592,31 @@ class BackgroundJobsTab(QWidget):
         except OSError:
             return []
 
+    @staticmethod
+    def _others(job: Optional[jobs.Job]) -> list:
+        """The jobs `job` (None = a new one) may run after."""
+        try:
+            every = jobs.load_jobs()
+        except jobs.JobError:
+            return []
+        out = []
+        for j in every:
+            try:
+                if job is not None:
+                    jobs.check_after(every, j.name, name=job.name,
+                                     old=jobs.find(every, job.name))
+                out.append(j.name)
+            except jobs.JobError:
+                continue
+        return out
+
     # ── actions ──────────────────────────────────────────────────────────
 
     def _edit(self, job: Optional[jobs.Job]):
-        dlg = JobEntryDialog(self._presets(), job=job, parent=self)
+        dlg = JobEntryDialog(self._presets(), job=job, parent=self, others=self._others(job))
         while dlg.exec() == QDialog.DialogCode.Accepted:
             done = self._call(jobs.add_job, dlg.edit_name.text(), dlg.argv(),
-                              at=dlg.at(), days=dlg.days(),
+                              at=dlg.at(), days=dlg.days(), after=dlg.after(),
                               enabled=dlg.chk_enabled.isChecked(),
                               replace=job.name if job else None)
             if done is not None:

@@ -18,6 +18,10 @@ Where things live:
 * a scheduled preset scan's results, when no --out is given:
   ``job_results/`` BESIDE scanner_data (the CLI never writes inside it).
 
+9.5.0: a job can run AFTER another one instead of at a time. Its task has no
+trigger; the other job's run starts it when it has ended well ("After one job,
+the next" below).
+
 A task starts the app exe with a hidden switch (``Trade_Scanner_FH.exe
 --run-job NAME``). The app exe has no console window, and the switch branches
 off before Qt loads and before the app's one-copy guard, so a job runs beside
@@ -91,11 +95,15 @@ class Job:
     days: list = field(default_factory=lambda: [0, 1, 2, 3, 4])
     enabled: bool = True
     created: str = ""
+    after: str = ""      # 9.5.0: runs when the job of this name has finished
 
     def to_dict(self) -> dict:
-        return {"name": self.name, "argv": list(self.argv), "time": self.time,
-                "days": sorted(set(self.days)), "enabled": bool(self.enabled),
-                "created": self.created}
+        d = {"name": self.name, "argv": list(self.argv), "time": self.time,
+             "days": sorted(set(self.days)), "enabled": bool(self.enabled),
+             "created": self.created}
+        if self.after:
+            d["after"] = self.after
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "Job":
@@ -104,7 +112,7 @@ class Job:
         return cls(name=str(d.get("name", "")), argv=[str(a) for a in d.get("argv", [])],
                    time=str(d.get("time", "17:30")), days=sorted(set(days)),
                    enabled=bool(d.get("enabled", True)),
-                   created=str(d.get("created", "")))
+                   created=str(d.get("created", "")), after=str(d.get("after") or ""))
 
     @property
     def command(self) -> str:
@@ -115,6 +123,9 @@ class Job:
 
     def days_text(self) -> str:
         return days_text(self.days)
+
+    def when_text(self) -> str:
+        return f"after '{self.after}'" if self.after else f"{self.time} {self.days_text()}"
 
 
 # ── paths ──────────────────────────────────────────────────────────────────
@@ -390,7 +401,7 @@ def timing_warnings(at: str, days, argv: list, *, now: Optional[datetime] = None
 # ── when it runs next ──────────────────────────────────────────────────────
 
 def next_run(job: Job, now: Optional[datetime] = None) -> Optional[datetime]:
-    if not job.enabled or not job.days:
+    if not job.enabled or not job.days or job.after:
         return None
     now = now or datetime.now()
     hh, mm = (int(x) for x in job.time.split(":"))
@@ -431,13 +442,8 @@ def task_xml(job: Job, *, command: str, arguments: str, workdir: str,
             f"{_config().DATA_DIR}. Managed by the app (Scans > Schedule...) and "
             f"by 'Trade_Scanner_CLI schedule'.")
     enabled = "true" if job.enabled else "false"
-    return f"""<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Author>Trade Scanner FH</Author>
-    <Description>{escape(desc)}</Description>
-  </RegistrationInfo>
-  <Triggers>
+    # A job that follows another has no trigger: the other one's run starts it.
+    trigger = "" if job.after else f"""
     <CalendarTrigger>
       <StartBoundary>{start.isoformat()}</StartBoundary>
       <Enabled>true</Enabled>
@@ -445,7 +451,14 @@ def task_xml(job: Job, *, command: str, arguments: str, workdir: str,
         <DaysOfWeek>{days}</DaysOfWeek>
         <WeeksInterval>1</WeeksInterval>
       </ScheduleByWeek>
-    </CalendarTrigger>
+    </CalendarTrigger>"""
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>Trade Scanner FH</Author>
+    <Description>{escape(desc)}</Description>
+  </RegistrationInfo>
+  <Triggers>{trigger}
   </Triggers>
   <Principals>
     <Principal id="Author">
@@ -579,11 +592,29 @@ def register(job: Job) -> None:
 
 # ── operations (the CLI `schedule` command and the app's dialog) ───────────
 
-def add_job(name: str, argv: list, *, at: str, days, enabled: bool = True,
-            replace: Optional[str] = None) -> Job:
+def check_after(jobs: list, after: str, *, name: str, old: Optional[Job] = None) -> str:
+    """The name of the job `name` may run after, or a JobError: it must exist
+    and the chain must not come back to this job."""
+    first = find(jobs, after)
+    if first is None:
+        raise JobError(f"no job named {after!r} to run after")
+    step, seen = first, set()
+    while step is not None and id(step) not in seen:
+        if step is old or step.name.lower() == name.lower():
+            raise JobError(f"'{name}' can't run after itself" if step is first else
+                           f"'{name}' can't run after '{first.name}': '{first.name}' "
+                           f"already runs after '{name}'")
+        seen.add(id(step))
+        step = find(jobs, step.after) if step.after else None
+    return first.name
+
+
+def add_job(name: str, argv: list, *, at: str = "", days=(), enabled: bool = True,
+            replace: Optional[str] = None, after: str = "") -> Job:
     """Create a job (or, with `replace`, change the job of that name; it may
-    be renamed). The task is registered first, so a refusal from Task
-    Scheduler leaves the job list as it was."""
+    be renamed). It runs `at` a time on `days`, or `after` another job (9.5.0).
+    The task is registered first, so a refusal from Task Scheduler leaves the
+    job list as it was."""
     jobs = load_jobs()
     name = check_name(name)
     old = find(jobs, replace) if replace else None
@@ -592,15 +623,23 @@ def add_job(name: str, argv: list, *, at: str, days, enabled: bool = True,
     clash = find(jobs, name)
     if clash is not None and clash is not old:
         raise JobError(f"a job named {clash.name!r} already exists")
-    job = Job(name=name, argv=normalize_argv(argv, name=name), time=parse_time(at),
-              days=parse_days(days) if isinstance(days, str) else sorted(set(days)),
-              enabled=bool(enabled),
+    job = Job(name=name, argv=normalize_argv(argv, name=name), enabled=bool(enabled),
               created=(old.created if old else datetime.now().isoformat(timespec="seconds")))
-    if not job.days:
-        raise JobError("pick at least one day")
+    if after:
+        job.after = check_after(jobs, after, name=name, old=old)
+        if old is not None:               # kept for the day it gets a time again
+            job.time, job.days = old.time, list(old.days)
+    else:
+        job.time = parse_time(at)
+        job.days = parse_days(days) if isinstance(days, str) else sorted(set(days))
+        if not job.days:
+            raise JobError("pick at least one day")
     register(job)
     if old is not None and old.name.lower() != job.name.lower():
         backend().delete(task_path(old.name))
+        for j in jobs:                    # those that follow it keep following it
+            if j.after.lower() == old.name.lower():
+                j.after = job.name
     if old is not None:                   # an edit keeps its place in the list
         jobs = [job if j is old else j for j in jobs]
     else:
@@ -614,6 +653,10 @@ def remove_job(name: str) -> Job:
     job = find(jobs, name)
     if job is None:
         raise JobError(f"no job named {name!r}")
+    behind = [j.name for j in jobs if j is not job and j.after.lower() == job.name.lower()]
+    if behind:
+        raise JobError(f"{', '.join(repr(n) for n in behind)} run(s) after '{job.name}': "
+                       f"give it a time or another job to follow, or remove it, first")
     backend().delete(task_path(job.name))
     save_jobs([j for j in jobs if j is not job])
     return job
@@ -734,15 +777,32 @@ def status(now: Optional[datetime] = None) -> list:
     rows = []
     for j in jobs:
         nxt = next_run(j, now)
+        first = find(jobs, j.after) if j.after else None
         rows.append({
             "name": j.name, "command": j.command_line(), "argv": list(j.argv),
-            "time": j.time, "days": j.days_text(), "enabled": j.enabled,
+            "time": None if j.after else j.time,
+            "days": None if j.after else j.days_text(), "enabled": j.enabled,
+            # 9.5.0: the job it runs after, and whether that one can start it.
+            "after": j.after or None,
+            "after_state": None if not j.after else
+            "missing" if first is None else "on" if first.enabled else "off",
             "registered": None if present is None else j.name.lower() in present,
             "next_run": nxt.isoformat(timespec="minutes") if nxt else None,
             "last_run": last_run(j.name),
             "running": live.get(j.name.lower()),
         })
     return rows
+
+
+def next_text(row: dict) -> str:
+    """The "next run" of a `status` row, in words."""
+    if not row.get("after"):
+        return (row.get("next_run") or "").replace("T", " ") or "-"
+    if not row["enabled"]:
+        return "-"
+    return {"missing": f"never: there is no job '{row['after']}'",
+            "off": f"not while '{row['after']}' is switched off"}.get(
+                row.get("after_state"), "when it has finished")
 
 
 def _prune(folder: Path) -> None:
@@ -786,8 +846,8 @@ def start_choice(job: "Job") -> str:
     """"app", "background", or "clicked" for this run of `job` (see above).
     "clicked" (9.5.0) = someone chose the background, so the progress window
     may open on screen; "background" = nobody answered, or nothing asked."""
-    if job.command != "refresh" or "--no-prompt" in job.argv:
-        return "background"
+    if job.command != "refresh" or "--no-prompt" in job.argv or job.after:
+        return "background"            # a job that follows another is never asked about
     from . import single_instance
     if single_instance.held_elsewhere(_config().DATA_DIR):
         return "background"            # the app is open: the refresh is handed to it
@@ -847,8 +907,139 @@ def _start_app_exe(args: list, *, module: str) -> str:
     return "detached"
 
 
+# ── After one job, the next (9.5.0) ────────────────────────────────────────
+#
+# Owner decisions 2026-12-13: a job that follows another starts when ALL of the
+# other one has ended (a daily refresh's weekly sweeps too), and is skipped
+# when that one failed or was stopped - warnings don't count. The first job's
+# own run starts it, through Task Scheduler like any other start, so it has
+# its own process, record, toast and time limit. Where the open app does a
+# refresh's work, the app starts what follows: a refresh handed to it ends in
+# `gui/app_refresh`; for "Open the app" the runner leaves CHAIN_FILE and the
+# app settles it once its launch update is over.
+
+CHAIN_FILE = "job_chain.json"
+CHAIN_KEEP_HOURS = 24
+
+
+def followers(name: str, jobs: Optional[list] = None) -> list:
+    """The jobs that run after `name` and are switched on."""
+    jobs = load_jobs() if jobs is None else jobs
+    return [j for j in jobs if j.enabled and j.after.lower() == name.strip().lower()]
+
+
+def _record_skipped(job: "Job", summary: str) -> None:
+    now = datetime.now()
+    folder = runs_dir(job.name)
+    with contextlib.suppress(OSError):
+        folder.mkdir(parents=True, exist_ok=True)
+        _config().atomic_write_text(folder / f"{now:%Y%m%d-%H%M%S}.json", json.dumps({
+            "job": job.name, "argv": list(job.argv),
+            "started": now.isoformat(timespec="seconds"),
+            "finished": now.isoformat(timespec="seconds"), "seconds": 0.0,
+            "exit_code": None, "ok": False, "skipped": True, "summary": summary,
+            "toast_shown": None}, indent=1))
+        _prune(folder)
+
+
+def follow(name: str, *, ok: bool, why: str = "failed") -> dict:
+    """`name` has ended: start the jobs that run after it, or - when it did not
+    end well - record that they, and whatever follows them, were not run.
+    Returns `{"started", "skipped", "failed", "note"}`; `note` is the sentence
+    for the toast. Never raises: the first job is done either way."""
+    out: dict = {"started": [], "skipped": [], "failed": [], "note": ""}
+    try:
+        clear_owed(name)
+        jobs = load_jobs()
+        if ok:
+            for j in followers(name, jobs):
+                try:
+                    _start_follower(j)
+                    out["started"].append(j.name)
+                except Exception as exc:               # noqa: BLE001
+                    log.error("could not start '%s' after '%s': %s", j.name, name, exc)
+                    _record_skipped(j, f"{j.name}: could not start after '{name}' ({exc})")
+                    out["failed"].append(j.name)
+            if out["failed"]:
+                out["note"] = f" Could not start after it: {', '.join(out['failed'])}."
+            elif out["started"]:
+                out["note"] = f" Next: {', '.join(out['started'])}."
+            return out
+        queue, seen = followers(name, jobs), set()
+        while queue:
+            j = queue.pop(0)
+            if j.name.lower() in seen:
+                continue
+            seen.add(j.name.lower())
+            _record_skipped(j, f"{j.name}: not run - '{name}' {why}")
+            out["skipped"].append(j.name)
+            queue += followers(j.name, jobs)
+        if out["skipped"]:
+            out["note"] = f" Not run after it: {', '.join(out['skipped'])}."
+    except Exception as exc:                           # noqa: BLE001
+        log.error("the jobs after '%s' were not handled: %s", name, exc)
+    return out
+
+
+def _start_follower(job: "Job") -> None:
+    """Through Task Scheduler; if that refuses, as a process of its own."""
+    try:
+        run_now(job.name)
+    except JobError as exc:
+        log.warning("Task Scheduler did not start '%s' (%s); starting it directly",
+                    job.name, exc)
+        _start_app_exe([RUN_SWITCH, job.name], module="trade_scanner_fh.jobs")
+
+
+def _chain_path() -> Path:
+    return Path(_config().DATA_DIR) / CHAIN_FILE
+
+
+def owe(name: str) -> bool:
+    """"Open the app" was chosen for `name`: the app, once its launch update is
+    over, starts what follows it. Returns whether anything does."""
+    if not followers(name):
+        return False
+    _config().atomic_write_text(_chain_path(), json.dumps(
+        {"after": name, "since": datetime.now().isoformat(timespec="seconds")}))
+    return True
+
+
+def owed(now: Optional[datetime] = None) -> Optional[str]:
+    """The job whose followers the app still owes a start, or None. One left
+    from more than CHAIN_KEEP_HOURS ago is dropped."""
+    try:
+        d = json.loads(_chain_path().read_text(encoding="utf-8"))
+        since = datetime.fromisoformat(d["since"])
+        name = str(d["after"])
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError):
+        clear_owed()
+        return None
+    if (now or datetime.now()) - since > timedelta(hours=CHAIN_KEEP_HOURS):
+        clear_owed()
+        return None
+    return name
+
+
+def clear_owed(name: Optional[str] = None) -> None:
+    """Forget what is owed (only `name`'s, when given)."""
+    p = _chain_path()
+    with contextlib.suppress(OSError, ValueError):
+        if name is not None:
+            if not p.exists() or str(json.loads(p.read_text(encoding="utf-8")).get(
+                    "after", "")).lower() != name.lower():
+                return
+        p.unlink(missing_ok=True)
+
+
 def _opened_app_instead(job: "Job", folder: Path, stamp: str, started: datetime) -> int:
     how = "?"
+    try:
+        owe(job.name)                                  # before the app looks for it
+    except Exception as exc:                           # noqa: BLE001
+        log.error("the jobs after '%s' were not left for the app: %s", job.name, exc)
     try:
         how = launch_app()
         summary = (f"{job.name}: you chose to open the app; it runs the same update "
@@ -857,6 +1048,7 @@ def _opened_app_instead(job: "Job", folder: Path, stamp: str, started: datetime)
     except Exception as exc:                           # noqa: BLE001
         summary = f"{job.name}: the app could not be started ({exc})"
         ok, code = False, 1
+        summary += follow(job.name, ok=False, why="did not run")["note"]
         from . import notify
         notify.toast(summary, warning=True)
     finished = datetime.now()
@@ -958,10 +1150,19 @@ def run_job(name: str, *, toast: bool = True) -> int:
     with contextlib.suppress(OSError):
         out_path.write_text(text_out, encoding="utf-8")
     summary, warning = notify.summary_for(job.command, job.name, payload, code)
+    stopped = isinstance(payload, dict) and bool(
+        payload.get("stopped") or payload.get("error") == "stopped")
     if tracker:                           # before the toast, which holds for seconds
-        tracker.finish(ok=code == 0, summary=summary, stopped=isinstance(payload, dict) and bool(
-            payload.get("stopped") or payload.get("error") == "stopped"))
+        tracker.finish(ok=code == 0, summary=summary, stopped=stopped)
     finished = datetime.now()
+    # 9.5.0: the jobs that run after this one. Handed to the app, it isn't over
+    # yet: the app starts them (gui/app_refresh).
+    chain = None
+    if not (isinstance(payload, dict) and payload.get("handed_off")):
+        chain = follow(job.name, ok=code == 0 and not stopped,
+                       why="was stopped" if stopped else
+                       "did not run" if code == 3 else "failed")
+        summary += chain.pop("note")
     record = {"job": job.name, "argv": list(job.argv),
               "started": started.isoformat(timespec="seconds"),
               "finished": finished.isoformat(timespec="seconds"),
@@ -972,6 +1173,8 @@ def run_job(name: str, *, toast: bool = True) -> int:
         record["results"] = payload["outputs"]
     if isinstance(payload, dict) and payload.get("handed_off"):
         record["handed_off"] = True          # 9.4.0: the open app runs it
+    if chain and any(chain.values()):
+        record["chain"] = {k: v for k, v in chain.items() if v}
     # Whether Windows accepted the toast goes in the record, so a run whose
     # notification never appeared can be told apart from one that never ran.
     record["toast_shown"] = bool(notify.toast(summary, warning=warning)) if toast else None

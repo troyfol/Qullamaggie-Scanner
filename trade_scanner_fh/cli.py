@@ -305,8 +305,10 @@ def _job_line(row: dict) -> str:
         tail = f"RUNNING NOW: {row['running']}; {tail}"
     if row.get("registered") is False:
         state += ", task missing (run: schedule sync)"
-    return (f"  {row['name']}  [{row['time']} {row['days']}, {state}]\n"
-            f"      {row['command']}\n      next {row.get('next_run') or '-'}; {tail}")
+    from .jobs import next_text
+    when = f"after '{row['after']}'" if row.get("after") else f"{row['time']} {row['days']}"
+    return (f"  {row['name']}  [{when}, {state}]\n"
+            f"      {row['command']}\n      next {next_text(row)}; {tail}")
 
 
 def cmd_schedule(args) -> int:
@@ -326,12 +328,16 @@ def cmd_schedule(args) -> int:
                     cmd.append("--no-prompt")
             else:
                 name, cmd = args.name, list(args.cmd)
-            job = jobs.add_job(name, cmd, at=args.at, days=args.days,
-                               enabled=not args.disabled,
+            after = getattr(args, "after", None) or ""
+            if after and args.days:
+                raise jobs.JobError("--days goes with --at: a job that runs after another "
+                                    "runs whenever that one does")
+            job = jobs.add_job(name, cmd, at=args.at or "", days=args.days or "mon-fri",
+                               enabled=not args.disabled, after=after,
                                replace=name if args.replace else None)
-            _err(f"scheduled '{job.name}': {job.time} {job.days_text()} -> "
+            _err(f"scheduled '{job.name}': {job.when_text()} -> "
                  f"Trade_Scanner_CLI {job.command_line()}")
-            warnings = jobs.timing_warnings(job.time, job.days, job.argv)
+            warnings = [] if job.after else jobs.timing_warnings(job.time, job.days, job.argv)
             for w in warnings:
                 _err(f"  note: {w}")
             if job.argv[:2] == ["refresh", "daily"]:
@@ -375,8 +381,8 @@ def cmd_schedule(args) -> int:
             recs = jobs.recent_runs(args.name, args.last)
             if not args.quiet:
                 for r in recs:
-                    _err(f"  {r.get('started')}  exit {r.get('exit_code')}  "
-                         f"{r.get('summary')}")
+                    how = "skipped" if r.get("skipped") else f"exit {r.get('exit_code')}"
+                    _err(f"  {r.get('started')}  {how}  {r.get('summary')}")
             _emit({"ok": True, "exit_code": 0, "runs": recs})
         elif act == "progress":
             live = job_progress.running()
@@ -630,13 +636,19 @@ def build_parser() -> argparse.ArgumentParser:
                     "a toast and keeps a record (schedule runs NAME).")
     ss = sc.add_subparsers(dest="action", required=True)
     a = ss.add_parser("add", help="add (or with --replace, change) a job",
-                      usage="%(prog)s NAME --at HH:MM [--days DAYS] [--disabled] "
-                            "[--replace] COMMAND ...",
-                      epilog='example: schedule add "Momo sweep" --at 17:30 '
-                             '--days mon-fri scan --preset "breakout"')
+                      usage="%(prog)s NAME (--at HH:MM [--days DAYS] | --after JOB) "
+                            "[--disabled] [--replace] COMMAND ...",
+                      epilog='examples: schedule add "Momo sweep" --at 17:30 '
+                             '--days mon-fri scan --preset "breakout"; '
+                             'schedule add "Morning scan" --after "Daily refresh" '
+                             'scan --preset "breakout"')
     a.add_argument("name", help="the job's name (shown in the toast)")
-    a.add_argument("--at", required=True, help="local time, 24-hour HH:MM")
-    a.add_argument("--days", default="mon-fri",
+    when = a.add_mutually_exclusive_group(required=True)
+    when.add_argument("--at", help="local time, 24-hour HH:MM")
+    when.add_argument("--after", metavar="JOB",
+                      help="run when this job has finished, instead of at a time; "
+                           "skipped when it failed or was stopped (9.5.0)")
+    a.add_argument("--days", default=None,
                    help="mon-fri (default), daily, weekdays, weekends, "
                         "mon,wed,fri, ...")
     a.add_argument("--disabled", action="store_true", help="add it switched off")
@@ -685,7 +697,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-_ADD_VALUE_OPTS = ("--at", "--days")
+_ADD_VALUE_OPTS = ("--at", "--after", "--days")
 
 
 def split_job_command(argv: list) -> tuple:
