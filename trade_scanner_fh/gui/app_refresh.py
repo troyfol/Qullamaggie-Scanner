@@ -211,7 +211,7 @@ class AppRefresh(QObject):
             got = jobs.follow(job, ok=ok, why=why) if job else {}
             bad = bool(got.get("failed") or got.get("skipped"))
             if text:
-                self._toast_now(text + got.get("note", ""), warning or bad)
+                self._toast_now(jobs.with_note(text, got.get("note", "")), warning or bad)
             elif bad:
                 self._toast_now(f"{job}:{got['note']}", True)
         threading.Thread(target=go, name="refresh-toast", daemon=True).start()

@@ -175,6 +175,17 @@ def test_the_next_job_starts_when_the_first_has_finished(ts):
     assert ts.started[-1] == "Later"
 
 
+def test_the_toast_is_two_sentences(ts):
+    assert jobs.with_note("Scan: 42 results", " Next: B.") == "Scan: 42 results. Next: B."
+    assert jobs.with_note("Daily refresh done.", " Next: B.") == "Daily refresh done. Next: B."
+    assert jobs.with_note("Scan: 42 results", "") == "Scan: 42 results"
+    _chain("B")
+    ts.code, ts.payload = 5, {"ok": False, "error": "stopped",
+                              "errors": ["stopped before it finished - no results were written"]}
+    jobs.run_job("Daily refresh")
+    assert "no results were written. Not run after it: B." in ts.toasts[-1][0]
+
+
 def test_warnings_do_not_stop_the_chain(ts):
     _chain("Morning scan")
     ts.payload = _report(warnings=["Zacks blocked the run"])

@@ -981,6 +981,14 @@ def follow(name: str, *, ok: bool, why: str = "failed") -> dict:
     return out
 
 
+def with_note(text: str, note: str) -> str:
+    """A toast's text and what `follow` has to add, as two sentences."""
+    if not note:
+        return text
+    text = text.rstrip()
+    return text + ("" if text.endswith((".", "!", "?", ":")) else ".") + note
+
+
 def _start_follower(job: "Job") -> None:
     """Through Task Scheduler; if that refuses, as a process of its own."""
     try:
@@ -1048,7 +1056,7 @@ def _opened_app_instead(job: "Job", folder: Path, stamp: str, started: datetime)
     except Exception as exc:                           # noqa: BLE001
         summary = f"{job.name}: the app could not be started ({exc})"
         ok, code = False, 1
-        summary += follow(job.name, ok=False, why="did not run")["note"]
+        summary = with_note(summary, follow(job.name, ok=False, why="did not run")["note"])
         from . import notify
         notify.toast(summary, warning=True)
     finished = datetime.now()
@@ -1162,7 +1170,7 @@ def run_job(name: str, *, toast: bool = True) -> int:
         chain = follow(job.name, ok=code == 0 and not stopped,
                        why="was stopped" if stopped else
                        "did not run" if code == 3 else "failed")
-        summary += chain.pop("note")
+        summary = with_note(summary, chain.pop("note"))
     record = {"job": job.name, "argv": list(job.argv),
               "started": started.isoformat(timespec="seconds"),
               "finished": finished.isoformat(timespec="seconds"),
