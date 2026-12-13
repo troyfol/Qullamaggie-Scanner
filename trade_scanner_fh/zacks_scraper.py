@@ -557,10 +557,10 @@ def has_zacks_cookies() -> bool:
 
 
 # ──────────────────────────────────────────────────────────────────────
-# Persistent-profile Firefox launcher (manual close → cookie capture)
+# Persistent-profile Firefox launcher
 # ──────────────────────────────────────────────────────────────────────
 #
-# Design (May 2026 rewrite — replaces the broken two-stage auto-acquire):
+# The pieces; `zacks_browser.renew_cookies` (9.5.0) puts them together.
 #
 # - One persistent Firefox profile lives at
 #   `scanner_data/firefox_zacks_profile/`. It survives across runs AND
@@ -570,16 +570,6 @@ def has_zacks_cookies() -> bool:
 # - On profile creation we drop a `user.js` that suppresses every
 #   Firefox first-run dialog. Subsequent launches see the saved state
 #   and start straight on the URL.
-# - When the user (or the Imperva auto-pause flow) triggers a refresh,
-#   we spawn Firefox visible at the URL. Window placement on a chosen
-#   monitor is opt-in via a separate Settings menu item — by default
-#   Firefox lands wherever the OS puts it.
-# - We do NOT poll for "JS challenge complete" or apply timeouts. The
-#   user closes Firefox manually when they're done; that's our cue to
-#   read cookies.sqlite and persist them.
-# - Close detection uses psutil to enumerate firefox.exe processes
-#   whose cmdline contains our profile path. When that count reaches
-#   zero, the profile is unlocked and cookies.sqlite can be read.
 # - cookies.sqlite is read via stdlib sqlite3 — Firefox does NOT
 #   encrypt cookies on disk (Chrome does, but we don't need Chrome
 #   here). That eliminates the browser_cookie3 dependency that was
@@ -638,6 +628,10 @@ user_pref("identity.fxaccounts.toolbar.enabled", false);
 // environment cannot exercise. Breaking the Zacks fill to harden a profile
 // that only ever loads zacks.com is the wrong trade.
 user_pref("dom.disable_open_during_load", false);
+// 9.5.0: the window works out of sight (zacks_browser). Firefox holds back a
+// page whose window it takes for covered - off the desktop, behind others, a
+// locked screen - and the challenge never finishes.
+user_pref("widget.windows.window_occlusion_tracking.enabled", false);
 // Force a clean launch — ignore saved sessionstore + ignore homepage so
 // the URL we pass on the cmdline is the ONLY page Firefox loads.
 // browser.startup.page values: 0 = blank, 1 = homepage, 3 = restore tabs.
@@ -732,41 +726,6 @@ def _firefox_executable():
     return None
 
 
-def is_firefox_holding_profile(profile_dir) -> bool:
-    """True iff any firefox.exe process is running with `-profile` =
-    our profile dir. Uses psutil cmdline matching, which handles
-    Firefox's launcher-fork pattern correctly (the actual browser PID
-    inherits the cmdline arg even after the launcher PID exits).
-
-    Returns False if psutil isn't available — caller should treat
-    that as "can't tell, assume closed". The cookies.sqlite read uses
-    `mode=ro&immutable=1` so it tolerates a still-open Firefox anyway.
-    """
-    try:
-        import psutil
-    except ImportError:
-        return False
-    from pathlib import Path
-    try:
-        target = str(Path(profile_dir).resolve()).lower()
-    except OSError:
-        target = str(profile_dir).lower()
-    for proc in psutil.process_iter(["name", "cmdline"]):
-        try:
-            name = (proc.info.get("name") or "").lower()
-            if name != "firefox.exe":
-                continue
-            cmdline = proc.info.get("cmdline") or []
-            joined = " ".join(str(a).lower() for a in cmdline)
-            if target in joined:
-                return True
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
-        except Exception:
-            continue
-    return False
-
-
 def read_cookies_from_firefox_profile(profile_dir) -> str:
     """Read cookies for `*.zacks.com` from the profile's cookies.sqlite,
     formatted as a `name=value; name=value; …` string suitable for
@@ -790,7 +749,9 @@ def read_cookies_from_firefox_profile(profile_dir) -> str:
         log.debug("sqlite3.connect(%s) failed: %s", db_uri, exc)
         return ""
     try:
-        # `expiry` is unix seconds; 0 means session cookie. Imperva's
+        # `expiry` is unix seconds - or, since a 2025 Firefox, unix
+        # MILLISECONDS, which made every cookie look unexpired here until
+        # 9.5.0; 0 means session cookie. Imperva's
         # reese84 has a real expiry, so we filter on it; session
         # cookies pass through (they may include short-lived tokens
         # that are still valid for the API call).
@@ -807,7 +768,9 @@ def read_cookies_from_firefox_profile(profile_dir) -> str:
             SELECT name, value, host
             FROM moz_cookies
             WHERE host LIKE '%zacks.com%'
-              AND (expiry = 0 OR expiry > ?)
+              AND (expiry = 0 OR
+                   (CASE WHEN expiry > 100000000000 THEN expiry / 1000
+                         ELSE expiry END) > ?)
               AND (name = 'reese84' OR name LIKE 'visid_incap%'
                    OR name LIKE 'incap_ses%' OR name LIKE 'nlbi%')
             """,
@@ -836,10 +799,7 @@ def read_cookies_from_firefox_profile(profile_dir) -> str:
     return "; ".join(parts)
 
 
-# Window-enumeration helpers (used only when the caller passes geometry
-# to `launch_firefox_for_zacks_cookies`). Snapshot-before-spawn ID's the
-# new window via Z-order delta — Firefox's launcher fork would defeat a
-# PID-based match.
+# Window helpers, for `zacks_browser`.
 
 def _enum_visible_windows():
     """Yield (hwnd, pid, title, class_name) for every visible top-level
@@ -870,37 +830,6 @@ def _enum_visible_windows():
     yield from found
 
 
-def _all_mozilla_hwnds() -> set:
-    """Set of every visible top-level Mozilla-class hwnd on screen."""
-    out = set()
-    for hwnd, _pid, _title, cls in _enum_visible_windows():
-        if "Mozilla" in cls or "Firefox" in cls:
-            out.add(hwnd)
-    return out
-
-
-def _wait_for_new_mozilla_window(
-    pre_hwnds, *, spawn_pid: int = 0,
-    max_wait_sec: float = 8.0,
-    poll_interval_sec: float = 0.4,
-):
-    """Poll for Mozilla-class windows that appeared AFTER `pre_hwnds`
-    was snapshotted. Returns the new hwnds as a list."""
-    import time as _time
-    deadline = _time.time() + max_wait_sec
-    while _time.time() < deadline:
-        cur = _all_mozilla_hwnds()
-        new_hwnds = list(cur - pre_hwnds)
-        if new_hwnds:
-            return new_hwnds
-        _time.sleep(poll_interval_sec)
-    if spawn_pid:
-        for hwnd, pid, _t, cls in _enum_visible_windows():
-            if pid == spawn_pid and ("Mozilla" in cls or "Firefox" in cls):
-                return [hwnd]
-    return []
-
-
 def _move_and_maximize_windows(hwnds, *, geometry) -> int:
     """Position every hwnd at `geometry`'s top-left, then maximize
     so the window fills that monitor. Returns count of windows
@@ -927,47 +856,22 @@ def _move_and_maximize_windows(hwnds, *, geometry) -> int:
     return n
 
 
-def launch_firefox_for_zacks_cookies(
-    *, geometry=None,
-    url: str = _ZACKS_REFRESH_URL,
-    progress_log=None,
-):
-    """Spawn Firefox visible on the persistent Zacks profile, pointed
-    at `url` (default = the AAPL earnings calendar — a reliable
-    Imperva-challenged page). If `geometry` is given as
-    `(x, y, w, h)` in physical pixels of a target monitor, we move the
-    new window to those coordinates and maximize it on that monitor.
-
-    Caller is responsible for waiting on Firefox close (poll
-    `is_firefox_holding_profile()`) and then calling
-    `read_cookies_from_firefox_profile()` to capture the cookies.
-
-    Returns the spawned PID, or None if launch failed.
-    """
+def launch_firefox_for_zacks_cookies(*, url: str = _ZACKS_REFRESH_URL):
+    """Start Firefox on the persistent Zacks profile, pointed at `url`
+    (default = the AAPL earnings calendar — a reliable Imperva-challenged
+    page). `zacks_browser` puts its window out of sight, reads and tries the cookies
+    it is given and closes it. Returns the spawned PID, or None if it did not
+    start."""
     import subprocess
-
-    def _say(msg: str):
-        log.info(msg)
-        if progress_log is not None:
-            try:
-                progress_log(msg)
-            except Exception:
-                pass
 
     firefox = _firefox_executable()
     if firefox is None:
-        _say("Firefox not found at C:\\Program Files\\Mozilla Firefox\\ "
-             "(or x86 variant). Install Firefox or paste cookies "
-             "manually via Data → Set Zacks Cookies...")
+        log.warning("Firefox not found at C:\\Program Files\\Mozilla Firefox\\ (or x86 "
+                    "variant). Install Firefox or paste cookies manually via "
+                    "Data → Set Zacks Cookies...")
         return None
 
     profile = ensure_zacks_profile_dir()
-    _say(f"Firefox: {firefox}")
-    _say(f"Profile (persistent): {profile}")
-    _say(f"URL: {url}")
-
-    pre_hwnds = _all_mozilla_hwnds() if geometry is not None else set()
-
     # `-new-window <url>` is the explicit form: Firefox treats it as the
     # ONLY page to load, defeating both the saved homepage and any
     # session-restore data the profile carries. Passing the URL as a
@@ -976,7 +880,6 @@ def launch_firefox_for_zacks_cookies(
     args = [
         str(firefox),
         "-no-remote",            # don't connect to a running personal Firefox
-        "-foreground",           # bring our window to top so the URL gets focus
         "-profile", str(profile),
         "-new-window", url,
     ]
@@ -991,43 +894,9 @@ def launch_firefox_for_zacks_cookies(
     try:
         proc = subprocess.Popen(args, creationflags=creationflags)
     except OSError as exc:
-        _say(f"Failed to launch Firefox: {exc}")
+        log.warning("Failed to launch Firefox: %s", exc)
         return None
-
-    _say(
-        f"Launched Firefox (pid={proc.pid}). Browser is now yours — "
-        "use it as needed, then close it and the scanner will capture "
-        "the cookies automatically."
-    )
-
-    if geometry is not None:
-        new_hwnds = _wait_for_new_mozilla_window(
-            pre_hwnds, spawn_pid=proc.pid, max_wait_sec=8.0,
-        )
-        if new_hwnds:
-            n = _move_and_maximize_windows(new_hwnds, geometry=geometry)
-            if n > 0:
-                _say(
-                    f"Positioned + maximized Firefox on monitor "
-                    f"{geometry[2]}×{geometry[3]} @ "
-                    f"({geometry[0]},{geometry[1]})."
-                )
-            else:
-                _say("WARNING: could not move Firefox window — "
-                     "it may have appeared on the wrong monitor.")
-        else:
-            _say(
-                "WARNING: no new Firefox window detected within 8s; "
-                "skipping monitor placement (you can move the window "
-                "manually if needed)."
-            )
-    else:
-        _say(
-            "No cookie-browser monitor preference set — Firefox is "
-            "wherever the OS placed it. Use Settings → Set Cookie "
-            "Browser Monitor to pin it to a specific monitor."
-        )
-
+    log.info("Firefox started on the Zacks profile (pid=%d): %s", proc.pid, url)
     return proc.pid
 
 
@@ -1065,8 +934,10 @@ class ZacksSession:
     For one-off lookups, the standalone `fetch_earnings_history()` builds
     and disposes its own session internally."""
 
-    def __init__(self, *, timeout_sec: float = 20.0):
+    def __init__(self, *, timeout_sec: float = 20.0, cookies: Optional[str] = None):
         self._timeout = float(timeout_sec)
+        # 9.5.0: cookies to use instead of the saved ones (a trial of new ones).
+        self._cookies = cookies
         self._session: Optional[requests.Session] = None
         # Audit M1: classification of the last fetch() failure so the
         # bulk-fill loop can drive the auto-pause heuristic only when
@@ -1106,7 +977,7 @@ class ZacksSession:
         # Imperva treats requests-with-valid-reese84 as authenticated even
         # from a flagged IP, so this gets through in cases where TLS
         # impersonation alone isn't enough.
-        cookie_str = get_zacks_cookies()
+        cookie_str = self._cookies if self._cookies is not None else get_zacks_cookies()
         if cookie_str:
             jar = _parse_cookie_string(cookie_str)
             for name, value in jar.items():

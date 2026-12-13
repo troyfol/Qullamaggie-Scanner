@@ -110,13 +110,12 @@ _ZACKS = EarningsSource(
         # action while a cookie-wait is in flight.
         MenuItem(
             "Refresh Zacks Cookies (Open Browser)...",
-            "Open Firefox at the persistent Zacks profile (kept under "
-            "scanner_data/firefox_zacks_profile/). The browser lands on "
-            "the AAPL earnings calendar; complete any CAPTCHA / login, "
-            "then close Firefox. The scanner watches for the close and "
-            "captures the cookies automatically. Use Settings → Set "
-            "Cookie Browser Monitor to pin the browser to a specific "
-            "monitor.",
+            "Get new cookies from Firefox on the Zacks profile (kept under "
+            "scanner_data/firefox_zacks_profile/). Firefox works out of sight, "
+            "the cookies are tried with one real request, and it closes by "
+            "itself. Its window comes up only when that doesn't work: answer "
+            "the CAPTCHA or login it shows. Use Settings → Set Cookie "
+            "Browser Monitor to pin that window to a specific monitor.",
             "_refresh_zacks_cookies_action",
             keep_as="act_zacks_open_cookie_browser"),
         MenuItem(

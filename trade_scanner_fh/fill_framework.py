@@ -342,8 +342,11 @@ class FillSpec:
     failed_cb_detail: bool = False
     # "backoff": pause INITIAL * 2**(blocks-1), rewind, and consult
     # `on_block_callback` only at MAX_BLOCKS_PER_RUN (finviz / finnhub).
-    # "callback": no pause — once the streak reaches `consec_error_limit`,
-    # call `on_block_callback` straight away ("stop" ends the run, anything
+    # "callback": no pause — once the streak reaches `consec_error_limit`, or
+    # the list ends in a shorter one (9.5.0: three tickers due with stale
+    # cookies, or the last few of a fill whose cookies just ran out, used to
+    # fail without a word), call `on_block_callback` straight away ("stop"
+    # ends the run, anything
     # else rewinds and retries the window); with no callback the run simply
     # continues (the Zacks Imperva pause: the callback blocks the worker
     # until the user refreshes the cookies).
@@ -663,7 +666,9 @@ def run_fill_loop(
         # Block trigger, callback mode (Zacks): no pause. The callback blocks
         # until the user refreshes the cookies or gives up.
         if callback_mode:
-            if on_block_callback is not None and consec_errors >= consec_error_limit:
+            if on_block_callback is not None and (
+                    consec_errors >= consec_error_limit
+                    or (consec_errors > 0 and i + 1 >= total)):
                 blocks_so_far += 1
                 log.warning("%s: %d consecutive failures — invoking block callback",
                             label, consec_errors)

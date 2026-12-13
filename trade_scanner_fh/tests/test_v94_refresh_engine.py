@@ -154,10 +154,15 @@ def test_bulk_sized_earnings_are_skipped_unattended(world, monkeypatch):
 
 
 def test_a_zacks_block_stops_zacks_only(world, monkeypatch):
-    from trade_scanner_fh import earnings_history
+    """When new cookies can't be had (9.5.0: they are tried for first; see
+    test_v95_zacks_cookies.py)."""
+    from trade_scanner_fh import earnings_history, zacks_browser
+    monkeypatch.setattr(zacks_browser, "renew_cookies",
+                        lambda **k: zacks_browser.Renewal(False, "no Firefox"))
 
     def blocked(syms, black, **k):
-        assert k["on_block_callback"](5, None) == "stop"
+        k["progress_cb"](3, 3)
+        assert k["on_block_callback"](3, None) == "stop"
         return 0, 5
     monkeypatch.setattr(earnings_history, "targeted_fill_zacks", blocked)
     rep = R.run("earnings")

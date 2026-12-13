@@ -4735,6 +4735,10 @@ class MainWindow(QMainWindow):
         """Menu: stop a running Zacks fill operation."""
         if self._zacks_worker and self._zacks_worker.isRunning():
             self._zacks_worker.request_stop()
+            # Paused for cookies: nobody needs them now (9.5.0).
+            if (self._zacks_worker_awaiting_resume is not None
+                    and self._cookie_wait_worker is not None):
+                self._cookie_wait_worker.request_stop()
             self.log_panel.write_line("Zacks fill stop requested.")
         else:
             self.log_panel.write_line("No Zacks fill running.")
@@ -4756,12 +4760,10 @@ class MainWindow(QMainWindow):
         """Cookie-refresh handler invoked when a Zacks fill hits N
         consecutive failures. Worker is paused waiting for our reply.
 
-        New flow (May 2026 rewrite): launch Firefox at the persistent
-        Zacks profile via the same path the menu action uses. The user
-        does the actual JS-challenge / CAPTCHA / login work and closes
-        Firefox when done — we read cookies.sqlite at that point and
-        resume the fill. No timeouts, no headless probing, no auto-
-        detection of monitor or window state.
+        Gets new cookies the way the menu action does (9.5.0:
+        `zacks_browser`): Firefox works out of sight, the cookies are tried
+        with a real request, and the window comes up only if they don't
+        work. The fill resumes by itself.
 
         Stale-signal guard: `imperva_block_detected.emit()` is a queued
         cross-thread signal, while "Stop Zacks Fill" is a same-thread
@@ -4782,27 +4784,20 @@ class MainWindow(QMainWindow):
             "block."
         )
 
-        # New imperva-block flow (May 2026): launch Firefox at the
-        # persistent profile, kick off a FirefoxCookieWaitWorker that
-        # reads cookies.sqlite when the user closes the browser, and
-        # arm `_zacks_worker_awaiting_resume` so the cookie-finished
-        # slot resumes / cancels the fill based on the scrape verdict.
-        # The user does the actual cookie-acquisition work in Firefox
-        # (CAPTCHA, login, refresh) and closes when done — we don't
-        # try to detect "challenge complete" or apply timeouts.
+        # `_zacks_worker_awaiting_resume` makes the cookie-finished slot
+        # resume / cancel this fill with the verdict.
         if (self._cookie_wait_worker is not None
                 and self._cookie_wait_worker.isRunning()):
             self.log_panel.write_line(
-                "Zacks: cookie refresh already in flight — close the "
-                "open Firefox to capture, then the fill resumes."
+                "Zacks: new cookies are already being fetched; the fill "
+                "resumes with them."
             )
             self._zacks_worker_awaiting_resume = self._zacks_worker
             return
 
         self.log_panel.write_line(
-            "── Zacks auto-pause: launching Firefox at persistent "
-            "profile. Complete any CAPTCHA / login, then CLOSE Firefox "
-            "to capture cookies and resume the fill. ──"
+            "── Zacks paused while new cookies are fetched; it resumes by "
+            "itself. ──"
         )
         self._zacks_worker_awaiting_resume = self._zacks_worker
         self._launch_cookie_browser_and_wait()
@@ -5249,27 +5244,14 @@ class MainWindow(QMainWindow):
         s.setValue("cookie_browser_monitor/h", int(h))
 
     def _resolve_current_monitor_geometry(self):
-        """Return the physical-pixel (x, y, w, h) of the monitor the
-        main window is currently on. Used only when the user clicks
-        Settings → Set Cookie Browser Monitor — never inline during a
-        scan / auto-pause."""
+        """The (x, y, w, h) of the monitor the main window is on, in real
+        pixels, from Windows itself. (Up to 9.4.1 it came from Qt, position
+        times scale factor - but Qt gives a monitor's position unscaled, so on
+        a scaled display the pin pointed beside every monitor.) Used only for
+        Settings → Set Cookie Browser Monitor."""
         try:
-            wh = self.windowHandle()
-            screen = wh.screen() if wh is not None else None
-            if screen is None:
-                center = self.frameGeometry().center()
-                screen = (
-                    QApplication.screenAt(center)
-                    or QApplication.primaryScreen()
-                )
-            if screen is None:
-                return None
-            geom = screen.geometry()
-            ratio = float(screen.devicePixelRatio() or 1.0)
-            return (
-                int(geom.x() * ratio), int(geom.y() * ratio),
-                int(geom.width() * ratio), int(geom.height() * ratio),
-            )
+            from .. import zacks_browser
+            return zacks_browser.monitor_of(int(self.winId()))
         except Exception as exc:
             log.debug("Could not resolve current monitor geometry: %s", exc)
             return None
@@ -5308,79 +5290,27 @@ class MainWindow(QMainWindow):
     # ──────────────────────────────────────────────────────────────────
 
     def _refresh_zacks_cookies_action(self):
-        """Menu: open Firefox at the persistent Zacks profile and
-        wait for the user to close it before scraping cookies. The
-        Imperva auto-pause flow funnels into the same mechanism."""
-        if (self._cookie_wait_worker is not None
-                and self._cookie_wait_worker.isRunning()):
+        """Menu: get new Zacks cookies from Firefox. The Imperva
+        auto-pause flow funnels into the same mechanism."""
+        from .. import zacks_browser
+        if ((self._cookie_wait_worker is not None
+                and self._cookie_wait_worker.isRunning())
+                or zacks_browser.capturing()):
             QMessageBox.information(
                 self, "Cookie Refresh In Progress",
-                "A Firefox cookie-refresh is already in flight. Close "
-                "the open Firefox window to capture the cookies, or "
-                "use Settings to clear the cookie-wait if Firefox "
-                "crashed silently.",
+                "New Zacks cookies are already being fetched. Firefox works "
+                "out of sight and closes by itself; if its window has come up, "
+                "answer what the page asks, or close it to give up.",
             )
             return
         self._launch_cookie_browser_and_wait()
 
     def _launch_cookie_browser_and_wait(self):
-        """Spawn Firefox at the persistent profile, then attach a
-        FirefoxCookieWaitWorker that reads cookies on close. Shared
-        by the menu action and the Imperva auto-pause path. Both
-        callers populate `_zacks_worker_awaiting_resume` if a fill
-        worker should be resumed when cookies land (auto-pause sets
-        it; manual menu action leaves it None)."""
-        from ..zacks_scraper import (
-            launch_firefox_for_zacks_cookies, get_zacks_cookies,
-            _cookie_signature, get_zacks_profile_dir,
-        )
-
-        pre_cookies = get_zacks_cookies() or ""
-        pre_sig = _cookie_signature(pre_cookies)
-
-        if self._cookie_monitor_geom is None:
-            self.log_panel.write_line(
-                "── Refresh Zacks cookies: launching Firefox (no "
-                "monitor preference set — Settings → Set Cookie "
-                "Browser Monitor pins it). ──"
-            )
-        else:
-            mg = self._cookie_monitor_geom
-            self.log_panel.write_line(
-                f"── Refresh Zacks cookies: launching Firefox on "
-                f"monitor {mg[2]}×{mg[3]} @ ({mg[0]},{mg[1]}). ──"
-            )
-        QApplication.processEvents()
-
-        def _progress(msg: str):
-            try:
-                self.log_panel.write_line(f"  {msg}")
-                QApplication.processEvents()
-            except Exception as exc:
-                log.debug("cookie-refresh progress write failed: %s", exc)
-
-        try:
-            pid = launch_firefox_for_zacks_cookies(
-                geometry=self._cookie_monitor_geom,
-                progress_log=_progress,
-            )
-        except Exception as exc:
-            self._log_error(
-                "zacks-cookies",
-                f"── Refresh Zacks cookies CRASHED at launch: {exc} ──", exc,
-            )
-            self._fallback_to_paste_dialog_or_cancel()
-            return
-
-        if pid is None:
-            self.log_panel.write_line(
-                "── Refresh Zacks cookies: Firefox failed to launch. "
-                "Install Firefox at C:\\Program Files\\Mozilla Firefox\\ "
-                "or use Data → Set Zacks Cookies... to paste manually. ──"
-            )
-            self._fallback_to_paste_dialog_or_cancel()
-            return
-
+        """Get new Zacks cookies on a worker (9.5.0: Firefox works out of sight
+        and closes itself; its window comes up, on the pinned monitor, only
+        when the cookies it was given don't work). Shared by the menu action
+        and the Imperva auto-pause path: the latter sets
+        `_zacks_worker_awaiting_resume` so its fill is resumed."""
         # Lock out the menu action while the wait is in flight so a
         # second click can't spawn an overlapping Firefox.
         if hasattr(self, "act_zacks_open_cookie_browser"):
@@ -5388,59 +5318,44 @@ class MainWindow(QMainWindow):
 
         from .workers import FirefoxCookieWaitWorker
         self._cookie_wait_worker = self._start_worker(
-            FirefoxCookieWaitWorker(
-                get_zacks_profile_dir(),
-                pre_signature=pre_sig,
-            ),
+            FirefoxCookieWaitWorker(geometry=self._cookie_monitor_geom),
             finished=self._on_cookie_wait_done,
         )
 
     @pyqtSlot(bool, int, bool, str)
     def _on_cookie_wait_done(self, success: bool, n_cookies: int,
-                              is_new: bool, pre_sig: str):
+                              is_new: bool, reason: str):
         """FirefoxCookieWaitWorker.finished slot. Resumes / cancels the
-        paused Zacks fill (if any) based on the scrape verdict."""
+        paused Zacks fill (if any) based on the verdict."""
         if hasattr(self, "act_zacks_open_cookie_browser"):
             self.act_zacks_open_cookie_browser.setEnabled(True)
         worker_to_resume = self._zacks_worker_awaiting_resume
         self._zacks_worker_awaiting_resume = None
         self._cookie_wait_worker = None
+        paused = worker_to_resume is not None and worker_to_resume.isRunning()
 
-        if success and is_new:
+        if success:
             self.log_panel.write_line(
-                f"── Cookie refresh OK — NEW session captured "
-                f"({n_cookies} cookies). ──"
+                f"── Zacks cookies refreshed ({n_cookies} cookies) and tested; "
+                f"Firefox closed. ──" if is_new else
+                "── The saved Zacks cookies work; nothing changed. ──"
             )
-            if (worker_to_resume is not None
-                    and worker_to_resume.isRunning()):
-                self.log_panel.write_line(
-                    "Zacks fill is paused — resuming with new cookies."
-                )
+            if paused:
+                self.log_panel.write_line("Resuming the Zacks fill.")
                 worker_to_resume.resume_after_block()
             return
 
-        if success and not is_new:
-            self.log_panel.write_line(
-                f"── Cookie refresh: cookies read OK but match prior "
-                f"session ({n_cookies} cookies). Your existing cookies "
-                "were still valid; nothing changed. ──"
-            )
-            # Treat same-as-before as still good for the auto-pause
-            # path — the worker's session may simply not have been
-            # using these cookies yet (e.g., they were just rotated by
-            # the user out-of-band). Resume so the worker re-tries.
-            if (worker_to_resume is not None
-                    and worker_to_resume.isRunning()):
-                worker_to_resume.resume_after_block()
+        if reason == "stopped":
+            self.log_panel.write_line("── Zacks cookie refresh stopped. ──")
+            if paused:
+                worker_to_resume.cancel_after_block()
             return
 
-        # Failure: capture didn't yield Imperva tokens.
         self.log_panel.write_line(
-            "── Cookie refresh FAILED — no Imperva tokens captured. "
-            "Try again, or fall back to Data → Set Zacks Cookies... "
-            "(manual paste). ──"
+            f"── Zacks cookie refresh FAILED: {reason}. Try again, or paste "
+            "cookies by hand (Data → Set Zacks Cookies...). ──"
         )
-        if worker_to_resume is not None and worker_to_resume.isRunning():
+        if paused:
             self._fallback_to_paste_dialog_or_cancel(worker_to_resume)
 
     def _fallback_to_paste_dialog_or_cancel(self, worker_to_resume=None):

@@ -171,6 +171,15 @@ def _isolate_main_window(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(_jp, "progress_dir",
                         lambda: (state_dir if _cfg.DATA_DIR == _import_data_dir
                                  else Path(_cfg.DATA_DIR)) / _jp.PROGRESS_DIR)
+    # 9.5.0: no test starts a browser or tries cookies on zacks.com.
+    from trade_scanner_fh import zacks_browser as _zb
+    from trade_scanner_fh import zacks_scraper as _zs
+
+    def _no_trial(cookies):
+        raise AssertionError("a test reached zacks.com; install a fake try_cookies")
+    monkeypatch.setattr(_zs, "_firefox_executable", lambda: None)
+    monkeypatch.setattr(_zb, "try_cookies", _no_trial)
+    monkeypatch.setattr(_zb, "_profile_processes", lambda profile: [])
     # 9.2.0: every finished window scan saves an in-app run file beside
     # DATA_DIR (gui/app_runs.py) - for a test that would be the package
     # folder or the shared pytest base folder. Each test gets its own.

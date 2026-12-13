@@ -98,7 +98,7 @@ a = Analysis(
         'trade_scanner_fh.sector_map', 'trade_scanner_fh.earnings_cache',
         'trade_scanner_fh.finnhub_client',
         # Zacks earnings integration modules (added in this fork)
-        'trade_scanner_fh.zacks_scraper',
+        'trade_scanner_fh.zacks_scraper', 'trade_scanner_fh.zacks_browser',
         'trade_scanner_fh.earnings_history',
         # v9.0.0: earnings_history is a package (one module per concern) and
         # the filter families are declared in the `filters` package. Both are
@@ -184,9 +184,8 @@ a = Analysis(
         # submodule chain without an explicit hint.
         'curl_cffi', 'curl_cffi.requests',
         # Cookie-refresh dependencies (May 2026 rewrite):
-        # - psutil: enumerate firefox.exe processes by cmdline so the
-        #   FirefoxCookieWaitWorker can detect when the user closes
-        #   the persistent-profile Firefox.
+        # - psutil: find the firefox.exe started on the Zacks profile by
+        #   its command line (zacks_browser watches and closes it).
         # - sqlite3: stdlib, auto-included. Reads cookies.sqlite from
         #   the persistent profile directly (Firefox does not encrypt
         #   cookies on disk; no Cryptodome / browser_cookie3 needed).
@@ -324,6 +323,8 @@ b = Analysis(
         'yfinance', 'finance_calendars', 'finance_calendars.finance_calendars',
         'keyring', 'keyring.backends', 'keyring.backends.Windows',
         'win32api', 'win32con', 'win32crypt', 'psutil',
+        # 9.5.0: new Zacks cookies from Firefox.
+        'trade_scanner_fh.zacks_browser', 'win32gui', 'win32process',
     ],
     hookspath=[],
     hooksconfig={},

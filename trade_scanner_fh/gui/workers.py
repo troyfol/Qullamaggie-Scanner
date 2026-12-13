@@ -468,6 +468,7 @@ class ZacksFillWorker(QThread):
         self.flush_every = flush_every
         self.years = years
         self.consec_error_limit = consec_error_limit
+        self._asked_at_end = False
         # Audit L1: this worker mixes two stop-flag patterns. The
         # underlying earnings_history fill API accepts `stop_flag:
         # list[bool]` — same shape SectorFillWorker / EarningsFillWorker
@@ -583,10 +584,15 @@ class ZacksFillWorker(QThread):
             # the stop AND block forever on wait()). Short-circuit instead.
             if self._stop[0]:
                 return "stop"
+            # 9.5.0: the list can also end in a shorter run of blocks. Those
+            # few are retried once, not for as long as they stay blocked.
+            if count < self.consec_error_limit:
+                if self._asked_at_end:
+                    return "stop"
+                self._asked_at_end = True
             self.log_msg.emit(
                 f"Zacks: {count} consecutive Imperva blocks detected — "
-                "auto-pause requested. Cookie-refresh dialog should appear "
-                "shortly."
+                "paused; new cookies are needed."
             )
             self._active_session = session
             self._block_resume_event.clear()
@@ -929,207 +935,38 @@ class BridgeWorker(QThread):
 
 
 # ============================================================================
-# Firefox cookie-capture worker (May 2026 rewrite)
+# Firefox cookie-capture worker
 # ============================================================================
 
 class FirefoxCookieWaitWorker(QThread):
-    """Captures Zacks cookies from the persistent Firefox profile.
+    """Gets new Zacks cookies from Firefox, off the GUI thread.
 
-    Two parallel completion paths run inside one polling loop:
-
-      1. **Mid-flight capture (default).** Each tick, we read
-         cookies.sqlite via stdlib sqlite3 (`mode=ro&immutable=1`,
-         which works while Firefox still holds the file). If the DB
-         contains BOTH `reese84` and a `visid_incap_*` cookie AND
-         their signature differs from the pre-launch signature, the
-         JS challenge has just completed — capture, persist, and
-         finish without waiting for the user to close Firefox. The
-         pre-signature check prevents insta-capture of stale cookies
-         the profile carried over from a previous run.
-
-      2. **On-close fallback.** If the user closes Firefox before
-         tokens land (or no challenge fires because cookies were
-         already valid), the legacy path applies: detect close via
-         `is_firefox_holding_profile()` (psutil cmdline match), do a
-         final read with a 0.5s grace period, then finalize.
-
-    Both paths converge in `_finalize()`, which validates the
-    Imperva-signature, persists, and emits the verdict. Pass
-    `poll_for_tokens=False` to disable the mid-flight path (used by
-    legacy tests / debugging). `request_stop()` wakes the loop early.
-    """
+    9.5.0: the work is `zacks_browser.renew_cookies`, the step a background
+    refresh uses too. Firefox works out of sight, the cookies it is given are
+    tried with one real request, and it is closed once they work; its window
+    comes up only when that hasn't happened within `QUIET_SEC`. (Before, the
+    app launched it maximised, took the first complete-looking cookies and
+    left the window for its user to close.) `request_stop()` ends the wait and
+    asks Firefox to close."""
 
     log_msg = pyqtSignal(str)
-    # finished(success: bool, n_cookies: int, is_new_session: bool, signature_pre: str)
+    # finished(success: bool, n_cookies: int, is_new_session: bool, reason: str)
     finished = pyqtSignal(bool, int, bool, str)
 
-    def __init__(
-        self,
-        profile_dir,
-        *,
-        pre_signature: str = "",
-        poll_interval_sec: float = 1.5,
-        # Defensive ceiling so a runaway worker can't hold the GUI
-        # forever. 6 hours covers any realistic CAPTCHA-and-walk-away
-        # scenario without becoming a foot-gun.
-        max_wait_sec: float = 6 * 3600.0,
-        poll_for_tokens: bool = True,
-    ):
+    def __init__(self, *, geometry=None):
         super().__init__()
-        self._profile_dir = profile_dir
-        self._pre_sig = pre_signature
-        self._poll = float(poll_interval_sec)
-        self._max_wait = float(max_wait_sec)
-        self._poll_for_tokens = bool(poll_for_tokens)
-        # Event (not a bare bool): lets request_stop() wake the poll wait
-        # IMMEDIATELY instead of after up to a full poll interval, so app
-        # close / cancel doesn't sit through a 1.5s sleep (matches the other
-        # workers' stop primitives and tightens the closeEvent wait).
+        self._geometry = geometry
         self._stop = threading.Event()
 
     def request_stop(self):
-        """Wake the wait loop early. The worker still finalizes via
-        `finished`, but with a "stopped" verdict (no cookies captured)."""
         self._stop.set()
 
     def run(self):
-        from ..zacks_scraper import (
-            is_firefox_holding_profile,
-            read_cookies_from_firefox_profile,
-            _has_complete_imperva_tokens,
-            _cookie_signature,
-        )
-
-        if self._poll_for_tokens:
-            self.log_msg.emit(
-                "Cookie capture: watching for Imperva tokens (reese84 + "
-                "visid_incap). Will auto-capture once the JS challenge "
-                "completes — or close Firefox manually to finalize early."
-            )
-        else:
-            self.log_msg.emit(
-                "Cookie capture: waiting for you to close Firefox..."
-            )
-        deadline = time.monotonic() + self._max_wait
-        last_progress = time.monotonic()
-
-        while not self._stop.is_set() and time.monotonic() < deadline:
-            # Mid-flight capture: cookies.sqlite is readable via
-            # mode=ro&immutable=1 even while Firefox still holds the
-            # file. Once both tokens are present AND the signature
-            # differs from the pre-launch signature, the JS challenge
-            # just completed — finalize immediately. The signature
-            # check is what prevents capturing stale cookies the
-            # profile already carried (e.g. from a prior session).
-            if self._poll_for_tokens:
-                try:
-                    mid = read_cookies_from_firefox_profile(self._profile_dir)
-                except Exception as exc:
-                    log.debug("mid-flight cookie read failed: %s", exc)
-                    mid = ""
-                if mid and _has_complete_imperva_tokens(mid):
-                    new_sig = _cookie_signature(mid)
-                    if new_sig and new_sig != self._pre_sig:
-                        self.log_msg.emit(
-                            "Cookie capture: Imperva tokens detected — "
-                            "capturing without waiting for Firefox close."
-                        )
-                        self._finalize(mid, captured_mid_flight=True)
-                        return
-
-            try:
-                still_open = is_firefox_holding_profile(self._profile_dir)
-            except Exception as exc:
-                # psutil hiccup — assume open and keep polling.
-                log.debug("is_firefox_holding_profile raised: %s", exc)
-                still_open = True
-
-            if not still_open:
-                break
-
-            now = time.monotonic()
-            if now - last_progress > 30.0:
-                last_progress = now
-                self.log_msg.emit(
-                    "  ...still watching. Close Firefox manually if "
-                    "the page is stuck or you want to abort."
-                )
-            # Interruptible wait — wakes instantly on request_stop().
-            self._stop.wait(self._poll)
-
-        if self._stop.is_set():
-            self.log_msg.emit("Cookie capture cancelled.")
-            self.finished.emit(False, 0, False, self._pre_sig)
-            return
-
-        if time.monotonic() >= deadline:
-            self.log_msg.emit(
-                f"Cookie capture: timed out after "
-                f"{self._max_wait/3600:.1f}h waiting for Firefox to "
-                "close. Close it manually and try again."
-            )
-            self.finished.emit(False, 0, False, self._pre_sig)
-            return
-
-        # Firefox closed. Give the OS a moment to release sqlite
-        # handles, then read.
-        time.sleep(0.5)
-        try:
-            cookie_str = read_cookies_from_firefox_profile(self._profile_dir)
-        except Exception as exc:
-            log.warning("read_cookies_from_firefox_profile failed: %s", exc)
-            cookie_str = ""
-
-        self._finalize(cookie_str, captured_mid_flight=False)
-
-    def _finalize(self, cookie_str: str, *, captured_mid_flight: bool):
-        """Validate, persist, and emit the verdict. Shared by both the
-        mid-flight capture path and the on-close path. `cookie_str` is
-        the raw cookie blob already filtered to zacks.com entries by
-        `read_cookies_from_firefox_profile`."""
-        from ..zacks_scraper import (
-            _has_imperva_signature, _cookie_signature, set_zacks_cookies,
-        )
-
-        if not cookie_str:
-            self.log_msg.emit(
-                "Cookie capture: cookies.sqlite had no zacks.com "
-                "entries. Did you visit the page?"
-            )
-            self.finished.emit(False, 0, False, self._pre_sig)
-            return
-
-        if not _has_imperva_signature(cookie_str):
-            self.log_msg.emit(
-                "Cookie capture: read cookies but Imperva tokens "
-                "(reese84 / visid_incap) are missing. The JS challenge "
-                "may not have completed — try reloading the page in "
-                "Firefox before closing."
-            )
-            self.finished.emit(False, 0, False, self._pre_sig)
-            return
-
-        if not set_zacks_cookies(cookie_str):
-            self.log_msg.emit(
-                "Cookie capture: read OK but failed to write the "
-                "cookie file under scanner_data/."
-            )
-            self.finished.emit(False, 0, False, self._pre_sig)
-            return
-
-        n = cookie_str.count(";") + 1 if cookie_str else 0
-        post_sig = _cookie_signature(cookie_str)
-        is_new = bool(post_sig) and post_sig != self._pre_sig
-        when = (
-            "while Firefox is still open"
-            if captured_mid_flight else "after Firefox closed"
-        )
-        self.log_msg.emit(
-            f"Cookie capture: saved {n} cookies "
-            f"({'NEW session' if is_new else 'same session as before'}) "
-            f"{when}."
-        )
-        self.finished.emit(True, n, is_new, self._pre_sig)
+        from .. import zacks_browser
+        res = zacks_browser.renew_cookies(
+            attended=True, geometry=self._geometry,
+            should_stop=self._stop.is_set, say=self.log_msg.emit)
+        self.finished.emit(res.ok, res.cookies, res.new, res.reason)
 
 
 class FinvizSnapshotSweepWorker(QThread):

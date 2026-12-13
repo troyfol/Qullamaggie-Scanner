@@ -21,7 +21,9 @@ is named after, using the same fill functions:
 Nobody can answer a dialog here, so where the app would ask:
 * an earnings smart refresh over ZACKS_SMART_REFRESH_BULK_THRESHOLD tickers
   is skipped and reported (`--allow-bulk` runs it);
-* a Zacks block stops Zacks only (the app would open Firefox for cookies);
+* a Zacks block gets new cookies from Firefox, out of sight, and carries on
+  (9.5.0, `zacks_browser`; before, it stopped Zacks). When that doesn't work
+  - a CAPTCHA nobody answers, no Firefox - Zacks alone stops and is reported;
 * no Zacks cookies / no Finnhub key: that source is skipped and reported;
 * a store whose schema version doesn't match this build is refused.
 
@@ -544,26 +546,37 @@ def _source_fill(run: Run, key: str, symbols: list, skip: set, *, mode: str) -> 
                      "Data > Set Zacks Cookies)")
             out["skipped"] = "no cookies"
             return out
+        from .zacks_browser import BlockHandler
         failures: dict = {}
-        blocked = {"n": 0}
 
         def failed_cb(sym, kind, detail=None):
             failures.setdefault(str(kind), []).append(sym)
-
-        def on_block(count, session):
-            blocked["n"] = count
-            return "stop"
+        on_block = BlockHandler(should_stop=run.stopped, say=run.say)
         fn = bulk_fill_zacks if mode == "bulk" else targeted_fill_zacks
-        filled, errors = fn(symbols, skip, progress_cb=run.part_progress(key), stop_flag=run.stop_flag,
-                            delay_sec=ZACKS_DELAY_SEC, consec_error_limit=ZACKS_CONSEC_ERROR_LIMIT,
+        filled, errors = fn(symbols, skip, stop_flag=run.stop_flag,
+                            progress_cb=on_block.progress(run.part_progress(key)),
+                            delay_sec=ZACKS_DELAY_SEC,
+                            consec_error_limit=ZACKS_CONSEC_ERROR_LIMIT,
                             on_block_callback=on_block, failed_cb=failed_cb)
         for t in failures.get(FAIL_NOT_FOUND, []) or []:
             run.add_skip("zacks", t, "not_found")
-        if blocked["n"]:
-            run.warn(f"Zacks blocked the run after {blocked['n']} consecutive failures and "
-                     f"stopped; open the app and refresh the Zacks cookies "
-                     f"(Data > Refresh Zacks Cookies)")
+        if on_block.renewed:
+            out["cookies_renewed"] = on_block.renewed
+        if on_block.gave_up:
+            run.warn(f"Zacks blocked the run and was stopped with {on_block.left:,} ticker(s) "
+                     f"left: {on_block.gave_up}. In the app, Data > Refresh Zacks Cookies "
+                     f"gets new ones")
             out["blocked"] = True
+            out["not_asked"] = on_block.left
+        elif errors and not filled and not (on_block.stopped or run.stopped()):
+            # 9.5.0: a source that answered nothing is not "ok". A ticker it
+            # doesn't cover is an answer.
+            why = {k: len(v) for k, v in failures.items() if k != FAIL_NOT_FOUND}
+            if why:
+                kind = max(why, key=why.get)
+                run.warn(f"Zacks answered for none of {errors:,} ticker(s) ({why[kind]:,} x "
+                         f"{kind.replace('_', ' ')})")
+                out["no_answer"] = True
         out.update(filled=filled, errors=errors)
         return out
     import importlib
@@ -657,7 +670,7 @@ def _earnings(run: Run, st: Step, *, sources: Optional[tuple] = None):
     st.summary = f"{len(candidates):,} due; " + ", ".join(parts)
     if any(r.get("error") for r in results.values()):
         st.status = "failed"
-    elif any(r.get("blocked") or r.get("skipped") for r in results.values()):
+    elif any(r.get("blocked") or r.get("skipped") or r.get("no_answer") for r in results.values()):
         st.status = "warning"
 
 
@@ -691,7 +704,7 @@ def _source(run: Run, st: Step, key: str):
     st.counts = r
     st.summary = f"{label}: {r.get('tickers', 0):,} ticker(s), {r.get('filled', 0)} filled, " \
                  f"{r.get('errors', 0)} errors"
-    if r.get("blocked") or r.get("skipped"):
+    if r.get("blocked") or r.get("skipped") or r.get("no_answer"):
         st.status = "warning"
 
 

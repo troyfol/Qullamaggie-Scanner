@@ -123,12 +123,8 @@ def test_imperva_block_slot_runs_without_error(_qapp, tmp_path,
 
     captured = {}
 
-    def fake_launch(**kwargs):
-        captured.update(kwargs)
-        return 12345
-
     class FakeWaitWorker:
-        def __init__(self, profile_dir, *, pre_signature=""):
+        def __init__(self, *, geometry=None):
             self.log_msg = MagicMock()
             self.finished = MagicMock()
         def isRunning(self):
@@ -137,9 +133,6 @@ def test_imperva_block_slot_runs_without_error(_qapp, tmp_path,
             captured["worker_started"] = True
 
     with patch(
-        "trade_scanner_fh.zacks_scraper.launch_firefox_for_zacks_cookies",
-        side_effect=fake_launch,
-    ), patch(
         "trade_scanner_fh.gui.workers.FirefoxCookieWaitWorker",
         FakeWaitWorker,
     ):

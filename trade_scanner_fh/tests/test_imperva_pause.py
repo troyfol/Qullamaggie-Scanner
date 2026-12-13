@@ -86,13 +86,13 @@ def test_callback_fires_after_consecutive_errors(tmp_parquets):
 
 
 def test_callback_does_not_fire_below_limit(tmp_parquets):
-    """4 consecutive errors with limit=5 → callback not called."""
-    fetch_seq = [None, None, None, None]
+    """4 consecutive errors with limit=5, then a success → callback not called."""
+    fetch_seq = [None, None, None, None, [_good_row()]]
     callback = MagicMock(return_value="continue")
 
     with _patched_session(fetch_seq):
         eh._fill_via_zacks(
-            ["A", "B", "C", "D"], blacklist=set(),
+            ["A", "B", "C", "D", "E"], blacklist=set(),
             consec_error_limit=5,
             on_block_callback=callback,
             delay_sec=0,
@@ -101,14 +101,34 @@ def test_callback_does_not_fire_below_limit(tmp_parquets):
     callback.assert_not_called()
 
 
+def test_a_run_still_open_at_the_end_fires(tmp_parquets):
+    """9.5.0: success, then 2 blocks and the list is over → the callback is
+    asked, and "continue" retries exactly those two."""
+    fetch_seq = [[_good_row()], None, None, [_good_row()], [_good_row()]]
+    callback = MagicMock(return_value="continue")
+
+    with _patched_session(fetch_seq) as session:
+        filled, errors = eh._fill_via_zacks(
+            ["A", "B", "C"], blacklist=set(),
+            consec_error_limit=5,
+            on_block_callback=callback,
+            delay_sec=0,
+        )
+
+    callback.assert_called_once()
+    assert callback.call_args[0][0] == 2
+    assert (filled, errors) == (3, 0)
+    assert [c.args[0] for c in session.fetch.call_args_list] == ["A", "B", "C", "B", "C"]
+
+
 def test_success_resets_consecutive_counter(tmp_parquets):
-    """fail, fail, success, fail, fail → no callback (success reset the run)."""
-    fetch_seq = [None, None, [_good_row()], None, None]
+    """fail x3, success, fail x3, success → no callback (success reset the run)."""
+    fetch_seq = [None, None, None, [_good_row()], None, None, None, [_good_row()]]
     callback = MagicMock(return_value="stop")
 
     with _patched_session(fetch_seq):
         eh._fill_via_zacks(
-            ["A", "B", "C", "D", "E"], blacklist=set(),
+            ["A", "B", "C", "D", "E", "F", "G", "H"], blacklist=set(),
             consec_error_limit=5,
             on_block_callback=callback,
             delay_sec=0,

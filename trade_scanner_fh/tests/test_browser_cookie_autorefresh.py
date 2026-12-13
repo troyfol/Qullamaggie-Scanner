@@ -6,14 +6,15 @@ Covers:
     suppress Firefox first-run dialogs
   - `read_cookies_from_firefox_profile` reads cookies.sqlite via
     stdlib sqlite3 (no browser_cookie3 dep)
-  - `is_firefox_holding_profile` matches firefox.exe processes by
-    cmdline (handles the launcher-fork pattern)
   - `launch_firefox_for_zacks_cookies` spawns Firefox with
-    -no-remote / -foreground / -profile / URL
+    -no-remote / -profile / URL
   - The Imperva-fill bulk-threshold guard in main_window
   - The MainWindow cookie-browser monitor preference (set / clear)
   - The MainWindow.act_zacks_open_cookie_browser launches the new
     flow with the saved geometry
+
+What happens once Firefox runs (9.5.0: out of sight, the cookies tried, closed by
+itself) is in test_v95_zacks_cookies.py.
 """
 from __future__ import annotations
 
@@ -266,93 +267,20 @@ def test_read_cookies_strips_quote_wrapping(tmp_data_dir):
 
 
 # ──────────────────────────────────────────────────────────────────────
-# is_firefox_holding_profile (psutil cmdline match)
-# ──────────────────────────────────────────────────────────────────────
-
-def test_is_firefox_holding_profile_matches_by_cmdline(tmp_data_dir):
-    """The cmdline matcher must catch a firefox.exe whose -profile arg
-    points at our dir, regardless of process tree topology."""
-    profile = tmp_data_dir / "firefox_zacks_profile"
-    profile.mkdir(parents=True, exist_ok=True)
-    target = str(profile.resolve()).lower()
-
-    fake_proc = MagicMock()
-    fake_proc.info = {
-        "name": "firefox.exe",
-        "cmdline": ["firefox.exe", "-no-remote", "-profile", target,
-                    "https://www.zacks.com/"],
-    }
-    other_proc = MagicMock()
-    other_proc.info = {
-        "name": "firefox.exe",
-        "cmdline": ["firefox.exe", "-profile", "C:\\Other\\Profile"],
-    }
-    chrome_proc = MagicMock()
-    chrome_proc.info = {
-        "name": "chrome.exe",
-        "cmdline": ["chrome.exe", "--user-data-dir", target],
-    }
-
-    with patch("psutil.process_iter",
-               return_value=[fake_proc, other_proc, chrome_proc]):
-        assert zs.is_firefox_holding_profile(profile) is True
-
-
-def test_is_firefox_holding_profile_false_when_none_match(tmp_data_dir):
-    profile = tmp_data_dir / "firefox_zacks_profile"
-    profile.mkdir(parents=True, exist_ok=True)
-    other_proc = MagicMock()
-    other_proc.info = {"name": "firefox.exe",
-                       "cmdline": ["firefox.exe", "-profile", "C:\\Other"]}
-    with patch("psutil.process_iter", return_value=[other_proc]):
-        assert zs.is_firefox_holding_profile(profile) is False
-
-
-def test_is_firefox_holding_profile_false_when_psutil_missing(
-    tmp_data_dir, monkeypatch,
-):
-    """Caller treats False from psutil-import-failure as 'assume
-    closed' — sqlite read tolerates a still-open Firefox via
-    immutable=1 anyway."""
-    import sys
-    monkeypatch.setitem(sys.modules, "psutil", None)
-    with patch("builtins.__import__", side_effect=ImportError):
-        assert zs.is_firefox_holding_profile(tmp_data_dir) is False
-
-
-def test_is_firefox_holding_profile_handles_psutil_errors(tmp_data_dir):
-    """A NoSuchProcess / AccessDenied during enumeration must not
-    crash the check — those processes are simply skipped."""
-    import psutil
-    profile = tmp_data_dir / "firefox_zacks_profile"
-    profile.mkdir(parents=True, exist_ok=True)
-
-    bad_proc = MagicMock()
-    bad_proc.info = {"name": "firefox.exe", "cmdline": []}
-    type(bad_proc).info = property(
-        lambda self: (_ for _ in ()).throw(psutil.AccessDenied()),
-    )
-
-    with patch("psutil.process_iter", return_value=[bad_proc]):
-        # Should return False (no matches), NOT raise.
-        assert zs.is_firefox_holding_profile(profile) is False
-
-
-# ──────────────────────────────────────────────────────────────────────
 # launch_firefox_for_zacks_cookies (subprocess + flags)
 # ──────────────────────────────────────────────────────────────────────
 
 def test_launch_returns_none_when_firefox_not_installed(
-    tmp_data_dir, monkeypatch,
+    tmp_data_dir, monkeypatch, caplog,
 ):
     monkeypatch.setattr(zs, "_firefox_executable", lambda: None)
-    msgs = []
-    pid = zs.launch_firefox_for_zacks_cookies(progress_log=msgs.append)
+    with caplog.at_level("WARNING", logger="scanner.zacks"):
+        pid = zs.launch_firefox_for_zacks_cookies()
     assert pid is None
-    assert any("Firefox not found" in m for m in msgs)
+    assert "Firefox not found" in caplog.text
 
 
-def test_launch_passes_no_remote_foreground_profile_url(
+def test_launch_passes_no_remote_profile_url(
     tmp_data_dir, monkeypatch,
 ):
     captured = {}
@@ -368,15 +296,13 @@ def test_launch_passes_no_remote_foreground_profile_url(
         lambda: Path(r"C:\fake\firefox.exe"),
     )
     monkeypatch.setattr("subprocess.Popen", fake_popen)
-    monkeypatch.setattr(zs, "_all_mozilla_hwnds", lambda: set())
-    monkeypatch.setattr(zs, "_wait_for_new_mozilla_window",
-                        lambda *a, **kw: [])
 
     pid = zs.launch_firefox_for_zacks_cookies()
     assert pid == 12345
     args = captured["args"]
     assert "-no-remote" in args
-    assert "-foreground" in args
+    # 9.5.0: it works out of sight; it must not ask for the foreground.
+    assert "-foreground" not in args
     # Profile arg points at the persistent dir under DATA_DIR
     profile_idx = args.index("-profile")
     assert args[profile_idx + 1].endswith("firefox_zacks_profile")
@@ -401,9 +327,6 @@ def test_launch_uses_custom_url_when_supplied(tmp_data_dir, monkeypatch):
     monkeypatch.setattr(zs, "_firefox_executable",
                         lambda: Path(r"C:\fake\firefox.exe"))
     monkeypatch.setattr("subprocess.Popen", fake_popen)
-    monkeypatch.setattr(zs, "_all_mozilla_hwnds", lambda: set())
-    monkeypatch.setattr(zs, "_wait_for_new_mozilla_window",
-                        lambda *a, **kw: [])
 
     zs.launch_firefox_for_zacks_cookies(url="https://example.com/probe")
     assert captured["args"][-1] == "https://example.com/probe"
@@ -425,68 +348,9 @@ def test_launch_seeds_user_js_before_popen(tmp_data_dir, monkeypatch):
     monkeypatch.setattr(zs, "_firefox_executable",
                         lambda: Path(r"C:\fake\firefox.exe"))
     monkeypatch.setattr("subprocess.Popen", fake_popen)
-    monkeypatch.setattr(zs, "_all_mozilla_hwnds", lambda: set())
-    monkeypatch.setattr(zs, "_wait_for_new_mozilla_window",
-                        lambda *a, **kw: [])
 
     zs.launch_firefox_for_zacks_cookies()
     assert captured["user_js_present_at_spawn"] is True
-
-
-def test_launch_applies_geometry_when_supplied(tmp_data_dir, monkeypatch):
-    """Geometry triggers the snapshot-before-spawn + window-move flow."""
-    captured = {}
-
-    def fake_popen(args, **kwargs):
-        m = MagicMock()
-        m.pid = 1
-        return m
-
-    def fake_move(hwnds, *, geometry):
-        captured["hwnds"] = list(hwnds)
-        captured["geometry"] = geometry
-        return len(hwnds)
-
-    monkeypatch.setattr(zs, "_firefox_executable",
-                        lambda: Path(r"C:\fake\firefox.exe"))
-    monkeypatch.setattr("subprocess.Popen", fake_popen)
-    monkeypatch.setattr(zs, "_all_mozilla_hwnds", lambda: set())
-    monkeypatch.setattr(zs, "_wait_for_new_mozilla_window",
-                        lambda *a, **kw: [42])
-    monkeypatch.setattr(zs, "_move_and_maximize_windows", fake_move)
-
-    geom = (1920, 0, 2560, 1440)
-    zs.launch_firefox_for_zacks_cookies(geometry=geom)
-    assert captured["hwnds"] == [42]
-    assert captured["geometry"] == geom
-
-
-def test_launch_no_geometry_skips_window_move(tmp_data_dir, monkeypatch):
-    """Without a saved monitor preference, we skip window enumeration
-    entirely (no SetWindowPos calls)."""
-    enum_called = []
-
-    def fake_popen(args, **kwargs):
-        m = MagicMock()
-        m.pid = 1
-        return m
-
-    monkeypatch.setattr(zs, "_firefox_executable",
-                        lambda: Path(r"C:\fake\firefox.exe"))
-    monkeypatch.setattr("subprocess.Popen", fake_popen)
-    monkeypatch.setattr(
-        zs, "_all_mozilla_hwnds",
-        lambda: enum_called.append("yes") or set(),
-    )
-    monkeypatch.setattr(zs, "_wait_for_new_mozilla_window",
-                        lambda *a, **kw: pytest.fail(
-                            "wait_for_new_mozilla_window must not run "
-                            "without geometry",
-                        ))
-    zs.launch_firefox_for_zacks_cookies()
-    # enum is allowed to be called once for the snapshot, but with
-    # no geometry we skip the window-wait that would inevitably
-    # follow. Assert via the fake-fail above.
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -574,27 +438,17 @@ def test_refresh_action_launches_firefox_with_saved_geometry(
 
     captured = {}
 
-    def fake_launch(**kwargs):
-        captured.update(kwargs)
-        return 1234
-
-    captured_worker = {}
-
     class FakeWorker:
-        def __init__(self, profile_dir, *, pre_signature=""):
-            captured_worker["profile_dir"] = profile_dir
-            captured_worker["pre_sig"] = pre_signature
+        def __init__(self, *, geometry=None):
+            captured["geometry"] = geometry
             self.log_msg = MagicMock()
             self.finished = MagicMock()
         def isRunning(self):
             return False
         def start(self):
-            captured_worker["started"] = True
+            captured["started"] = True
 
     with patch(
-        "trade_scanner_fh.zacks_scraper.launch_firefox_for_zacks_cookies",
-        side_effect=fake_launch,
-    ), patch(
         "trade_scanner_fh.gui.workers.FirefoxCookieWaitWorker",
         FakeWorker,
     ):
@@ -604,9 +458,7 @@ def test_refresh_action_launches_firefox_with_saved_geometry(
         )
         bound()
 
-    assert captured.get("geometry") == (50, 60, 1280, 720)
-    assert callable(captured.get("progress_log"))
-    assert captured_worker.get("started") is True
+    assert captured == {"geometry": (50, 60, 1280, 720), "started": True}
     parent.act_zacks_open_cookie_browser.setEnabled.assert_called_with(False)
 
 
@@ -725,209 +577,3 @@ def test_under_threshold_skips_prompt_and_starts_directly(
         parent._kick_off_smart_refresh()
     assert len(launches) == 1
     assert launches[0][0] == small
-
-
-# ──────────────────────────────────────────────────────────────────────
-# FirefoxCookieWaitWorker — mid-flight capture (Recommendation A)
-# ──────────────────────────────────────────────────────────────────────
-#
-# These tests drive the worker's run() method synchronously. Because
-# QThread.run() is just a regular method when called directly (no
-# event loop, no second OS thread), signal emissions still fire and
-# can be observed via signal.connect(...) — but they're delivered
-# in-line on the calling thread, so we can collect them in a list
-# without any event-loop pumping.
-
-def test_cookie_wait_worker_captures_mid_flight_when_tokens_land(
-    tmp_data_dir, monkeypatch,
-):
-    """When BOTH reese84 and visid_incap appear in cookies.sqlite while
-    Firefox is still running AND the signature differs from
-    pre-launch, the worker captures and exits without waiting for the
-    user to close Firefox."""
-    from trade_scanner_fh.gui.workers import FirefoxCookieWaitWorker
-
-    profile = tmp_data_dir / "firefox_zacks_profile"
-    future = int(time.time()) + 3600
-    _make_cookies_sqlite(profile, [
-        ("reese84", "fresh-token-abc", ".zacks.com", future),
-        ("visid_incap_2944342", "xyz", ".zacks.com", future),
-    ])
-
-    # Firefox stays "open" for the duration of the test — close
-    # detection must NOT be the path that fires.
-    monkeypatch.setattr(zs, "is_firefox_holding_profile", lambda _: True)
-
-    worker = FirefoxCookieWaitWorker(
-        profile, pre_signature="reese84=stale-old-value", poll_interval_sec=0.01,
-    )
-    captured = []
-    worker.finished.connect(lambda *args: captured.append(args))
-    worker.run()
-
-    assert len(captured) == 1, (
-        f"expected exactly one finished emission, got {captured}"
-    )
-    success, n, is_new, _pre = captured[0]
-    assert success is True
-    assert is_new is True
-    assert n > 0
-    # Cookies should have been persisted via set_zacks_cookies → file.
-    saved = zs.get_zacks_cookies()
-    assert "reese84=fresh-token-abc" in saved
-
-
-def test_cookie_wait_worker_does_not_capture_stale_cookies_pre_existing(
-    tmp_data_dir, monkeypatch,
-):
-    """If cookies.sqlite already has both Imperva tokens but the
-    signature MATCHES the pre-launch signature (i.e. the profile
-    carried over the same session it had before), the mid-flight path
-    must NOT capture — that would short-circuit a real refresh. The
-    worker keeps polling until either a real session rotation happens
-    or the user closes Firefox."""
-    from trade_scanner_fh.gui.workers import FirefoxCookieWaitWorker
-    import threading as _threading
-
-    profile = tmp_data_dir / "firefox_zacks_profile"
-    future = int(time.time()) + 3600
-    _make_cookies_sqlite(profile, [
-        ("reese84", "stale-token", ".zacks.com", future),
-        ("visid_incap_1", "stale-incap", ".zacks.com", future),
-    ])
-
-    # Pre-signature MATCHES what's on disk → no rotation detected.
-    pre_sig = zs._cookie_signature(zs.read_cookies_from_firefox_profile(profile))
-    assert pre_sig  # sanity
-
-    # Firefox stays "open" → only path that exits the loop is the
-    # request_stop we trigger from a side thread.
-    monkeypatch.setattr(zs, "is_firefox_holding_profile", lambda _: True)
-
-    worker = FirefoxCookieWaitWorker(
-        profile, pre_signature=pre_sig, poll_interval_sec=0.01,
-    )
-    captured = []
-    worker.finished.connect(lambda *args: captured.append(args))
-
-    def _stop_after_settle():
-        # Give the worker enough ticks to see the stale cookies
-        # multiple times — confirms it's NOT capturing them.
-        time.sleep(0.15)
-        worker.request_stop()
-
-    _threading.Thread(target=_stop_after_settle, daemon=True).start()
-    worker.run()
-
-    assert len(captured) == 1
-    success, _n, _is_new, _pre = captured[0]
-    # request_stop fired before any rotation → cancelled, NOT success.
-    assert success is False
-
-
-def test_cookie_wait_worker_waits_when_only_visid_incap_present(
-    tmp_data_dir, monkeypatch,
-):
-    """visid_incap alone (challenge in progress) is NOT enough to
-    trigger mid-flight capture — the worker must keep polling. We
-    verify by tripping request_stop and asserting the verdict is
-    cancellation, not success."""
-    from trade_scanner_fh.gui.workers import FirefoxCookieWaitWorker
-    import threading as _threading
-
-    profile = tmp_data_dir / "firefox_zacks_profile"
-    future = int(time.time()) + 3600
-    _make_cookies_sqlite(profile, [
-        ("visid_incap_99", "in-flight", ".zacks.com", future),
-    ])
-
-    monkeypatch.setattr(zs, "is_firefox_holding_profile", lambda _: True)
-
-    worker = FirefoxCookieWaitWorker(
-        profile, pre_signature="", poll_interval_sec=0.01,
-    )
-    captured = []
-    worker.finished.connect(lambda *args: captured.append(args))
-
-    def _stop_soon():
-        time.sleep(0.1)
-        worker.request_stop()
-
-    _threading.Thread(target=_stop_soon, daemon=True).start()
-    worker.run()
-
-    assert len(captured) == 1
-    success, _n, _is_new, _pre = captured[0]
-    assert success is False  # cancelled before tokens completed
-
-
-def test_cookie_wait_worker_falls_through_to_close_path(
-    tmp_data_dir, monkeypatch,
-):
-    """Legacy on-close path: when poll_for_tokens=False, the worker
-    reverts to waiting for Firefox to close before reading. The
-    on-close path must still work for users who want the old
-    "close-to-finalize" behavior or for debugging."""
-    from trade_scanner_fh.gui.workers import FirefoxCookieWaitWorker
-
-    profile = tmp_data_dir / "firefox_zacks_profile"
-    future = int(time.time()) + 3600
-    _make_cookies_sqlite(profile, [
-        ("reese84", "after-close", ".zacks.com", future),
-        ("visid_incap_1", "xyz", ".zacks.com", future),
-    ])
-
-    # Firefox transitions open → closed on the second poll iteration.
-    state = {"polls": 0}
-    def fake_holding(_):
-        state["polls"] += 1
-        return state["polls"] < 2
-    monkeypatch.setattr(zs, "is_firefox_holding_profile", fake_holding)
-
-    worker = FirefoxCookieWaitWorker(
-        profile, pre_signature="", poll_interval_sec=0.01,
-        poll_for_tokens=False,
-    )
-    captured = []
-    worker.finished.connect(lambda *args: captured.append(args))
-    worker.run()
-
-    assert len(captured) == 1
-    success, n, is_new, _pre = captured[0]
-    assert success is True
-    assert is_new is True
-    assert n > 0
-
-
-def test_cookie_wait_worker_close_without_tokens_fails(
-    tmp_data_dir, monkeypatch,
-):
-    """If Firefox closes without any Imperva tokens being captured
-    (e.g. user backed out before the JS challenge), the worker emits
-    a failure verdict so the GUI can fall back to manual paste."""
-    from trade_scanner_fh.gui.workers import FirefoxCookieWaitWorker
-
-    profile = tmp_data_dir / "firefox_zacks_profile"
-    future = int(time.time()) + 3600
-    # Only stale analytics cookies — no Imperva tokens.
-    _make_cookies_sqlite(profile, [
-        ("cookie_disclosure", "Y", ".zacks.com", future),
-        ("nr_data", "junk", ".zacks.com", future),
-    ])
-
-    state = {"polls": 0}
-    def fake_holding(_):
-        state["polls"] += 1
-        return state["polls"] < 2  # closed on second poll
-    monkeypatch.setattr(zs, "is_firefox_holding_profile", fake_holding)
-
-    worker = FirefoxCookieWaitWorker(
-        profile, pre_signature="", poll_interval_sec=0.01,
-    )
-    captured = []
-    worker.finished.connect(lambda *args: captured.append(args))
-    worker.run()
-
-    assert len(captured) == 1
-    success, _n, _is_new, _pre = captured[0]
-    assert success is False
