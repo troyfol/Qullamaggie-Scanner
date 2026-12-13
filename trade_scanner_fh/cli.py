@@ -5,7 +5,7 @@
     Trade_Scanner_CLI validate --spec FILE
     Trade_Scanner_CLI describe [--out FILE]
     Trade_Scanner_CLI backtest --config FILE [--out DIR] [--quiet] [--toast] [--label TEXT]
-    Trade_Scanner_CLI schedule add|list|remove|enable|disable|run|runs|sync ...  (9.1.0)
+    Trade_Scanner_CLI schedule add|list|remove|enable|disable|run|runs|progress|sync ...  (9.1.0)
     Trade_Scanner_CLI refresh daily|universe|ohlcv|...|stop|status [options]  (9.4.0)
 
 9.4.0: `refresh` runs the app's data refreshes without its window (refresh.py)
@@ -27,7 +27,12 @@ same ``scanner_data/``.
 stdout carries JSON only (the run report, the validation result, or the
 registry); progress and log lines go to stderr. Read-only: see `runspec`.
 Exit codes: 0 success, 1 unexpected error, 2 invalid spec, 3 writes refused
-(pass --allow-writes), 4 the store cannot serve the run. No Qt is imported.
+(pass --allow-writes), 4 the store cannot serve the run, 5 stopped from the
+progress window (a background job, 9.5.0). No Qt is imported.
+
+9.5.0: a command run as a background job also reports to its progress file
+(job_progress.py) and can be stopped through it; `schedule progress` prints
+what is running, `--window` opens the progress window.
 """
 from __future__ import annotations
 
@@ -39,7 +44,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import __version__
+from . import __version__, job_progress
 
 PROG = "Trade_Scanner_CLI"
 
@@ -83,16 +88,57 @@ class _Progress:
     def __init__(self, quiet: bool):
         self.quiet = quiet
         self.last = {}
+        self.tracker = job_progress.current()    # 9.5.0: a background job's file
+        self.period = None
+
+    def plan(self, labels) -> None:
+        if self.tracker:
+            self.period = None
+            self.tracker.plan([f"Scan {lbl}" for lbl in labels])
 
     def __call__(self, done: int, total: int, text: str) -> None:
+        label = text.rsplit("  ", 1)[0]
+        if self.tracker and total > 0:
+            if label != self.period:
+                self.period = label
+                self.tracker.begin(f"Scan {label}")
+            self.tracker.count(done, total)
         if self.quiet or total <= 0:
             return
-        label = text.rsplit("  ", 1)[0]
         step = int(done * 10 / total)
         if self.last.get(label) == step and done != total:
             return
         self.last[label] = step
         _err(f"  {label}: {done:,} / {total:,}")
+
+
+class _BacktestProgress:
+    """A backtest's stages and scan count, for a background job's progress file
+    (9.5.0). On a terminal the backtest's own lines already say it."""
+
+    def __init__(self, tracker):
+        self.plan, self.begin, self._count = tracker.plan, tracker.begin, tracker.count
+
+    def __call__(self, done: int, total: int, text: str) -> None:
+        self._count(done, total, text)
+
+
+def _say(quiet: bool):
+    """The engine's lines: to stderr (unless --quiet) and to the progress file
+    of the background job this process runs, if any."""
+    tracker = job_progress.current()
+
+    def say(line):
+        if not quiet:
+            _err(line)
+        if tracker:
+            tracker.line(line)
+    return say
+
+
+def _should_stop():
+    tracker = job_progress.current()
+    return tracker.stop_requested if tracker else None
 
 
 def _failure(code: int, kind: str, errors) -> int:
@@ -123,10 +169,10 @@ def cmd_scan(args) -> int:
         if spec_path is None:
             spec = _preset_spec(args.preset)
             out_path = Path(args.out) if args.out else _preset_out(args.preset)
-            say = (lambda _l: None) if args.quiet else _err
             out = runspec.run_spec(spec, allow_writes=args.allow_writes,
                                    out_path=out_path, progress=_Progress(args.quiet),
-                                   say=say, styled=args.styled)
+                                   say=_say(args.quiet), styled=args.styled,
+                                   should_stop=_should_stop())
             return _scan_done(args, out)
         spec = runspec.read_spec_file(spec_path)
         out_path = Path(args.out) if args.out else None
@@ -137,15 +183,16 @@ def cmd_scan(args) -> int:
                 out_path = p if p.is_absolute() else spec_path.parent / p
             else:
                 out_path = spec_path.with_name(spec_path.stem + "_results.csv")
-        say = (lambda _l: None) if args.quiet else _err
         out = runspec.run_spec(spec, allow_writes=args.allow_writes,
                                out_path=out_path, spec_path=spec_path,
-                               progress=_Progress(args.quiet), say=say,
-                               styled=args.styled)
+                               progress=_Progress(args.quiet), say=_say(args.quiet),
+                               styled=args.styled, should_stop=_should_stop())
     except runspec.SpecError as exc:
         return _failure(runspec.EXIT_INVALID, "invalid spec", exc.errors)
     except runspec.WritesRefused as exc:
         return _failure(runspec.EXIT_REFUSED, "writes refused", [str(exc)])
+    except runspec.Stopped as exc:
+        return _failure(runspec.EXIT_STOPPED, "stopped", [str(exc)])
     except runspec.StoreError as exc:
         return _failure(runspec.EXIT_STORE, "store", [str(exc)])
     except Exception as exc:                      # noqa: BLE001
@@ -220,12 +267,15 @@ def cmd_backtest(args) -> int:
     """v9.0.0 (Phase 9): run a backtest config; writes only its output folder."""
     from . import backtest, runspec
     cfg_path = Path(args.config)
-    say = (lambda _l: None) if args.quiet else _err
+    tracker = job_progress.current()
     try:
         res = backtest.run_backtest(cfg_path, out_dir=Path(args.out) if args.out else None,
-                                    say=say)
+                                    say=_say(args.quiet), should_stop=_should_stop(),
+                                    progress=_BacktestProgress(tracker) if tracker else None)
     except backtest.ConfigError as exc:
         return _failure(runspec.EXIT_INVALID, "invalid backtest config", exc.errors)
+    except backtest.Stopped as exc:
+        return _failure(runspec.EXIT_STOPPED, "stopped", [str(exc)])
     except runspec.StoreError as exc:
         return _failure(runspec.EXIT_STORE, "store", [str(exc)])
     except Exception as exc:                      # noqa: BLE001
@@ -251,6 +301,8 @@ def _job_line(row: dict) -> str:
     when = (last.get("started") or "").replace("T", " ")
     tail = f"last {when}: {last.get('summary')}" if last else "not run yet"
     state = "on" if row["enabled"] else "off"
+    if row.get("running"):
+        tail = f"RUNNING NOW: {row['running']}; {tail}"
     if row.get("registered") is False:
         state += ", task missing (run: schedule sync)"
     return (f"  {row['name']}  [{row['time']} {row['days']}, {state}]\n"
@@ -326,6 +378,16 @@ def cmd_schedule(args) -> int:
                     _err(f"  {r.get('started')}  exit {r.get('exit_code')}  "
                          f"{r.get('summary')}")
             _emit({"ok": True, "exit_code": 0, "runs": recs})
+        elif act == "progress":
+            live = job_progress.running()
+            if not args.quiet:
+                for e in live:
+                    _err(f"{e['job']}: {job_progress.describe(e)}")
+                if not live:
+                    _err("no background job is running on this data folder")
+            if args.window:
+                jobs.launch_progress_window(show=True)
+            _emit({"ok": True, "exit_code": 0, "running": live})
         elif act == "sync":
             res = jobs.sync()
             _err(f"registered {len(res['registered'])} job(s); removed "
@@ -486,7 +548,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Trade Scanner FH without the window: run a scan from a "
                     "JSON run spec. Read-only unless --allow-writes.",
         epilog="Exit codes: 0 ok, 1 error, 2 invalid spec, 3 writes refused, "
-               "4 store cannot serve the run. See docs/run_spec.md.")
+               "4 store cannot serve the run, 5 stopped. See docs/run_spec.md.")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
     s = sub.add_parser("scan", help="run a spec (or a saved preset) and write its "
@@ -613,6 +675,10 @@ def build_parser() -> argparse.ArgumentParser:
     rr.add_argument("name")
     rr.add_argument("--last", type=int, default=10)
     rr.add_argument("--quiet", action="store_true", help="JSON only")
+    pg = ss.add_parser("progress", help="what every running background job is doing (9.5.0)")
+    pg.add_argument("--window", action="store_true",
+                    help="open the progress window (a tray icon while jobs run)")
+    pg.add_argument("--quiet", action="store_true", help="JSON only")
     ss.add_parser("sync", help="re-register every job (e.g. after moving the app "
                                "folder) and remove tasks no job owns")
     sc.set_defaults(func=cmd_schedule)

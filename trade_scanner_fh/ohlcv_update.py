@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Callable, Optional
@@ -61,6 +62,9 @@ def format_session_check(ev) -> str:
         return head + tail + " → RESOLVED, no longer watched."
     return (head + tail + " → still suspect. Data > Deep OHLCV Refresh "
             "re-requests every ticker once the session has settled.")
+
+
+PROGRESS_EVERY_SEC = 1.0         # how often the count is reported (9.5.0)
 
 
 class OhlcvUpdater:
@@ -260,6 +264,7 @@ class OhlcvUpdater:
         updated = 0
         errors = 0
         completed = 0
+        counted_at = time.monotonic()
         max_retries = self.max_retries
         backoff_threshold = self.backoff_threshold
         backoff_wait_base = self.backoff_wait
@@ -277,7 +282,7 @@ class OhlcvUpdater:
             """Invoked from the as_completed loop for each finished ticker.
             Runs in the UpdateWorker thread (not a pool worker), so list
             mutation and signal emission are safe."""
-            nonlocal updated, errors, completed
+            nonlocal updated, errors, completed, counted_at
             completed += 1
             self._results.append(res)
             if res.status == "ok":
@@ -288,8 +293,14 @@ class OhlcvUpdater:
                 errors += 1
                 self._failed_tickers.append(res.symbol)
 
-            if completed % 200 == 0 or completed == total:
+            # 9.5.0: the count moves every second or so (it was every 200
+            # tickers, ~100 s); the log line keeps its 200.
+            now = time.monotonic()
+            if completed % 200 == 0 or completed == total \
+                    or now - counted_at >= PROGRESS_EVERY_SEC:
+                counted_at = now
                 self._emit_progress(completed, total)
+            if completed % 200 == 0 or completed == total:
                 self._emit_log(
                     f"OHLCV update: {completed}/{total} "
                     f"({updated} ok, {errors} err)"

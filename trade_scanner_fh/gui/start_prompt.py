@@ -14,13 +14,15 @@ from __future__ import annotations
 
 import sys
 
-BACKGROUND, APP = "background", "app"
+# CLICKED (9.5.0): someone chose the background, so the progress window opens
+# on screen. BACKGROUND: nobody answered; it starts in the tray.
+BACKGROUND, CLICKED, APP = "background", "clicked", "app"
 
 
 def _text(job_name: str) -> str:
     return (f"<b>{job_name}</b> is starting: the scheduled data refresh.<br><br>"
-            "<b>Run in the background</b> - the app can't be opened until it finishes, "
-            "or until you stop it from the app's message.<br>"
+            "<b>Run in the background</b> - a small window shows how far it is. The app "
+            "can't be opened until it finishes, or until you stop it.<br>"
             "<b>Open the app</b> - the app opens instead and does the same update as "
             "it starts.")
 
@@ -45,6 +47,7 @@ def build(job_name: str, seconds: int):
     def tick():
         left[0] -= 1
         if left[0] <= 0:
+            box.setProperty("timed_out", True)
             bg.click()
         else:
             say()
@@ -53,7 +56,7 @@ def build(job_name: str, seconds: int):
 
 
 def ask(job_name: str, *, seconds: int = 60) -> str:
-    """Show the choice; BACKGROUND or APP."""
+    """Show the choice; BACKGROUND (no answer), CLICKED or APP."""
     from PyQt6.QtCore import QTimer
     from PyQt6.QtWidgets import QApplication
     qapp = QApplication.instance() or QApplication(sys.argv[:1])
@@ -66,6 +69,7 @@ def ask(job_name: str, *, seconds: int = 60) -> str:
     box.activateWindow()
     box.exec()
     timer.stop()
-    choice = APP if box.clickedButton() is app_btn else BACKGROUND
+    choice = APP if box.clickedButton() is app_btn \
+        else BACKGROUND if box.property("timed_out") else CLICKED
     del qapp
     return choice

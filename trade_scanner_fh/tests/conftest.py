@@ -163,6 +163,14 @@ def _isolate_main_window(monkeypatch, tmp_path_factory):
     def _no_launch():
         raise AssertionError("a test reached the real app launch; install a fake _LAUNCH")
     monkeypatch.setattr(_jobs, "_LAUNCH", _no_launch)
+    # 9.5.0: a job that lasts brings up the progress window (its own process):
+    # never for real in a test. And the jobs' progress files follow a test's
+    # DATA_DIR, or its own folder when it re-pointed none.
+    monkeypatch.setattr(_jobs, "_LAUNCH_VIEW", lambda show: "sealed")
+    from trade_scanner_fh import job_progress as _jp
+    monkeypatch.setattr(_jp, "progress_dir",
+                        lambda: (state_dir if _cfg.DATA_DIR == _import_data_dir
+                                 else Path(_cfg.DATA_DIR)) / _jp.PROGRESS_DIR)
     # 9.2.0: every finished window scan saves an in-app run file beside
     # DATA_DIR (gui/app_runs.py) - for a test that would be the package
     # folder or the shared pytest base folder. Each test gets its own.

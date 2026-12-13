@@ -29,6 +29,15 @@ features at a live order-entry platform.
 
 ## Highlights
 
+- **New in v9.5.0** — see the
+  [changelog](#v950--see-what-a-background-job-is-doing-2026-12):
+  - **A progress window for background jobs.** Any scheduled scan, backtest
+    or refresh that lasts more than a few seconds shows how far it is: the
+    step, the count, the time left, a Stop button. It starts as a tray icon,
+    so it never covers your screen, and closing it leaves the job running.
+  - **"Running now"** in the Background jobs tab, and `schedule progress` on
+    the command line.
+  - **A stopped scan keeps your last results** instead of writing half a scan.
 - **New in v9.4.1** — see the
   [changelog](#v941--a-scheduled-refresh-asks-before-it-starts-2026-12):
   - **A scheduled refresh asks before it starts** when the app is closed:
@@ -893,7 +902,7 @@ variable at the copy.
 | `validate --spec FILE` | Resolves the spec exactly as a scan would (defaults, then a base preset, then the spec's own keys) and checks it against the registry. Prints the resolved settings, the periods it would scan and the newest date in the price cache. Scans nothing. | Nothing |
 | `scan (--spec FILE \| --preset NAME) [--out FILE] [--allow-writes] [--quiet] [--styled] [--toast] [--label TEXT]` | Runs the scan. Results go to `--out` (or the spec's `output.path`, else `<spec>_results.csv`) as `.csv`, `.xlsx` (a sheet per period), `.parquet` or `.json`; the run report goes to stdout and beside the results as `<results>.report.json`. **9.1.0:** `--preset` runs a saved preset as it stands, with no spec file (results default to `<preset>_results.csv` in the current folder); `--toast` shows a Windows notification with the result. **9.2.0:** `--styled` also writes `<results>.tsfh.parquet`, the in-app file the Runs tab opens styled. | The results file and its report (and the in-app file with `--styled`) |
 | `backtest --config FILE [--out DIR] [--quiet] [--toast] [--label TEXT]` | Runs a backtest: point-in-time scans at past dates, then what followed. See [Backtesting](#backtesting-v900). | Its output folder and the ledger beside it |
-| `schedule add\|list\|remove\|enable\|disable\|run\|runs\|sync\|daily-refresh …` | **9.1.0.** Runs any of the commands above at set times through Windows Task Scheduler. See [Scheduled jobs and toasts](#scheduled-jobs-and-toasts-v910). **9.4.0:** `daily-refresh --at HH:MM` schedules the daily refresh. **9.4.1:** `--no-prompt` (no start window). | Its job list (`scheduled_jobs.json`) and the Task Scheduler tasks; each run's record in `job_runs/` |
+| `schedule add\|list\|remove\|enable\|disable\|run\|runs\|sync\|daily-refresh …` | **9.1.0.** Runs any of the commands above at set times through Windows Task Scheduler. See [Scheduled jobs and toasts](#scheduled-jobs-and-toasts-v910). **9.4.0:** `daily-refresh --at HH:MM` schedules the daily refresh. **9.4.1:** `--no-prompt` (no start window). **9.5.0:** `progress [--window]` says what is running (or opens the progress window). | Its job list (`scheduled_jobs.json`) and the Task Scheduler tasks; each run's record in `job_runs/` |
 | `refresh daily\|universe\|ohlcv\|…\|status\|stop` | **9.4.0.** The app's data refreshes without the window; `daily` is what the app does at launch. See [Data refreshes without the app](#data-refreshes-without-the-app-940). | The data stores (it holds the app's one-copy guard; while the app is open it hands the refresh to the app) |
 
 `--version` prints the version. Progress goes to **stderr**; the JSON result
@@ -908,6 +917,7 @@ goes to **stdout**, so a script can parse stdout and still show progress.
 | 2 | The spec (or backtest config) is invalid: the JSON lists every problem |
 | 3 | The spec asks for writes (`refresh.revisions = "passers"`) without `--allow-writes`, or (9.1.0) with it while the app, or another writing run, is open on the same data folder |
 | 4 | The store cannot serve the run: no universe, nothing cached, none of the typed tickers cached |
+| 5 | **9.5.0.** A background scan or backtest was stopped from the progress window. A scan wrote nothing; a backtest keeps the scans it finished |
 
 ### What a spec looks like
 
@@ -1034,6 +1044,7 @@ Trade_Scanner_CLI schedule run "Evening sweep"     # start it now, exactly as a 
 Trade_Scanner_CLI schedule runs "Evening sweep"    # its recent runs
 Trade_Scanner_CLI schedule disable "Evening sweep" # (enable to switch it back on)
 Trade_Scanner_CLI schedule remove "Evening sweep"  # or: schedule remove --all
+Trade_Scanner_CLI schedule progress                # what is running now (--window: the progress window)
 Trade_Scanner_CLI schedule sync                    # re-register every job (after moving the folder)
 ```
 
@@ -1057,11 +1068,13 @@ Trade_Scanner_CLI schedule sync                    # re-register every job (afte
   that finishes while the app is open offers to open its results.
 
 **What a run does.** The task starts `Trade_Scanner_FH.exe --run-job "<name>"`.
-That switch never opens the window or loads its libraries, so there is no
-window and no console, and it works beside an open app. (Since 9.4.1 a
-refresh job first shows a small start window when the app is closed: see
-[Data refreshes without the app](#data-refreshes-without-the-app-940).) It
-runs the command, then:
+That switch never opens the app or loads its libraries, so there is no
+console, and it works beside an open app. (Since 9.4.1 a refresh job first
+shows a small start window when the app is closed: see
+[Data refreshes without the app](#data-refreshes-without-the-app-940).) A job
+that lasts more than a few seconds brings up the
+[progress window](#watching-a-job-run-950), in the tray. It runs the command,
+then:
 
 - shows a toast with the result: `Evening sweep: 42 results, 7 new` (the
   first period's count, the others after it; "new" once there is a previous
@@ -1086,6 +1099,38 @@ silently: the job shows "task missing" until you run `schedule sync` or press
 Refresh in the tab. **Before deleting the app's folder, run
 `schedule remove --all`**, which deletes every task and the folder; tasks left
 behind would fail at their next start.
+
+#### Watching a job run (9.5.0)
+
+A background job that lasts more than about 4 seconds starts the **progress
+window**: one window for every job running on the data folder, with a card
+for each.
+
+- **It starts as an icon in the tray**, so a job never covers what you are
+  doing. Windows may keep new icons under the **^** arrow beside the clock;
+  drag it out to keep it in view. Click it for the window, or point at it for
+  one line per job. It opens on screen by itself only when you have just
+  clicked *Run in the background*, and then without taking the keyboard.
+- **Each card shows** the step (*Step 3 of 9 - OHLCV update*), the count, about
+  how long is left in that step, the steps done and to come, and the latest
+  line of the log (**Open log** has all of it). A scan counts tickers in each
+  period, a backtest its scans. Validate and describe have no count, and are
+  normally over before the window would appear.
+- **Closing or minimising it hides it in the tray; the job carries on.** It is
+  a separate program that only reads what the jobs write, so nothing that
+  happens to it can touch a run.
+- **Stop** asks first, then the job stops at the next ticker. A refresh keeps
+  what it fetched. A scan writes no results, so the last results file stays
+  as it was. A backtest keeps the scans it finished, and the next run picks
+  up from there. The weekly sweeps are marked when they start, so after a
+  stop the rest waits for the next weekly one.
+- **When a job ends** its card shows the result for 20 seconds. With nothing
+  left running, the window closes itself; the toast comes as before.
+
+To open it again: **Show progress…** in the Background jobs tab, **Show its
+progress** in the app's "a data refresh is running" message, or
+`Trade_Scanner_CLI schedule progress --window`. The Background jobs tab also
+shows *Running now* in the Last run column, and `schedule list` says it too.
 
 **Toasts on their own.** `scan --toast` and `backtest --toast` show the same
 notification after an ordinary run; `--label` names it (default: the spec,
@@ -1187,7 +1232,9 @@ one-copy guard for its whole run:
 - **You open the app while a refresh runs.** The app says what it is doing
   ("Daily refresh - OHLCV update 8,200 of 14,776 (started 17:05)") and offers
   **Stop it and open the app**: the refresh stops at the next ticker (what it
-  fetched is kept) and the app opens.
+  fetched is kept) and the app opens. **9.5.0:** for a scheduled refresh,
+  **Show its progress** opens the [progress window](#watching-a-job-run-950)
+  instead.
 
 **When to schedule it.** The first refresh after a market close updates every
 ticker's prices, which takes about 2 hours, so pick a time when you won't
@@ -1486,6 +1533,7 @@ scheduling work instead).
 | `Trade_Scanner_CLI` exits with code 4 | The store cannot serve the run: no `universe.csv`, nothing cached, or none of a lookup's tickers cached. Check `store.data_dir` in the output. From source, `TRADE_SCANNER_FH_DATA_DIR` must point at a `scanner_data` folder. |
 | `RuntimeWarning: overflow encountered in cast` during a scan | One ticker's prices are garbage at the source (PADEF is the known one). Harmless: its Price Z is N/A and it cannot pass the price / volume gates. Add it to the blacklist to silence it. |
 | `Trade_Scanner_CLI` exits with code 3: "… is using this data folder" | A run with `--allow-writes` while the app (or another writing run) is open on the same data folder (9.1.0). Close the app and run it again, or set `refresh.revisions` to `"none"`. A scheduled job that hits this says so in its toast. |
+| A background job seems to do nothing | It shows a tray icon after about 4 seconds, possibly under the **^** arrow beside the clock (9.5.0). `Trade_Scanner_CLI schedule progress` says what is running. |
 | The app says it is already running, but no window is open | A command-line or scheduled run that writes the store (`--allow-writes`) is in progress (9.1.0). Start the app when it finishes; `Trade_Scanner_CLI schedule runs <job>` shows what ran. |
 | A scheduled job ran but no toast appeared | Focus Assist / Do Not Disturb holds notifications back. The job's record (`schedule runs <job>`, or `scanner_data\job_runs\<job>\`) has the result and `toast_shown`. A job runs only while you are logged on. |
 | A run is missing from the Runs tab | Only finished runs are saved (not stopped or failed ones), and only while `Settings → Save Every App Run` is on. Command-line runs appear when their folder is listed (a background job's folder is listed automatically; **Add folder…** for others); they open styled only with `--styled`. Press **Refresh**. |
@@ -4524,6 +4572,7 @@ never touched by a rebuild.
 | `refresh_state.json` | JSON | The app's launch and `refresh` (9.4.0) | When the OHLCV update, the Nasdaq sweep and the two weekly sweeps last ran, for THIS data folder (the app also keeps its old registry values) |
 | `refresh_status.json`, `refresh_stop.request` | JSON / text | A running `refresh` | What it is doing (the app's "already running" message, `refresh status`); a request to stop it |
 | `refresh_requests/*.json` | JSON | A refresh that found the app open | **9.4.0.** The command handed to the open app, which runs it and removes the file |
+| `job_progress/<run>.json`, `.stop` | JSON / text | A background job while it runs | **9.5.0.** Its step, count and latest line, for the progress window and the Background jobs tab; `.stop` asks that run to stop. Removed about 10 minutes after the run ends |
 | `job_runs/<job>/<time>.{json,log,out.json}` | JSON / text | Each background job run | **9.1.0.** The run's record (summary, exit code, seconds, results paths, `toast_shown`; 9.4.x: `handed_off` when a refresh went to the open app, `ran_in: "app"` for the app's own run of it, `opened_app` when you chose *Open the app*), everything it printed, and the command's JSON output. Newest 30 runs kept per job |
 | `earnings_history.parquet.pre_impossible_periods_v1`, `impossible_period_rows_removed_v1.csv`, `.impossible_periods_v1.done` | parquet / CSV / sentinel | 9.1.0's one-time launch pass | The store as it was before the rows whose quarter ends after its report date were removed, the list of those rows, and the marker. Never overwritten |
 
@@ -4628,8 +4677,8 @@ data directory.
 
 ## Testing
 
-Test suite at `trade_scanner_fh/tests/`: **3,840 tests, all passing** for
-v9.4.1 (3,543 at v9.0.0). v9.0.0 added about 960 across the filter registry (a drift guard, a
+Test suite at `trade_scanner_fh/tests/`: **3,877 tests, all passing** for
+v9.5.0 (3,543 at v9.0.0). v9.0.0 added about 960 across the filter registry (a drift guard, a
 property test that the funnel stage and the Display Only flag always agree,
 and parity fixtures generated by the real v8.2.0 code), every new family
 against hand computations, estimate revisions, the score, the run spec and the
@@ -5026,6 +5075,7 @@ sector / industry.
 | `jobs.py` (9.1.0) | Background jobs: the job list, checking a job's command, Task Scheduler through `schtasks` (one folder per data folder), the runner a task starts (`Trade_Scanner_FH.exe --run-job NAME`, branched off in `launch_scanner.py` before Qt), run records; 9.4.1: the start window's choice and starting the app (`start_choice`, `launch_app`), 72 hours for refresh tasks |
 | `runfile.py` (9.2.0) | In-app run files (`.tsfh.parquet`): every column of every period, hidden ones JSON-encoded with type tags, the report and settings in the parquet metadata |
 | `runs_index.py` (9.2.0) | What the Runs tab lists: discovery, grouping a run's files, ticker search, the default folders |
+| `job_progress.py` (9.5.0) | What a running background job is doing: its progress file, whether it is still alive (a named mutex Windows frees however the process ends), the request to stop it. Qt-free |
 | `notify.py` (9.1.0) | Windows toasts without Qt (`Shell_NotifyIconW` through ctypes, the call Qt's tray icon makes) and the toast texts for scan / backtest / failure |
 | `coloring.py` (moved in 9.3.0) | The colour rule engine (was `gui/coloring.py`, which stays as an alias of it): model, JSON, `default_rules()`, evaluation, and since 9.3.0 a spec's `color_rules` (`validate_spec_rules`, `spec_rules_payload`, `rules_schema`) and `paint_sheet` (cell colours on an openpyxl sheet, shared by the window's Excel export and the command line's XLSX). Qt-free, so the command line uses it |
 | `anchors.py` (9.3.0) | Match-colour anchoring (moved out of `gui/widgets.py`, which re-exports it): every cell's anchor date and which cells anchor on an earnings report |
@@ -5066,6 +5116,7 @@ sector / industry.
 | `gui/runs_tab.py` (9.2.0) | The Runs tab: folders, search, previews (rendered Markdown, tables, reports, text) |
 | `gui/job_watch.py` (9.2.0) | Noticing background jobs that finish while the app is open; the Open / Dismiss bar |
 | `gui/jobs_tab.py` (9.1.0) | Scans → Schedule… → Background jobs: the jobs table and the add / edit form (built on first view of the tab); 9.4.0: the refresh kinds and timing notes; 9.4.1: the *Ask at the start…* box |
+| `gui/progress_window.py` (9.5.0) | The progress window and its tray icon (`Trade_Scanner_FH.exe --job-progress`): its own process, one per data folder, reads `job_progress/` only |
 | `gui/start_prompt.py` (9.4.1) | The start window of a scheduled refresh: *Run in the background* (the default, also Esc) or *Open the app*, counting down 60 seconds to the background; loaded only by the job runner |
 | `gui/app_refresh.py` (9.4.0) | Data refreshes inside the open app: the hand-off poll, the refresh thread, the toast / record / reload when done |
 | `gui/revisions_refresh.py` | Refresh / Stop / Coverage for estimate revisions, the passer pre-pass |
@@ -5104,6 +5155,28 @@ therefore refreshes that ticker's attributes at no extra cost, independently
 of whether the sweep ever runs.
 
 ## Changelog
+
+### v9.5.0 — see what a background job is doing (2026-12)
+
+- **The progress window.** Every schedulable command reports while it runs as
+  a background job: a refresh its steps and ticker counts, a scan its periods,
+  a backtest its scans. One window shows them all, with the time left in the
+  step, Stop and Open log. It starts in the tray (on screen only when you have
+  just clicked *Run in the background*); closing it leaves the jobs running.
+  See [Watching a job run](#watching-a-job-run-950).
+- **Stop for background scans and backtests** (refreshes had `refresh stop`).
+  A stopped scan writes no results, so the last file stays; a stopped
+  backtest keeps its finished scans. Both exit with the new code **5**.
+- **"Running now"** in the Background jobs tab (Last run) with **Show
+  progress…**, in `schedule list`, and `schedule progress [--window]`. The
+  app's "a data refresh is running" message offers **Show its progress**.
+- **The price update's count moves every second** or so (it was every 200
+  tickers, about 100 seconds), in `refresh status` too. Two earnings sources
+  running at once are counted together instead of taking turns.
+- **After stopping a weekly sweep** the app's message now says the rest waits
+  for the next weekly one; it used to say the next refresh picks it up.
+- The start window of a scheduled refresh opens faster: it no longer loads
+  the whole app first.
 
 ### v9.4.1 — a scheduled refresh asks before it starts (2026-12)
 
@@ -6671,6 +6744,14 @@ These are properties the codebase depends on. Breaking any one is a regression w
     is the background too), it never shows with the app open or for a
     typed command, and the tests seal it (`jobs._ASK`, `jobs._LAUNCH`) so
     no test can show it or start the app.
+103. **Showing a job's progress can never harm the job** (9.5.0). The
+    progress window is another process and only reads; a progress file that
+    can't be written is skipped (`job_progress` never raises into the job);
+    only Stop ends a job, and it asks first. A run is *running* while it
+    holds its mutex, not because a file says so.
+104. **A stopped scan writes nothing** (9.5.0). Half a scan would replace the
+    last good results file and the baseline of `new`
+    (`runspec.Stopped`, exit code 5).
 
 ---
 

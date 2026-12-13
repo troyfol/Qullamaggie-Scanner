@@ -40,6 +40,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import traceback
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -61,6 +62,8 @@ REFRESH_EXECUTION_LIMIT = "PT72H"  # 9.4.1: a first daily refresh with both week
                                    # sweeps due can run ~21-25 hours
 PROMPT_SECONDS = 60              # 9.4.1: the start-time choice, then the background
 RUN_SWITCH = "--run-job"
+PROGRESS_SWITCH = "--job-progress"   # 9.5.0: the progress window (gui/progress_window)
+VIEW_DELAY_SEC = 4.0             # a job shorter than this never brings it up
 APP_EXE = "Trade_Scanner_FH.exe"
 CREATE_NO_WINDOW = 0x08000000
 
@@ -714,12 +717,20 @@ def recent_runs(name: str, n: int = 10) -> list:
     return out
 
 
+def running_now() -> dict:
+    """`{job name in lower case: what it is doing}` for the jobs running now
+    (9.5.0)."""
+    from . import job_progress
+    return {e["job"].lower(): job_progress.describe(e) for e in job_progress.running()}
+
+
 def status(now: Optional[datetime] = None) -> list:
     """Every job with whether its task exists, its next start and last run."""
     jobs = load_jobs()
     present = None
     with contextlib.suppress(Exception):
         present = {n.lower() for n in backend().list_folder(task_folder())}
+    live = running_now()
     rows = []
     for j in jobs:
         nxt = next_run(j, now)
@@ -729,6 +740,7 @@ def status(now: Optional[datetime] = None) -> list:
             "registered": None if present is None else j.name.lower() in present,
             "next_run": nxt.isoformat(timespec="minutes") if nxt else None,
             "last_run": last_run(j.name),
+            "running": live.get(j.name.lower()),
         })
     return rows
 
@@ -771,20 +783,24 @@ def _default_ask(job: "Job", seconds: int) -> str:
 
 
 def start_choice(job: "Job") -> str:
-    """"app" or "background" for this run of `job` (see above)."""
+    """"app", "background", or "clicked" for this run of `job` (see above).
+    "clicked" (9.5.0) = someone chose the background, so the progress window
+    may open on screen; "background" = nobody answered, or nothing asked."""
     if job.command != "refresh" or "--no-prompt" in job.argv:
         return "background"
     from . import single_instance
     if single_instance.held_elsewhere(_config().DATA_DIR):
         return "background"            # the app is open: the refresh is handed to it
     ask = _ASK if _ASK is not None else _default_ask
-    return "app" if ask(job, PROMPT_SECONDS) == "app" else "background"
+    answer = ask(job, PROMPT_SECONDS)
+    return answer if answer in ("app", "clicked") else "background"
 
 
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 _LAUNCH = None
+_LAUNCH_VIEW = None
 
 
 def launch_app() -> str:
@@ -795,14 +811,29 @@ def launch_app() -> str:
     breakaway is tried and detached is the fallback."""
     if _LAUNCH is not None:
         return _LAUNCH()
+    return _start_app_exe([], module="trade_scanner_fh")
+
+
+def launch_progress_window(*, show: bool) -> str:
+    """Start the progress window (9.5.0) as its own process, so closing it, or
+    a crash in it, can't touch a job. `show`: on screen; else in the tray. One
+    copy per data folder: a second start only asks the first to show itself."""
+    if _LAUNCH_VIEW is not None:
+        return _LAUNCH_VIEW(show)
+    return _start_app_exe([PROGRESS_SWITCH, "--show" if show else "--tray"],
+                          module="trade_scanner_fh.gui.progress_window")
+
+
+def _start_app_exe(args: list, *, module: str) -> str:
+    """Start the app exe (from source: `module`) with `args`, detached."""
     cfg = _config()
     if getattr(sys, "frozen", False):
         exe = Path(sys.executable).resolve().with_name(APP_EXE)
-        cmd, cwd, env = [str(exe)], str(exe.parent), None
+        cmd, cwd, env = [str(exe), *args], str(exe.parent), None
     else:
         py = Path(sys.executable)
         pyw = py.with_name("pythonw.exe")
-        cmd = [str(pyw if pyw.exists() else py), "-m", "trade_scanner_fh"]
+        cmd = [str(pyw if pyw.exists() else py), "-m", module, *args]
         cwd = str(Path(__file__).resolve().parent.parent)
         env = dict(os.environ, TRADE_SCANNER_FH_DATA_DIR=str(Path(cfg.DATA_DIR).resolve()))
     flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
@@ -842,6 +873,21 @@ def _opened_app_instead(job: "Job", folder: Path, stamp: str, started: datetime)
     return code
 
 
+def _view_later(*, show: bool):
+    """Bring up the progress window for a job that lasts: at once when someone
+    just chose the background, else after VIEW_DELAY_SEC, in the tray. Returns
+    the timer (cancelled when the job ends first)."""
+    def go():
+        try:
+            launch_progress_window(show=show)
+        except Exception as exc:                       # noqa: BLE001
+            log.warning("the progress window did not start: %s", exc)
+    timer = threading.Timer(0.0 if show else VIEW_DELAY_SEC, go)
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
 def run_job(name: str, *, toast: bool = True) -> int:
     """Run one job in this process: the CLI command, its record, the toast.
     Returns the command's exit code (Task Scheduler shows it as the result)."""
@@ -862,14 +908,18 @@ def run_job(name: str, *, toast: bool = True) -> int:
     folder = runs_dir(job.name)
     folder.mkdir(parents=True, exist_ok=True)
     stamp = started.strftime("%Y%m%d-%H%M%S")
-    if start_choice(job) == "app":
+    choice = start_choice(job)
+    if choice == "app":
         return _opened_app_instead(job, folder, stamp, started)
     log_path = folder / f"{stamp}.log"
     out_path = folder / f"{stamp}.out.json"
     captured = io.StringIO()
     code = 1
-    from . import cli
+    from . import cli, job_progress
     from .runspec import JOB_ENV
+    # 9.5.0: the run's progress file, and the window that reads it.
+    tracker = job_progress.start(job.name, job.argv, log_path=log_path, started=started)
+    view = _view_later(show=choice == "clicked") if tracker else None
     prior_job = os.environ.get(JOB_ENV)
     os.environ[JOB_ENV] = job.name      # names the in-app file of a --styled scan
     with open(log_path, "w", encoding="utf-8") as err:
@@ -879,13 +929,16 @@ def run_job(name: str, *, toast: bool = True) -> int:
         try:
             with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(err):
                 try:
-                    code = int(cli.main(list(job.argv)) or 0)
+                    with job_progress.tracking(tracker):
+                        code = int(cli.main(list(job.argv)) or 0)
                 except SystemExit as exc:            # argparse
                     code = exc.code if isinstance(exc.code, int) else 2
                 except Exception:                    # noqa: BLE001
                     traceback.print_exc()
                     code = 1
         finally:
+            if view is not None:
+                view.cancel()
             scanner_log = logging.getLogger("scanner")
             for h in list(scanner_log.handlers):     # cli.main pointed them at `err`
                 if getattr(h, "stream", None) is err:
@@ -905,6 +958,9 @@ def run_job(name: str, *, toast: bool = True) -> int:
     with contextlib.suppress(OSError):
         out_path.write_text(text_out, encoding="utf-8")
     summary, warning = notify.summary_for(job.command, job.name, payload, code)
+    if tracker:                           # before the toast, which holds for seconds
+        tracker.finish(ok=code == 0, summary=summary, stopped=isinstance(payload, dict) and bool(
+            payload.get("stopped") or payload.get("error") == "stopped"))
     finished = datetime.now()
     record = {"job": job.name, "argv": list(job.argv),
               "started": started.isoformat(timespec="seconds"),

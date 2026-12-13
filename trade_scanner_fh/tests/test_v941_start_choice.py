@@ -127,6 +127,8 @@ def test_the_window_counts_down_to_the_background(_qapp):
     box2, bg2, app2, _t = sp.build("X", 60)
     app2.click()
     assert box2.clickedButton() is app2 and box2.escapeButton() is bg2
+    # 9.5.0: the countdown's own click is told apart from a person's
+    assert box.property("timed_out") and not box2.property("timed_out")
 
 
 def test_the_form_has_the_choice(_qapp):

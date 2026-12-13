@@ -41,7 +41,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import app_prefs, config, refresh_state
+from . import app_prefs, config, job_progress, refresh_state
 
 log = logging.getLogger("scanner.refresh")
 
@@ -174,8 +174,11 @@ def trim_all_blocked(candidates, blocked_sets) -> tuple:
 class Run:
     def __init__(self, target: str, opts: Options, *,
                  on_line: Optional[Callable[[str], None]] = None,
-                 job: Optional[str] = None):
+                 job: Optional[str] = None, tracker=None):
         self.target = target
+        # 9.5.0: the background job this refresh runs for (its progress file),
+        # or None for a typed command / the app's own Command tab.
+        self.tracker = tracker if tracker is not None else job_progress.current()
         self.opts = opts
         self.job = job
         self.on_line = on_line
@@ -192,11 +195,14 @@ class Run:
         self._status_at = 0.0
         self._step: Optional[Step] = None
         self._lock = threading.Lock()
+        self._parts: dict = {}
 
     # -- reporting --
     def say(self, msg: str) -> None:
         self.lines.append(msg)
         log.info("%s", msg)
+        if self.tracker:
+            self.tracker.line(msg)
         if self.on_line:
             try:
                 self.on_line(msg)
@@ -219,9 +225,39 @@ class Run:
         except Exception as exc:
             log.debug("refresh status not written: %s", exc)
 
-    def progress(self, done, total) -> None:
+    def progress(self, done, total, *, detail: Optional[str] = None) -> None:
         step = self._step.title if self._step else None
         self.status(step=step, done=int(done), total=int(total))
+        if self.tracker:
+            self.tracker.count(done, total, detail)
+
+    def parts(self, totals: dict) -> None:
+        """Several sources are about to count at once: `{source: total}`."""
+        with self._lock:
+            self._parts = {k: [0, int(n)] for k, n in totals.items()}
+
+    def part_progress(self, key: str) -> Callable:
+        """The progress callback of one source (9.5.0). Two sources running at
+        once used to report through one count, which jumped between them; now
+        the count is their sum and the detail names each."""
+        def cb(done, total):
+            with self._lock:
+                if key not in self._parts:
+                    parts = {key: [int(done), int(total)]}
+                else:
+                    self._parts[key] = [int(done), int(total)]
+                    parts = {k: list(v) for k, v in self._parts.items()}
+            detail = ", ".join(f"{k} {d:,} of {n:,}" for k, (d, n) in parts.items()) \
+                if len(parts) > 1 else ""
+            self.progress(sum(d for d, _n in parts.values()),
+                          sum(n for _d, n in parts.values()), detail=detail)
+        return cb
+
+    def part_done(self, key: str) -> None:
+        """A source finished, was skipped or gave up: it counts no further."""
+        with self._lock:
+            if key in self._parts:
+                self._parts[key][0] = self._parts[key][1]
 
     # -- stopping --
     def request_stop(self) -> None:
@@ -229,9 +265,15 @@ class Run:
         self.stop_flag[0] = True
 
     def stopped(self) -> bool:
-        if not self.stop_event.is_set() and refresh_state.stop_requested():
+        if not self.stop_event.is_set() and self.stop_asked():
             self.request_stop()
         return self.stop_event.is_set()
+
+    def stop_asked(self) -> bool:
+        """`refresh stop`, the app's "Stop it and open the app", or Stop in the
+        progress window (9.5.0)."""
+        return refresh_state.stop_requested() or bool(
+            self.tracker and self.tracker.stop_requested())
 
     # -- data --
     def universe_df(self):
@@ -304,6 +346,9 @@ class Run:
             st.status, st.summary = "stopped", "not started (stop requested)"
             return None
         self._step = st
+        self._parts = {}
+        if self.tracker:
+            self.tracker.begin(title)
         self.say(f"── {title} ──")
         self.status(force=True, step=title, done=None, total=None)
         t0 = time.monotonic()
@@ -321,6 +366,8 @@ class Run:
         st.seconds = time.monotonic() - t0
         if st.summary:
             self.say(f"{title}: {st.summary}")
+        if self.tracker:
+            self.tracker.end(title, st.status, st.summary)
         self._step = None
         return out
 
@@ -507,7 +554,7 @@ def _source_fill(run: Run, key: str, symbols: list, skip: set, *, mode: str) -> 
             blocked["n"] = count
             return "stop"
         fn = bulk_fill_zacks if mode == "bulk" else targeted_fill_zacks
-        filled, errors = fn(symbols, skip, progress_cb=run.progress, stop_flag=run.stop_flag,
+        filled, errors = fn(symbols, skip, progress_cb=run.part_progress(key), stop_flag=run.stop_flag,
                             delay_sec=ZACKS_DELAY_SEC, consec_error_limit=ZACKS_CONSEC_ERROR_LIMIT,
                             on_block_callback=on_block, failed_cb=failed_cb)
         for t in failures.get(FAIL_NOT_FOUND, []) or []:
@@ -531,7 +578,7 @@ def _source_fill(run: Run, key: str, symbols: list, skip: set, *, mode: str) -> 
         run.warn(f"{src.name}: {blocks_so_far} block pause(s) - halted")
         out["blocked"] = True
         return "stop"
-    kwargs = dict(progress_cb=run.progress, stop_flag=run.stop_flag,
+    kwargs = dict(progress_cb=run.part_progress(key), stop_flag=run.stop_flag,
                   on_block_callback=block_cb, failed_cb=lambda *a, **k: None,
                   **{src.empty_kwarg: empty_cb})
     if mode == "bulk":
@@ -594,6 +641,9 @@ def _earnings(run: Run, st: Step, *, sources: Optional[tuple] = None):
         except Exception as exc:                         # noqa: BLE001
             results[key] = {"source": key, "error": f"{type(exc).__name__}: {exc}"}
             log.error("smart refresh %s failed:\n%s", key, traceback.format_exc())
+        finally:
+            run.part_done(key)
+    run.parts({k: len(candidates) for k in sources})
     threads = [threading.Thread(target=one, args=(k,), name=f"refresh-{k}", daemon=True)
                for k in sources]
     for t in threads:
@@ -740,7 +790,14 @@ def _revisions(run: Run, st: Step, *, scheduled: bool):
         st.status = "failed"
 
 
+DAILY_STEPS = ("Store passes", "Universe", "OHLCV update", "Split artifacts",
+               "Nasdaq calendar", "Yahoo dates", "Earnings smart refresh")
+SWEEP_STEPS = job_progress.WEEKLY_STEPS         # "Finviz attributes", "Estimate revisions"
+
+
 def _daily(run: Run):
+    if run.tracker:                      # what is still to come, for the window
+        run.tracker.plan(DAILY_STEPS + (SWEEP_STEPS if run.opts.sweeps else ()))
     run.step("passes", "Store passes", _passes)
     run.step("universe", "Universe", _universe)
     res = run.step("ohlcv", "OHLCV update", _ohlcv, gate=True)
@@ -797,7 +854,7 @@ def _open_log() -> Optional[logging.Handler]:
 
 def _watch_stop(run: Run, done: threading.Event) -> None:
     while not done.wait(STOP_POLL_SEC):
-        if refresh_state.stop_requested():
+        if run.stop_asked():
             run.request_stop()
             return
 

@@ -834,6 +834,32 @@ def test_a_stopped_run_resumes_to_the_same_result(store, tmp_path):
     assert _outputs(tmp_path / "part") == _outputs(tmp_path / "whole")
 
 
+def test_progress_counts_the_new_scans_and_names_the_stages(store, tmp_path):
+    """9.5.0: what a background job's progress window shows, and Stop between
+    the scans and the statistics."""
+    seen = []
+
+    class Progress:
+        plan = staticmethod(lambda titles: seen.append(("plan", list(titles))))
+        begin = staticmethod(lambda title: seen.append(("begin", title)))
+
+        def __call__(self, done, total, text):
+            seen.append((done, total))
+    full = B.run_backtest(_cfg([A], **SMALL), out_dir=tmp_path / "p", progress=Progress())
+    n = full.run["scans"]["new"]
+    assert n > 1
+    assert seen == [("plan", ["Scans", "Outcomes and statistics"]), ("begin", "Scans"),
+                    *[(i, n) for i in range(n + 1)], ("begin", "Outcomes and statistics")]
+    # Everything cached: nothing to count, straight to the statistics.
+    seen.clear()
+    B.run_backtest(_cfg([A], **SMALL), out_dir=tmp_path / "p", progress=Progress())
+    assert [s for s in seen if isinstance(s[0], int)] == []
+    (tmp_path / "p" / "signals.csv").unlink()
+    with pytest.raises(B.Stopped):                  # asked when only the statistics are left
+        B.run_backtest(_cfg([A], **SMALL), out_dir=tmp_path / "p", should_stop=lambda: True)
+    assert not (tmp_path / "p" / "signals.csv").exists()
+
+
 def test_a_crash_mid_run_resumes_to_the_same_result(store, tmp_path):
     whole = B.run_backtest(_cfg([A], **SMALL), out_dir=tmp_path / "whole")
     from trade_scanner_fh import periods

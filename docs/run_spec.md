@@ -42,7 +42,7 @@ Trade_Scanner_CLI scan (--spec FILE | --preset NAME) [--out PATH] [--allow-write
                        [--styled] [--toast] [--label TEXT]
 Trade_Scanner_CLI validate --spec FILE
 Trade_Scanner_CLI describe [--out FILE]
-Trade_Scanner_CLI schedule add|list|remove|enable|disable|run|runs|sync|daily-refresh ...
+Trade_Scanner_CLI schedule add|list|remove|enable|disable|run|runs|progress|sync|daily-refresh ...
 Trade_Scanner_CLI refresh TARGET [options] | refresh status | refresh stop        (9.4.0)
 ```
 
@@ -51,7 +51,7 @@ Trade_Scanner_CLI refresh TARGET [options] | refresh status | refresh stop      
 | `scan` | Runs the spec. Writes the results and a run report, and prints the report (JSON) to stdout. Progress goes to stderr. `--preset NAME` (9.1.0) runs a saved preset as it stands: the same as a spec that is only `{"spec_version": 1, "base": {"preset": NAME}}`, with results defaulting to `<preset>_results.csv` in the current folder. `--toast` shows a Windows notification with the result. `--styled` (9.2.0) also writes `<results>.tsfh.parquet` beside the results: every column, including the hidden ones behind the app's red-on-fail cells, match colours and Chg, so the app's Runs tab opens the run styled. |
 | `validate` | Resolves and checks the spec without scanning, and prints the periods it would scan and the resolved settings. |
 | `describe` | Prints every filter family, setting, range, default and output column as JSON. This is how a program (or an LLM) finds out what it can set. |
-| `schedule` | (9.1.0) Runs any of these commands (or `backtest`, or `refresh`) at set times through Windows Task Scheduler, with a toast and a record of each run. See the README's *Scheduled jobs and toasts*. 9.4.0: `schedule daily-refresh --at HH:MM [--days DAYS] [--name NAME] [--no-sweeps] [--allow-bulk] [--replace]` schedules the daily refresh. |
+| `schedule` | (9.1.0) Runs any of these commands (or `backtest`, or `refresh`) at set times through Windows Task Scheduler, with a toast and a record of each run. See the README's *Scheduled jobs and toasts*. 9.4.0: `schedule daily-refresh --at HH:MM [--days DAYS] [--name NAME] [--no-sweeps] [--allow-bulk] [--replace]` schedules the daily refresh. 9.5.0: `schedule progress` prints what every running job is doing (JSON on stdout: step, done, total); `--window` opens the progress window. |
 | `refresh` | (9.4.0) The app's data refreshes, with no window. **Writes the data folder.** See [Data refreshes](#data-refreshes-940) below. |
 
 The same commands can be typed in the app's **Command** tab (9.2.0); there a
@@ -117,7 +117,8 @@ the finviz attribute and estimate-revisions sweeps when they are due
 - **Scheduled runs (9.4.1):** when the app is closed, a refresh job first asks
   "Run in the background" or "Open the app" (60 seconds, then the background);
   `--no-prompt` in the job's command turns that off. A typed `refresh` never
-  asks. Refresh jobs may run up to 72 hours.
+  asks. Refresh jobs may run up to 72 hours. 9.5.0: a running job shows a
+  progress window in the tray (the README's *Watching a job run*).
 
 **Exit codes**
 
@@ -128,6 +129,7 @@ the finviz attribute and estimate-revisions sweeps when they are due
 | 2 | The spec is invalid (stdout lists every problem) |
 | 3 | Writes refused — pass `--allow-writes`, or (9.1.0) close the app that is open on the same data folder |
 | 4 | The store cannot serve the run: no universe, no cached OHLCV, no tickers left after the universe filters, or none of a lookup's tickers cached |
+| 5 | (9.5.0) A background job was stopped from the progress window: a scan wrote nothing, a backtest keeps its finished scans. Not used by a typed command |
 
 A ticker whose data cannot be read is listed in the report's `errors`; it
 does not fail the run.

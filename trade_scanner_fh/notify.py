@@ -270,6 +270,8 @@ def summary_for(command: str, label: str, payload: Optional[dict],
         warn = (exit_code != 0 or payload.get("ok") is False
                 or bool(payload.get("warnings")) or bool(payload.get("stopped")))
         return toast_text(payload), warn
+    if payload.get("error") == "stopped":          # 9.5.0: Stop in the progress window
+        return f"{label}: {(payload.get('errors') or ['stopped'])[0]}", True
     if exit_code != 0 or payload.get("ok") is False:
         if command == "scan" and payload.get("periods"):
             return (scan_summary(label, payload) + " - finished with errors", True)

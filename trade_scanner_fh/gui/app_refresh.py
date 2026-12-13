@@ -25,7 +25,7 @@ from typing import Callable, Optional
 
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal
 
-from .. import refresh, refresh_state
+from .. import job_progress, refresh, refresh_state
 
 log = logging.getLogger("scanner.gui")
 
@@ -51,7 +51,10 @@ class RefreshThread(QThread):
     def __init__(self, target: str, opts, *, job: Optional[str] = None, parent=None):
         super().__init__(parent)
         self.target, self.opts, self.job = target, opts, job
-        self._run = refresh.Run(target, opts, on_line=self.line.emit, job=job)
+        # 9.5.0: a job handed to the app shows as running too (the Jobs tab).
+        self.tracker = job_progress.start(job, ["refresh", target], ran_in="app") if job else None
+        self._run = refresh.Run(target, opts, on_line=self.line.emit, job=job,
+                                tracker=self.tracker)
 
     def request_stop(self) -> None:
         self._run.request_stop()
@@ -67,6 +70,9 @@ class RefreshThread(QThread):
             log.exception("in-app refresh crashed")
             report = {"command": "refresh", "target": self.target, "ok": False, "exit_code": 1,
                       "refused": f"{type(exc).__name__}: {exc}", "steps": [], "title": "Data refresh"}
+        if self.tracker:
+            self.tracker.finish(ok=bool(report.get("ok")), stopped=bool(report.get("stopped")),
+                                summary=refresh.toast_text(report))
         self.done.emit(report)
 
 

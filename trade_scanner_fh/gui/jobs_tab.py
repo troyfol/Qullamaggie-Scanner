@@ -17,8 +17,8 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
-from PyQt6.QtCore import QTime, QUrl, Qt
-from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtCore import QTime, QTimer, QUrl, Qt
+from PyQt6.QtGui import QColor, QDesktopServices
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
@@ -27,8 +27,11 @@ from PyQt6.QtWidgets import (
 )
 
 from .. import config, jobs
+from . import theme
 
 log = logging.getLogger("scanner.gui")
+
+RUNNING_POLL_MS = 2000           # "Running now", while the tab is on screen (9.5.0)
 
 # (key, label) of what a job can run; the key picks the form's fields.
 KINDS = (
@@ -425,6 +428,7 @@ class BackgroundJobsTab(QWidget):
         for text, slot in (("Add…", self._on_add), ("Edit…", self._on_edit),
                            ("Remove", self._on_remove), ("Run now", self._on_run),
                            ("Open last log", self._on_open_log),
+                           ("Show progress…", self._on_progress),
                            ("Refresh", self.reload)):
             b = QPushButton(text)
             b.clicked.connect(slot)
@@ -433,6 +437,55 @@ class BackgroundJobsTab(QWidget):
         lay.addLayout(row)
         self.rows: list = []
         self.reload()
+        # 9.5.0: "Running now" in the Last run column, while the tab is on screen.
+        self._live: dict = {}
+        self._timer = QTimer(self)
+        self._timer.setInterval(RUNNING_POLL_MS)
+        self._timer.timeout.connect(self._poll_running)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._poll_running()
+        self._timer.start()
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def _poll_running(self):
+        """Update the running jobs' cells; a job that just ended reloads the
+        table (its record is the new last run)."""
+        try:
+            live = jobs.running_now()
+        except Exception as exc:                  # noqa: BLE001
+            log.debug("running jobs not read: %s", exc)
+            return
+        ended = set(self._live) - set(live)
+        self._live = live
+        if ended:
+            self.reload()
+            return
+        self.table.blockSignals(True)
+        try:
+            for r, row in enumerate(self.rows):
+                if row["name"].lower() in live and self.table.item(r, 6) is not None:
+                    self._show_running(self.table.item(r, 6), live[row["name"].lower()])
+        finally:
+            self.table.blockSignals(False)
+
+    @staticmethod
+    def _show_running(item: QTableWidgetItem, what: str) -> None:
+        text = f"Running now: {what}"
+        item.setText(text)
+        item.setToolTip(text)
+        item.setForeground(QColor(theme.ACCENT_HOVER))
+
+    def _on_progress(self):
+        """The progress window, on screen (its own process; one per data folder)."""
+        if not jobs.running_now():
+            self.status.setText("No background job is running.")
+            return
+        self._call(jobs.launch_progress_window, show=True)
 
     # ── helpers ──────────────────────────────────────────────────────────
 
@@ -479,6 +532,8 @@ class BackgroundJobsTab(QWidget):
                     item = QTableWidgetItem(text)
                     item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                     item.setToolTip(text)
+                    if c == 6 and row.get("running"):
+                        self._show_running(item, row["running"])
                     self.table.setItem(r, c, item)
         finally:
             self.table.blockSignals(False)
@@ -540,7 +595,7 @@ class BackgroundJobsTab(QWidget):
             return
         if self._call(jobs.run_now, row["name"]) is not None:
             self.status.setText(f"Started '{row['name']}' through Task Scheduler: a toast "
-                                f"shows when it finishes; Refresh then shows the result.")
+                                f"shows when it finishes. Last run shows how far it is.")
 
     def _on_open_log(self):
         row = self._selected()

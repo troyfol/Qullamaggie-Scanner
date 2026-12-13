@@ -68,6 +68,7 @@ EXIT_ERROR = 1          # an unexpected error, or the scan itself crashed
 EXIT_INVALID = 2        # the spec is invalid
 EXIT_REFUSED = 3        # the spec asks for writes without allow_writes
 EXIT_STORE = 4          # the store cannot serve the run
+EXIT_STOPPED = 5        # 9.5.0: stopped from the progress window; nothing was written
 
 INFO_ROW_HOOK = "_finviz_info_row"           # finviz Info rows: display only
 
@@ -109,6 +110,10 @@ class SpecError(ValueError):
 
 class WritesRefused(PermissionError):
     """The spec would write the store and the caller did not allow it."""
+
+
+class Stopped(RuntimeError):
+    """`should_stop()` answered True (9.5.0); nothing was written."""
 
 
 class StoreError(RuntimeError):
@@ -1120,7 +1125,8 @@ def run_spec(spec, *, allow_writes: bool = False, out_path=None,
     hidden styling ones; see runfile.py). Needs an output path.
 
     Raises SpecError (invalid spec), WritesRefused (writes without
-    `allow_writes`) or StoreError (the store cannot serve the run)."""
+    `allow_writes`), StoreError (the store cannot serve the run) or Stopped
+    (9.5.0: `should_stop()` answered True; nothing is written)."""
     t0 = time.time()
     started = datetime.now().isoformat(timespec="seconds")
     say = say or (lambda _line: None)
@@ -1232,9 +1238,14 @@ def _run_resolved(spec, resolved, universe, cached_syms, cached, latest, *,
         f"{len(resolved.labeled_tfs)} timeframe(s): {tf_desc}")
     for w in resolved.warnings:
         say(f"⚠ {w}")
+    getattr(progress, "plan", lambda _titles: None)([lbl for lbl, _p in params_list])
     res = periods.run_periods(symbols, params_list, sequenced=st.sequenced,
                               omit_intra_run=omit_intra, lookup=resolved.lookup,
                               progress=progress, say=say, should_stop=should_stop)
+    # 9.5.0: a stopped run has partial periods. Writing them would replace the
+    # last good results file (and its "new" baseline) with half a scan.
+    if should_stop is not None and should_stop():
+        raise Stopped("stopped before it finished - no results were written")
     frames = {lbl: res.period_results.get(lbl, pd.DataFrame())
               for lbl in res.period_order}
     crashed = any(e.get("symbol") == "<scan>" for e in res.errors
@@ -1781,5 +1792,7 @@ def describe() -> dict:
                        str(EXIT_ERROR): "unexpected error, or the scan crashed",
                        str(EXIT_INVALID): "the spec is invalid",
                        str(EXIT_REFUSED): "writes refused (pass --allow-writes)",
-                       str(EXIT_STORE): "the store cannot serve the run"},
+                       str(EXIT_STORE): "the store cannot serve the run",
+                       str(EXIT_STOPPED): "stopped from the progress window (a "
+                                          "background job); no results written"},
     }

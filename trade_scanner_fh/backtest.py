@@ -1304,14 +1304,19 @@ def check_output_dir(out_dir: Path) -> None:
 def run_backtest(cfg, *, out_dir=None, base_dir=None, presets_folder=None,
                  say: Optional[Callable] = None,
                  should_stop: Optional[Callable] = None,
-                 write: bool = True) -> BacktestResult:
+                 write: bool = True,
+                 progress: Optional[Callable] = None) -> BacktestResult:
     """Run the backtest `cfg` (a dict, or a path to a JSON file).
 
     Raises ConfigError (invalid config), runspec.StoreError (the store
     cannot serve it) or Stopped (`should_stop()` answered True; every scan
     finished so far is cached, so the next run resumes)."""
+    # 9.5.0: `progress(done, total, text)` after each new scan; a `plan(titles)`
+    # / `begin(title)` on it, when it has them, names the stages.
     say = say or (lambda _line: None)
     stop = should_stop or (lambda: False)
+    stage = getattr(progress, "begin", None) or (lambda _title: None)
+    getattr(progress, "plan", lambda _titles: None)(["Scans", "Outcomes and statistics"])
     t_run = time.time()
     if isinstance(cfg, (str, Path)):
         base_dir = Path(cfg).parent if base_dir is None else base_dir
@@ -1369,6 +1374,9 @@ def run_backtest(cfg, *, out_dir=None, base_dir=None, presets_folder=None,
     say(f"Backtest: {len(variants)} variant(s), {len(jobs)} distinct scan(s) x "
         f"{len(dates)} date(s) ({dates[0]} .. {dates[-1]}); {total - todo:,} cached, "
         f"{todo:,} to scan")
+    stage("Scans")
+    if progress is not None and todo:
+        progress(0, todo, "")
     frames: dict = {}
     funnels: dict = {}
     done_new, t_scans, scan_secs = 0, time.time(), 0.0
@@ -1406,8 +1414,14 @@ def run_backtest(cfg, *, out_dir=None, base_dir=None, presets_folder=None,
                 eta = (time.time() - t_scans) / done_new * (todo - done_new)
                 say(f"  [{done_new}/{todo}] {v.name} {d}: {len(df):,} passer(s) "
                     f"({el:.1f}s; ETA {eta / 60:.0f} min)")
+                if progress is not None:
+                    progress(done_new, todo, f"{v.name}  {d}")
             frames[(key, d)], meta = hit
             funnels[(key, d)] = meta.get("funnel", [])
+
+    if stop():                            # 9.5.0: asked between the scans and the rest
+        raise Stopped(f"stopped after {done_new} new scan(s); the cache keeps them")
+    stage("Outcomes and statistics")
 
     # ── signal tables ──
     def table(v: Variant) -> pd.DataFrame:

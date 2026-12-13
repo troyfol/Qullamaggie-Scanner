@@ -9480,7 +9480,7 @@ def _wait_out_data_refresh() -> bool:
     command line, or a scheduled job), say what it is doing and offer to stop
     it; True when this launch may go on (the guard is now ours)."""
     import time as _time
-    from .. import refresh_state, single_instance
+    from .. import job_progress, jobs, refresh_state, single_instance
     st = refresh_state.running_status()
     if not st:
         QMessageBox.warning(
@@ -9498,11 +9498,17 @@ def _wait_out_data_refresh() -> bool:
                       "A data refresh is running on this data folder:\n\n"
                       f"{refresh_state.describe(st)}\n\n"
                       "The app can't open while it writes the store. Stop it and open "
-                      "the app? It stops at the next ticker; everything already fetched "
-                      "is kept, and the next refresh picks up the rest.")
+                      "the app? " + job_progress.stop_note({"command": "refresh", **st}))
     stop_btn = box.addButton("Stop it and open the app", QMessageBox.ButtonRole.AcceptRole)
+    # 9.5.0: a background job has a progress window; a refresh typed in a
+    # terminal shows its own lines there.
+    show_btn = box.addButton("Show its progress", QMessageBox.ButtonRole.ActionRole) \
+        if job_progress.running() else None
     box.addButton("Leave it running", QMessageBox.ButtonRole.RejectRole)
     box.exec()
+    if show_btn is not None and box.clickedButton() is show_btn:
+        jobs.launch_progress_window(show=True)
+        return False
     if box.clickedButton() is not stop_btn:
         return False
     refresh_state.request_stop()
