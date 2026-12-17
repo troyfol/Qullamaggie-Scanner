@@ -122,9 +122,10 @@ def test_download_many_calls_download_one_for_each_symbol():
     forwarded = []
 
     def fake_download(sym, *, force_start=None, overwrite=False,
-                      watch_dates=()):
+                      watch_dates=(), through=None):
         forwarded.append((force_start, overwrite))
         assert watch_dates == (), "nothing is watched unless a caller asks"
+        assert through is None, "nothing is capped unless a caller asks (9.6.0)"
         return ScrapeResult(symbol=sym, status="ok", rows_received=1)
 
     with patch("trade_scanner_fh.data_engine.download_one", side_effect=fake_download):
@@ -228,7 +229,7 @@ def test_rebuild_ticker_swaps_in_fresh_download(tmp_path, monkeypatch):
 
     called = {"count": 0, "sym": None}
 
-    def fake_download(sym):
+    def fake_download(sym, through=None):
         # Simulate a real successful download: write a fresh file.
         called["count"] += 1
         called["sym"] = sym
@@ -257,7 +258,7 @@ def test_rebuild_ticker_preserves_cache_on_failed_download(tmp_path, monkeypatch
     pq = tmp_path / "OLD.parquet"
     pd.DataFrame({"Close": [1.0]}, index=pd.to_datetime(["2026-04-01"])).to_parquet(pq)
 
-    def fake_failed_download(sym):
+    def fake_failed_download(sym, through=None):
         # Real download_one returns without writing on error/no_data.
         return ScrapeResult(symbol=sym, status="error", rows_received=0)
 

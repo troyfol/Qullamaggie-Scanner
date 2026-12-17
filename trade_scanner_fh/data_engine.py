@@ -60,6 +60,9 @@ class ScrapeResult:
     # Incoming bars with a close at or below zero, not written (9.1.0, see
     # `_drop_nonpositive_closes`).
     nonpositive_bars_refused: int = 0
+    # Incoming bars dated after the session the update aimed for, not written
+    # (9.6.0, see `_drop_bars_after`).
+    future_bars_dropped: int = 0
     # State of each date the caller asked to watch, read from the frame as it
     # was written: True = null Close, False = priced, None = no bar that day
     # (v8.0.1 suspect-session re-check). Empty unless `watch_dates` was given.
@@ -342,7 +345,7 @@ class LastBarHealth(NamedTuple):
         return self.burst_pct >= config.OHLCV_NAN_BURST_WARN_PCT
 
 
-def summarize_last_bar_health(results, session=None) -> LastBarHealth:
+def summarize_last_bar_health(results, session=None, *, through=None) -> LastBarHealth:
     """How many of ``results`` ended with a null-priced bar on ``session``.
 
     Denominator is deliberately "tickers whose last bar falls ON that session",
@@ -351,11 +354,21 @@ def summarize_last_bar_health(results, session=None) -> LastBarHealth:
     healthy would dilute the rate toward zero and mask exactly the systemic
     failure this exists to catch.
 
-    ``session`` defaults to the most recent bar date seen across the results.
+    ``session`` defaults to the most recent bar date seen across the results,
+    counting only dates on or before ``through`` (the last completed session)
+    when it is given. 9.6.0: a nightly run goes past midnight, and a ticker
+    going ex-dividend that day comes back with a price-less row dated after
+    the session; the newest date was then that stray day ("5 of 5 null",
+    under the minimum sample), and on 2026-12-15 a 99%-null session went
+    unreported. A run with nothing on or before ``through`` has nothing to
+    judge.
     """
     considered = [
         r for r in results if getattr(r, "last_bar_date", None) is not None
     ]
+    if through is not None and session is None:
+        cut = _naive_day(through)
+        considered = [r for r in considered if _naive_day(r.last_bar_date) <= cut]
     if not considered:
         return LastBarHealth(None, 0, 0, 0.0)
     sess = (
@@ -1001,14 +1014,20 @@ def _reject_conflicting_bars(
         # F5 — volume regression. Only fires when BOTH sides carry a usable
         # positive volume, so a missing or zero cached volume can never reject
         # a good incoming bar.
+        #
+        # 9.6.0: and only when the cached bar HAS a Close. A null-priced cached
+        # bar (Volume filled, the provider's unsettled-bar signature) is the
+        # thing the refetch overlap exists to repair; when the settled volume
+        # came back more than 10% lower, this test kept the empty bar against
+        # every re-send, night after night (89 tickers' 2026-12-15 bars).
         bad_volume = pd.Series(False, index=overlap)
         if "Volume" in old_df.columns and "Volume" in new_df.columns:
             old_vol = pd.to_numeric(old_df.loc[overlap, "Volume"], errors="coerce")
             new_vol = pd.to_numeric(new_df.loc[overlap, "Volume"], errors="coerce")
             floor = old_vol * (1.0 - config.OHLCV_VOLUME_REGRESSION_PCT / 100.0)
             bad_volume = (
-                old_vol.notna() & new_vol.notna() & (old_vol > 0)
-                & (new_vol < floor)
+                old_close.notna() & old_vol.notna() & new_vol.notna()
+                & (old_vol > 0) & (new_vol < floor)
             ).fillna(False)
 
         conflicting = overlap[(bad_close | bad_volume).to_numpy()]
@@ -1108,6 +1127,32 @@ def _drop_nonpositive_closes(symbol: str, new_df: pd.DataFrame) -> tuple[pd.Data
     return new_df.loc[~bad], n
 
 
+def _drop_bars_after(symbol: str, new_df: pd.DataFrame, through) -> tuple[pd.DataFrame, int]:
+    """Drop INCOMING bars dated after ``through``, the session the update aimed
+    for (9.6.0). Returns the filtered frame and how many bars were dropped.
+
+    A nightly update runs past midnight. When a ticker goes ex-dividend (or
+    splits) that day, the provider answers with a row for the new day before
+    it has traded: no prices, the action filled in. Saved, it made the ticker
+    look current, so the next night skipped it, and it fooled the newest-session
+    health check (2026-12-16 and 2026-12-17). The split/dividend check runs
+    BEFORE this on the untrimmed answer, so the re-anchor still happens; the
+    next update asks for the day again once it has traded.
+
+    Incoming only: rows already on disk are never removed (the never-shrink
+    rule). ``through`` None keeps every row (the deep refresh, a plain call).
+    """
+    if through is None or new_df is None or new_df.empty:
+        return new_df, 0
+    late = _bars_after(new_df.index, pd.Timestamp(through))
+    n = int(late.sum())
+    if not n:
+        return new_df, 0
+    log.debug("%s — %d incoming bar(s) dated after %s not written", symbol, n,
+              pd.Timestamp(through).date())
+    return new_df.loc[~late], n
+
+
 def _watched_bar_states(combined: pd.DataFrame, watch_dates) -> dict:
     """``{day: True | False | None}`` for each watched day in the frame being
     written — null Close, priced, or no bar at all (v8.0.1)."""
@@ -1136,10 +1181,15 @@ def download_one(
     force_start: Optional[date] = None,
     overwrite: bool = False,
     watch_dates=(),
+    through: Optional[date] = None,
 ) -> ScrapeResult:
     """
     Download (or incrementally update) OHLCV for one ticker.
     Saves/appends to a parquet file. Returns a ScrapeResult.
+
+    ``through`` (9.6.0) is the last session the update aims for: incoming bars
+    dated after it are not written (`_drop_bars_after`; counted in
+    ``future_bars_dropped``). None writes whatever the provider sent.
 
     ``force_start`` (deep refresh, 2026-08-29) re-requests every bar from that
     date forward regardless of what is already cached, replacing the usual
@@ -1276,6 +1326,10 @@ def download_one(
             last_date = None
             result.was_incremental = False
 
+        # 9.6.0: nothing dated after the session the update aimed for (after
+        # the split/dividend check above, which must see the whole answer).
+        new_df, result.future_bars_dropped = _drop_bars_after(symbol, new_df, through)
+
         # 9.1.0: never write a close at or below zero (incoming bars only).
         new_df, result.nonpositive_bars_refused = _drop_nonpositive_closes(symbol, new_df)
 
@@ -1329,6 +1383,7 @@ def download_one(
                 datetime.now() - timedelta(days=365 * config.OHLCV_HISTORY_YEARS)
             ).strftime("%Y-%m-%d")
             new_df = _download_raw(symbol, full_start, end)
+            new_df, result.future_bars_dropped = _drop_bars_after(symbol, new_df, through)
             new_df, refused = _drop_nonpositive_closes(symbol, new_df)
             result.nonpositive_bars_refused = refused
             last_date = None
@@ -1469,14 +1524,15 @@ def download_many(
     force_start: Optional[date] = None,
     overwrite: bool = False,
     watch_dates=(),
+    through: Optional[date] = None,
 ) -> list[ScrapeResult]:
     """Download OHLCV for multiple tickers in parallel with a shared rate
     limit. progress_cb is invoked in completion order as each result
     arrives; the returned list is also in completion order.
 
-    ``force_start`` / ``overwrite`` / ``watch_dates`` are forwarded verbatim to
-    download_one — see its docstring. All default off, so every existing
-    caller keeps the ordinary incremental behaviour.
+    ``force_start`` / ``overwrite`` / ``watch_dates`` / ``through`` are
+    forwarded verbatim to download_one — see its docstring. All default off,
+    so every existing caller keeps the ordinary incremental behaviour.
 
     max_workers threads each call download_one; a shared rate limiter
     enforces ≤ 1 request per min_interval_sec (defaults to
@@ -1499,7 +1555,7 @@ def download_many(
         if stop_flag and stop_flag():
             return ScrapeResult(symbol=sym, status="stopped")
         return download_one(sym, force_start=force_start, overwrite=overwrite,
-                            watch_dates=watch_dates)
+                            watch_dates=watch_dates, through=through)
 
     results: list[ScrapeResult] = []
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
@@ -1950,10 +2006,11 @@ def check_schema_version() -> tuple[str, Optional[int], int]:
 
 # ── Manual ticker-cache rebuild (Phase 4 R9) ────────────────────────────
 
-def rebuild_ticker(symbol: str) -> ScrapeResult:
+def rebuild_ticker(symbol: str, *, through: Optional[date] = None) -> ScrapeResult:
     """Re-download a ticker's full price history from scratch. Use when a past
     stock split left cached prices unadjusted, or to recover from a corrupt
-    cache for a single ticker.
+    cache for a single ticker. ``through`` is passed to download_one (9.6.0:
+    the update's gap repair runs after midnight too).
 
     Download-then-swap: the existing parquet is moved ASIDE (not deleted) so
     that download_one does a full pull; on success the backup is dropped, and
@@ -1974,7 +2031,7 @@ def rebuild_ticker(symbol: str) -> ScrapeResult:
             bak = None
     # Invalidate LRU entry for this (symbol, mtime) key path
     clear_ohlcv_cache()
-    result = download_one(symbol)
+    result = download_one(symbol, through=through)
 
     if bak is not None:
         if result.status == "ok" and p.exists():

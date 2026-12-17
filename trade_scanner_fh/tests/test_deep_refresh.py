@@ -368,7 +368,11 @@ def test_report_warns_above_threshold_and_stays_quiet_below(_qapp, monkeypatch):
     assert any("SUSPECT OHLCV REFRESH" in ln for ln in loud)
     assert any("99.0%" in ln for ln in loud)
 
-    assert _emitted(2, 98) == [], "an ordinary session must not warn"
+    quiet = _emitted(2, 98)
+    assert not any("SUSPECT" in ln for ln in quiet), "an ordinary session must not warn"
+    # 9.6.0: the verdict is emitted (a refresh's log is built from these lines).
+    assert quiet == ["Last-bar health: 2/100 (2.0%) of tickers with a 2026-08-28 bar "
+                     "have NULL prices on it"]
 
 
 # ----------------------------------------------------------------------

@@ -67,6 +67,17 @@ def format_session_check(ev) -> str:
 PROGRESS_EVERY_SEC = 1.0         # how often the count is reported (9.5.0)
 
 
+def target_session(now_et: Optional[datetime] = None):
+    """The last session an update can have: today after 5 PM ET, else the day
+    before, walked back past weekends and NYSE holidays. A nightly run that
+    crosses midnight keeps the session it started with (9.6.0: the update
+    reads this once, at its start)."""
+    now_et = now_et or datetime.now(ZoneInfo("America/New_York"))
+    today_et = now_et.date()
+    day = today_et if now_et.hour >= 17 else today_et - timedelta(days=1)
+    return config.most_recent_trading_day(day)
+
+
 class OhlcvUpdater:
     """Incrementally updates OHLCV parquet files (the body of the app's
     `UpdateWorker`, 9.4.0). Reports through four hooks a subclass overrides:
@@ -108,6 +119,13 @@ class OhlcvUpdater:
         # validate_ticker anomalies can be persisted at the end instead of
         # being logged at INFO and discarded.
         self._results: list = []
+        # 9.6.0: the session this run aims for. `_through` caps what the
+        # ordinary update writes (None for a deep refresh, which is left as it
+        # was); `_judge_through` is the newest session the null-bar check may
+        # judge, in both modes. `health` keeps what the check found.
+        self._through = None
+        self._judge_through = None
+        self.health = None
 
     def request_stop(self):
         self._stop.set()
@@ -136,21 +154,17 @@ class OhlcvUpdater:
         if self.force_days_back is not None:
             return self._do_deep_refresh()
         now_et = datetime.now(ZoneInfo("America/New_York"))
-        today_et = now_et.date()
         market_closed = now_et.hour >= 17  # 5 PM ET (buffer past 4 PM close)
 
-        # Determine the most recent trading day we should have data for
-        if market_closed:
-            target_date = today_et
-        else:
-            target_date = today_et - timedelta(days=1)
-
-        # Walk back to the most recent NYSE trading day (weekends + holidays)
-        target_date = config.most_recent_trading_day(target_date)
+        # The most recent NYSE trading day we should have data for (5 PM ET
+        # buffer past the close; weekends + holidays walked back).
+        target_date = target_session(now_et)
+        # 9.6.0: nothing after it is written, and the null-bar check judges it.
+        self._through = self._judge_through = target_date
 
         target = pd.Timestamp(target_date)
 
-        self._emit_log("Checking OHLCV staleness...")
+        self._emit_log(f"Checking OHLCV staleness (latest session {target_date})...")
         log.info("Checking OHLCV staleness for %d tickers "
                  "(target date: %s, market_closed: %s)",
                  len(self.symbols), target_date, market_closed)
@@ -214,6 +228,9 @@ class OhlcvUpdater:
         tickers would be skipped by any damage-detecting filter.
         """
         n = max(1, int(self.force_days_back))
+        # 9.6.0: the null-bar check judges the last completed session here too;
+        # what a deep refresh writes is not capped (left as it was).
+        self._judge_through = target_session()
         force_start = trading_days_back(n, sessions=reference_sessions())
         if force_start is None:
             # No reference calendar (fresh install, or SPY not yet cached).
@@ -324,6 +341,7 @@ class OhlcvUpdater:
                 force_start=force_start,
                 overwrite=self.overwrite,
                 watch_dates=watch,
+                through=self._through,
             )
             batch_start += len(batch)
 
@@ -359,6 +377,7 @@ class OhlcvUpdater:
                             force_start=force_start,
                             overwrite=self.overwrite,
                             watch_dates=watch,
+                            through=self._through,
                         )
                         if probe.status == "ok":
                             # Kept with the rest so the probe ticker counts in
@@ -424,6 +443,8 @@ class OhlcvUpdater:
         )
         nonpos = [getattr(r, "nonpositive_bars_refused", 0) or 0 for r in self._results]
         nonpos_bars, nonpos_tickers = sum(nonpos), sum(1 for n in nonpos if n > 0)
+        late = [getattr(r, "future_bars_dropped", 0) or 0 for r in self._results]
+        late_bars, late_tickers = sum(late), sum(1 for n in late if n > 0)
         msg = (f"OHLCV update complete: {updated} updated, {errors} errors"
                + (f", {gaps_fixed} gap-repaired" if gaps_fixed else "")
                + (f", {overwritten:,} cached bar(s) overwritten"
@@ -432,7 +453,9 @@ class OhlcvUpdater:
                   f"{refused_tickers:,} ticker(s) (cached prices kept)"
                   if refused else "")
                + (f", {nonpos_bars:,} bar(s) with a close <= 0 not written "
-                  f"({nonpos_tickers:,} ticker(s))" if nonpos_bars else ""))
+                  f"({nonpos_tickers:,} ticker(s))" if nonpos_bars else "")
+               + (f", {late_bars:,} bar(s) dated after {self._through} not written "
+                  f"({late_tickers:,} ticker(s))" if late_bars else ""))
         self._emit_log(msg)
         log.info(msg)
 
@@ -460,10 +483,13 @@ class OhlcvUpdater:
         cached bars it just overwrote are still recoverable from the source.
         """
         try:
-            health = summarize_last_bar_health(self._results)
+            # 9.6.0: never a session after the one the run aimed for (a stray
+            # post-midnight ex-dividend row hid a 99%-null 2026-12-15).
+            health = summarize_last_bar_health(self._results, through=self._judge_through)
         except Exception as exc:      # a report must never break the update
             log.warning("null last-bar check skipped: %s", exc)
             return None
+        self.health = health
         if not health.total:
             return health
 
@@ -498,7 +524,10 @@ class OhlcvUpdater:
             self._emit_log(warning)
             log.warning(warning)
         else:
-            log.info("Last-bar health: %s", detail)
+            # 9.6.0: emitted, not only logged - a refresh shows the update's
+            # emitted lines and silences its INFO log (cli.py), so the refresh
+            # log never carried this line.
+            self._emit_log(f"Last-bar health: {detail}")
         return health
 
     def _update_suspect_sessions(self, health) -> None:
@@ -581,7 +610,7 @@ class OhlcvUpdater:
                 break
             attempted.append(sym)
             try:
-                res = rebuild_ticker(sym)
+                res = rebuild_ticker(sym, through=self._through)
             except Exception as exc:
                 log.debug("gap rebuild failed for %s: %s", sym, exc)
                 continue

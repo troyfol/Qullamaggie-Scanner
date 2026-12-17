@@ -196,7 +196,7 @@ def test_download_one_reports_the_watched_session_after_the_merge(
 def test_download_many_forwards_watch_dates(monkeypatch):
     seen = []
 
-    def fake(sym, *, force_start=None, overwrite=False, watch_dates=()):
+    def fake(sym, *, force_start=None, overwrite=False, watch_dates=(), through=None):
         seen.append(watch_dates)
         return ScrapeResult(symbol=sym)
     monkeypatch.setattr(data_engine, "download_one", fake)

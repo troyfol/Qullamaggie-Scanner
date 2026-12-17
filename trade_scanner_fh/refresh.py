@@ -409,6 +409,17 @@ def _universe(run: Run, st: Step):
     st.summary = f"{st.counts['tickers']:,} tickers" + (" (first download)" if first else "")
 
 
+def last_bar_counts(health) -> Optional[dict]:
+    """The null-bar check's verdict as plain counts (9.6.0), or None when it
+    judged nothing: `{"session", "null", "on_session", "pct"}`."""
+    if health is None or not getattr(health, "total", 0) or health.session is None:
+        return None
+    sess = health.session
+    return {"session": str(sess.date() if hasattr(sess, "date") else sess),
+            "null": int(health.null_count), "on_session": int(health.total),
+            "pct": round(float(health.pct), 1)}
+
+
 def _ohlcv(run: Run, st: Step, *, gate: bool):
     from .data_engine import cached_symbols
     from .ohlcv_update import OhlcvUpdate
@@ -453,6 +464,9 @@ def _ohlcv(run: Run, st: Step, *, gate: bool):
     res = upd.run()
     st.counts = {"updated": res.updated, "errors": res.errors,
                  "failed": res.failed_tickers[:50]}
+    health = last_bar_counts(getattr(upd, "health", None))
+    if health:
+        st.counts["last_bar"] = health      # 9.6.0: what the null-bar check judged
     st.summary = f"{res.updated:,} updated, {res.errors:,} errors"
     if any(ln.startswith("WARNING - SUSPECT OHLCV REFRESH") for ln in res.lines):
         run.warn("the newest session came back null for many tickers (a suspect "
