@@ -141,6 +141,15 @@ def test_a_scan_reads_its_periods_and_file():
     assert "1 ticker could not be scanned." in lines and "Saved: C:/r/scan.csv" in lines
 
 
+def test_a_validate_lists_no_counts():
+    """Found in the 9.6.0 smoke: a validate's periods have no counts and read
+    as "1D: 0 results"."""
+    out = {"ok": True, "kind": "scan", "valid": True,
+           "periods": [{"label": "1D", "start": "2026-12-16", "end": "2026-12-16"}],
+           "store": {"newest_ohlcv_date": "2026-12-16"}}
+    assert jr.details(_entry({}, out)) == []
+
+
 def test_a_failure_and_a_handed_off_run():
     failed = jr.details(_entry({"exit_code": 2, "ok": False},
                                {"ok": False, "errors": ["no such preset", "x"]}))

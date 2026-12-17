@@ -212,16 +212,17 @@ def details(entry: dict) -> list:
     for step in out.get("steps") or []:
         if isinstance(step, dict):
             lines += _step_lines(step)
-    for p in out.get("periods") or []:
-        if not isinstance(p, dict):
-            continue
+    # A scan's periods carry their row counts; a validate lists its periods
+    # without any (it scans nothing), so those are left out.
+    scanned = [p for p in out.get("periods") or [] if isinstance(p, dict) and "rows" in p]
+    for p in scanned:
         noun = "match" if out.get("kind") == "lookup" else "result"
         text = f"{p.get('label')}: {_plural(p.get('rows') or 0, noun)}"
         if isinstance(p.get("new"), list):
             text += f", {len(p['new']):,} new"
         lines.append(text)
     newest = (out.get("store") or {}).get("newest_ohlcv_date")
-    if newest and out.get("periods"):
+    if newest and scanned:
         lines.append(f"Prices through {newest}.")
     for w in out.get("warnings") or []:
         lines.append(f"! {w}")
