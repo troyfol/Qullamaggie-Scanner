@@ -171,6 +171,13 @@ def _isolate_main_window(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(_jp, "progress_dir",
                         lambda: (state_dir if _cfg.DATA_DIR == _import_data_dir
                                  else Path(_cfg.DATA_DIR)) / _jp.PROGRESS_DIR)
+    # 9.6.0: the last job brings up the finished-jobs window (its own process):
+    # never for real in a test; its "read" marker follows the test's DATA_DIR.
+    monkeypatch.setattr(_jobs, "_LAUNCH_REPORT", lambda show: "sealed")
+    from trade_scanner_fh import job_report as _jr
+    monkeypatch.setattr(_jr, "report_dir",
+                        lambda: (state_dir if _cfg.DATA_DIR == _import_data_dir
+                                 else Path(_cfg.DATA_DIR)) / _jr.REPORT_DIR)
     # 9.5.0: no test starts a browser or tries cookies on zacks.com.
     from trade_scanner_fh import zacks_browser as _zb
     from trade_scanner_fh import zacks_scraper as _zs

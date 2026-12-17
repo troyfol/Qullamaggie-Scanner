@@ -67,6 +67,7 @@ REFRESH_EXECUTION_LIMIT = "PT72H"  # 9.4.1: a first daily refresh with both week
 PROMPT_SECONDS = 60              # 9.4.1: the start-time choice, then the background
 RUN_SWITCH = "--run-job"
 PROGRESS_SWITCH = "--job-progress"   # 9.5.0: the progress window (gui/progress_window)
+REPORT_SWITCH = "--job-report"       # 9.6.0: the finished-jobs window (gui/report_window)
 VIEW_DELAY_SEC = 4.0             # a job shorter than this never brings it up
 APP_EXE = "Trade_Scanner_FH.exe"
 CREATE_NO_WINDOW = 0x08000000
@@ -861,6 +862,7 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 _LAUNCH = None
 _LAUNCH_VIEW = None
+_LAUNCH_REPORT = None
 
 
 def launch_app() -> str:
@@ -882,6 +884,36 @@ def launch_progress_window(*, show: bool) -> str:
         return _LAUNCH_VIEW(show)
     return _start_app_exe([PROGRESS_SWITCH, "--show" if show else "--tray"],
                           module="trade_scanner_fh.gui.progress_window")
+
+
+def launch_report_window(*, show: bool = False) -> str:
+    """Start the finished-jobs window (9.6.0) as its own process. One copy per
+    data folder: a second start only asks the open one to add what is new and
+    come forward. `show`: opened by a person (it says so when nothing is new)."""
+    if _LAUNCH_REPORT is not None:
+        return _LAUNCH_REPORT(show)
+    return _start_app_exe([REPORT_SWITCH] + (["--show"] if show else []),
+                          module="trade_scanner_fh.gui.report_window")
+
+
+def report_when_last(started_next=()) -> bool:
+    """A job has ended and its record is written: when it was the LAST one -
+    nothing starts after it and no other job is running - bring up the
+    finished-jobs window (owner, 2026-12-17: bug.9.5.0 BUG-02). Returns
+    whether it did. Never raises: the job is done either way."""
+    if started_next:
+        return False                       # the last one in the chain will
+    try:
+        from . import job_progress, job_report
+        if job_progress.running():
+            return False                   # whichever ends last brings it up
+        if not job_report.unseen():
+            return False
+        launch_report_window()
+        return True
+    except Exception as exc:                           # noqa: BLE001
+        log.warning("the finished-jobs window did not start: %s", exc)
+        return False
 
 
 def _start_app_exe(args: list, *, module: str) -> str:
@@ -1190,6 +1222,10 @@ def run_job(name: str, *, toast: bool = True) -> int:
         _config().atomic_write_text(folder / f"{stamp}.json",
                                     json.dumps(record, indent=1, default=str))
         _prune(folder)
+    # 9.6.0: the last job of the night brings up the account of them all. One
+    # handed to the open app is not over yet: the app does this when it is.
+    if chain is not None:
+        report_when_last(chain.get("started") or ())
     return code
 
 
@@ -1213,6 +1249,12 @@ def record_app_run(name: str, report: dict, *, summary: str, warning: bool) -> O
            "ok": bool(report.get("ok")) and not warning, "summary": summary,
            "ran_in": "app", "toast_shown": None}
     path = folder / f"{now:%Y%m%d-%H%M%S}.json"
+    # 9.6.0: the refresh's own report beside it, as a runner keeps it, so the
+    # finished-jobs window can list the steps.
+    out = path.with_name(f"{now:%Y%m%d-%H%M%S}.out.json")
+    with contextlib.suppress(OSError, TypeError, ValueError):
+        _config().atomic_write_text(out, json.dumps(report, indent=2, default=str))
+        rec["output"] = str(out)
     with contextlib.suppress(OSError):
         _config().atomic_write_text(path, json.dumps(rec, indent=1, default=str))
         _prune(folder)

@@ -214,6 +214,9 @@ class AppRefresh(QObject):
                 self._toast_now(jobs.with_note(text, got.get("note", "")), warning or bad)
             elif bad:
                 self._toast_now(f"{job}:{got['note']}", True)
+            # 9.6.0: the last job of the night brings up the account of them all.
+            if job:
+                jobs.report_when_last(got.get("started") or ())
         threading.Thread(target=go, name="refresh-toast", daemon=True).start()
 
     # -- running --
@@ -260,18 +263,20 @@ class AppRefresh(QObject):
             else refresh.summary_line(report)
         warn = (not report.get("ok")) or bool(report.get("warnings")) or bool(report.get("stopped"))
         self._say(refresh.summary_line(report))
-        if self._origin == "handoff":
-            stopped = bool(report.get("stopped"))
-            self._after_job(job, ok=bool(report.get("ok")) and not stopped,
-                            why="was stopped" if stopped else
-                            "did not run" if report.get("refused") else "failed",
-                            text=text, warning=warn)
+        # 9.6.0: the record first, so the finished-jobs window (brought up
+        # after the chain is settled) lists this run.
         if job:
             try:
                 from .. import jobs
                 jobs.record_app_run(job, report, summary=text, warning=warn)
             except Exception as exc:                      # noqa: BLE001
                 log.warning("run record for '%s' not written: %s", job, exc)
+        if self._origin == "handoff":
+            stopped = bool(report.get("stopped"))
+            self._after_job(job, ok=bool(report.get("ok")) and not stopped,
+                            why="was stopped" if stopped else
+                            "did not run" if report.get("refused") else "failed",
+                            text=text, warning=warn)
         cb, self._on_done = self._on_done, None
         if cb:
             try:

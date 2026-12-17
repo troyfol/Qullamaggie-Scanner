@@ -230,6 +230,8 @@ a = Analysis(
         # 9.5.0: background jobs' progress, and the window that shows it.
         'trade_scanner_fh.job_progress', 'trade_scanner_fh.gui.progress_window',
         'trade_scanner_fh.gui.filter_favorites',
+        # 9.6.0: the finished-jobs window and what it reads.
+        'trade_scanner_fh.job_report', 'trade_scanner_fh.gui.report_window',
         # NOTE: Playwright was originally planned per TINYEARNINGS_FORK.md
         # §2 but live testing showed Zacks's Imperva front blocks every
         # browser fingerprint (headless and headful Chromium / Firefox /
@@ -325,6 +327,8 @@ b = Analysis(
         'win32api', 'win32con', 'win32crypt', 'psutil',
         # 9.5.0: new Zacks cookies from Firefox.
         'trade_scanner_fh.zacks_browser', 'win32gui', 'win32process',
+        # 9.6.0: what the finished-jobs window reads (Qt-free).
+        'trade_scanner_fh.job_report', 'trade_scanner_fh.job_progress',
     ],
     hookspath=[],
     hooksconfig={},
