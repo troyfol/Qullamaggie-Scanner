@@ -1,6 +1,6 @@
 """What the background jobs did, kept until someone has read it (9.6.0) - Qt-free.
 
-The owner's request (bug.9.5.0 BUG-02, decided 2026-12-17): when the LAST
+The owner's request (BUG-9.5.0-02, decided 2026-12-17): when the LAST
 background job ends - the end of a chain; a job on its own is its own last -
 one window comes up and stays until it is closed, with an account of every job
 and every step: the result, the counts, warnings, failures, stops and the time

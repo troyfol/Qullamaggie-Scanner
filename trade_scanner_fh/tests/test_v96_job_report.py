@@ -1,4 +1,4 @@
-"""9.6.0: the finished-jobs window (bug.9.5.0 BUG-02).
+"""9.6.0: the finished-jobs window (BUG-9.5.0-02).
 
 Owner, 2026-12-17: when the LAST background job ends, one window that stays
 until it is closed, with an account of every job and step. It covers

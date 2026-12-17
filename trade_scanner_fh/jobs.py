@@ -899,7 +899,7 @@ def launch_report_window(*, show: bool = False) -> str:
 def report_when_last(started_next=()) -> bool:
     """A job has ended and its record is written: when it was the LAST one -
     nothing starts after it and no other job is running - bring up the
-    finished-jobs window (owner, 2026-12-17: bug.9.5.0 BUG-02). Returns
+    finished-jobs window (owner, 2026-12-17: BUG-9.5.0-02). Returns
     whether it did. Never raises: the job is done either way."""
     if started_next:
         return False                       # the last one in the chain will

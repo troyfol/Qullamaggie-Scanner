@@ -29,6 +29,17 @@ features at a live order-entry platform.
 
 ## Highlights
 
+- **New in v9.6.0** — see the
+  [changelog](#v960--a-finished-jobs-window-and-the-empty-price-check-fixed-2026-12):
+  - **A finished-jobs window.** When the last background job ends, one window
+    lists every job and step since you last closed it: what each did, the
+    counts, warnings, failures, stops and the time taken. It stays until you
+    close it; the toasts stay too.
+  - **The empty-price check can't be fooled after midnight anymore.** A
+    nightly update that crossed midnight could judge a stray next-day row and
+    say nothing about a session that came back without prices.
+  - **An empty bar is repaired by the next update** even when the settled
+    volume came back lower.
 - **New in v9.5.0** — see the
   [changelog](#v950--watch-chain-and-trust-your-background-jobs-2026-12):
   - **A progress window for background jobs.** Any scheduled scan, backtest
@@ -1145,12 +1156,39 @@ for each.
   up from there. The weekly sweeps are marked when they start, so after a
   stop the rest waits for the next weekly one.
 - **When a job ends** its card shows the result for 20 seconds. With nothing
-  left running, the window closes itself; the toast comes as before.
+  left running, the window closes itself; the toast comes as before, and the
+  last job brings up the [finished-jobs window](#when-the-last-job-ends-960).
 
 To open it again: **Show progress…** in the Background jobs tab, **Show its
 progress** in the app's "a data refresh is running" message, or
 `Trade_Scanner_CLI schedule progress --window`. The Background jobs tab also
 shows *Running now* in the Last run column, and `schedule list` says it too.
+
+#### When the last job ends (9.6.0)
+
+When the last background job ends (the end of a chain, a job on its own, or
+a refresh the open app ran for a job) the **finished-jobs window** comes up in
+the middle of the screen, without taking the keyboard, and stays until you
+close it.
+
+- **It lists every job that finished since you last closed it**, oldest
+  first: a chain, a whole night, or several nights if you leave it. A job that
+  ends while it is open is added to it.
+- **Each job** shows when it ran and for how long, its summary, then each step
+  with its result. For a daily refresh: the universe, the OHLCV update
+  (updated, errors and which tickers failed, and how many tickers of the
+  newest session came back without prices), split artifacts, the Nasdaq
+  calendar, Yahoo dates, the earnings refresh per source, and the weekly
+  sweeps (run or not due). A scan shows its periods' counts and the file it
+  saved. A job that was skipped, stopped or failed says so, and so does a
+  warning. **Open log** has the whole log; **Copy** puts the list on the
+  clipboard.
+- **Closing it marks the list read**; the next window starts from there. The
+  run records stay (`schedule runs`, the Background jobs tab). Logging off or
+  shutting down is not reading: the list comes back next time.
+- It is a separate program that only reads the run records, like the progress
+  window. The toasts come as before. To open it yourself:
+  `Trade_Scanner_FH.exe --job-report --show`.
 
 **Toasts on their own.** `scan --toast` and `backtest --toast` show the same
 notification after an ordinary run; `--label` names it (default: the spec,
@@ -1540,7 +1578,7 @@ scheduling work instead).
 | Symptom | Fix |
 |---------|-----|
 | Scan returns few or no rows | First check the funnel log for `Min Price` cutting almost everything — that means null cached prices, not a filter problem; run `Data → Deep OHLCV Refresh…`. Otherwise the OHLCV download is unfinished: wait for the toolbar status to go green, or `Data → Download Missing Tickers Only`. |
-| `WARNING - SUSPECT OHLCV REFRESH` after a refresh | The provider served the newest session with null prices — ≥ 5% of it overall, or ≥ 25% in some run of 400 consecutive tickers (v8.0.0; it was 50% overall, which missed a refresh that went bad part-way through). Treat every ticker's newest bar as suspect (volumes are understated too), wait for the session to settle, then `Data → Deep OHLCV Refresh…` over the whole store. Since v8.0.1 the session is also **watched**: the first update after the next close usually repairs it through its refetch overlap, and every update reports `OHLCV health: <date> re-checked — … now have prices, … still null` until it is resolved. |
+| `WARNING - SUSPECT OHLCV REFRESH` after a refresh | The provider served the newest session with null prices — ≥ 5% of it overall, or ≥ 25% in some run of 400 consecutive tickers (v8.0.0; it was 50% overall, which missed a refresh that went bad part-way through). Treat every ticker's newest bar as suspect (volumes are understated too), wait for the session to settle, then `Data → Deep OHLCV Refresh…` over the whole store. Since v8.0.1 the session is also **watched**: the first update after the next close usually repairs it through its refetch overlap, and every update reports `OHLCV health: <date> re-checked — … now have prices, … still null` until it is resolved. **9.6.0:** the check judges the session the update aimed for (a run that crossed midnight used to judge a stray next-day row and stay silent), the refresh log carries its `Last-bar health:` line, and the next update repairs an empty bar even when the settled volume came back lower. |
 | `⚠ 09-24 suspect` on the OHLCV status label, or an `OHLCV health reminder` line at launch | A flagged session has not yet been confirmed repaired (v8.0.1). The tooltip gives the counts. `Data → Deep OHLCV Refresh…` repairs it now; if the provider never supplies the missing prices (a handful of dead OTC names can stay null forever), `Data → Dismiss OHLCV Health Warnings…` clears the reminder — the bars themselves are not changed. A session clears on its own once fewer than 1% of its tickers **and** at most 10% of the bars flagged are still null. |
 | Window jumps or gets stuck when dragged to another (narrower or differently scaled) monitor | Fixed in v8.0.1. The window could not be narrower than 2,116 px — every toolbar and filter row was a single line — so it could not fit a 1,080 / 1,440 / 1,536 px-wide monitor, and Windows' resize on a scale change was refused. Rows now wrap (minimum ≈ 880 px with the dark theme), and when a move settles on a different monitor a window bigger than that monitor is shrunk and pulled fully onto it. It never resizes mid-drag (a held mouse button means you are still dragging). The window does not grow back when you return to a bigger monitor — maximize or resize it. |
 | `null re-sent bar(s) refused … (cached prices kept)` in the update summary | The provider re-sent a date you already hold with null prices, and the cached bar was kept (v8.0.1). Before v8.0.1 the null replaced it. Nothing to do; a large count means the provider is serving nulls — expect the suspect-refresh warning too. |
@@ -1557,6 +1595,7 @@ scheduling work instead).
 | `Trade_Scanner_CLI` exits with code 4 | The store cannot serve the run: no `universe.csv`, nothing cached, or none of a lookup's tickers cached. Check `store.data_dir` in the output. From source, `TRADE_SCANNER_FH_DATA_DIR` must point at a `scanner_data` folder. |
 | `RuntimeWarning: overflow encountered in cast` during a scan | One ticker's prices are garbage at the source (PADEF is the known one). Harmless: its Price Z is N/A and it cannot pass the price / volume gates. Add it to the blacklist to silence it. |
 | `Trade_Scanner_CLI` exits with code 3: "… is using this data folder" | A run with `--allow-writes` while the app (or another writing run) is open on the same data folder (9.1.0). Close the app and run it again, or set `refresh.revisions` to `"none"`. A scheduled job that hits this says so in its toast. |
+| The finished-jobs window didn't come up | It comes up when the last job ends and no other job is running, and only when something finished since it was last closed (9.6.0). A refresh handed to the open app brings it up when the app has run it. `Trade_Scanner_FH.exe --job-report --show` opens it. |
 | A background job seems to do nothing | It shows a tray icon after about 4 seconds, possibly under the **^** arrow beside the clock (9.5.0). `Trade_Scanner_CLI schedule progress` says what is running. |
 | The app says it is already running, but no window is open | A command-line or scheduled run that writes the store (`--allow-writes`) is in progress (9.1.0). Start the app when it finishes; `Trade_Scanner_CLI schedule runs <job>` shows what ran. |
 | A scheduled job ran but no toast appeared | Focus Assist / Do Not Disturb holds notifications back. The job's record (`schedule runs <job>`, or `scanner_data\job_runs\<job>\`) has the result and `toast_shown`. A job runs only while you are logged on. |
@@ -4640,8 +4679,9 @@ never touched by a rebuild.
 | `refresh_status.json`, `refresh_stop.request` | JSON / text | A running `refresh` | What it is doing (the app's "already running" message, `refresh status`); a request to stop it |
 | `refresh_requests/*.json` | JSON | A refresh that found the app open | **9.4.0.** The command handed to the open app, which runs it and removes the file |
 | `job_chain.json` | JSON | A job whose start window was answered *Open the app* | **9.5.0.** Which job's followers the app starts once its launch update is over; removed then, or after 24 hours |
+| `job_report/seen.json` | JSON | The finished-jobs window was closed | **9.6.0.** Up to which run the list was read; the next window starts after it |
 | `job_progress/<run>.json`, `.stop` | JSON / text | A background job while it runs | **9.5.0.** Its step, count and latest line, for the progress window and the Background jobs tab; `.stop` asks that run to stop. Removed about 10 minutes after the run ends |
-| `job_runs/<job>/<time>.{json,log,out.json}` | JSON / text | Each background job run | **9.1.0.** The run's record (summary, exit code, seconds, results paths, `toast_shown`; 9.4.x: `handed_off` when a refresh went to the open app, `ran_in: "app"` for the app's own run of it, `opened_app` when you chose *Open the app*), everything it printed, and the command's JSON output. Newest 30 runs kept per job |
+| `job_runs/<job>/<time>.{json,log,out.json}` | JSON / text | Each background job run | **9.1.0.** The run's record (summary, exit code, seconds, results paths, `toast_shown`; 9.4.x: `handed_off` when a refresh went to the open app, `ran_in: "app"` for the app's own run of it, `opened_app` when you chose *Open the app*; 9.6.0: the app's run of a refresh keeps its report as `.out.json` too), everything it printed, and the command's JSON output. Newest 30 runs kept per job |
 | `earnings_history.parquet.pre_impossible_periods_v1`, `impossible_period_rows_removed_v1.csv`, `.impossible_periods_v1.done` | parquet / CSV / sentinel | 9.1.0's one-time launch pass | The store as it was before the rows whose quarter ends after its report date were removed, the list of those rows, and the marker. Never overwritten |
 
 **Outside `scanner_data/` (v9.0.0).** The command line and the backtest never
@@ -4823,6 +4863,8 @@ client's rate limiter).
 | `test_imperva_pause.py` | Auto-pause heuristic on Zacks block streak |
 | `test_browser_cookie_autorefresh.py` | Firefox launcher, reading its cookies, the monitor pin, the menu action |
 | `test_v95_zacks_cookies.py` | **9.5.0.** New Zacks cookies by themselves: the trial request, the reload, when the window comes up, the fill that carries on, short runs of blocks, the window's place |
+| `test_v96_ohlcv_session.py` | **9.6.0.** The empty-price check judges the session the update aimed for (the 2026-12-15 night), nothing after it is written, the split / dividend re-anchor still happens, a priced re-send repairs an empty bar |
+| `test_v96_job_report.py` | **9.6.0.** The finished-jobs window: what it lists, each run in words, when it comes up (the last job of a chain, not while another runs, a refresh the app ran), marking it read |
 | `test_v95_job_chain.py` | **9.5.0.** A job that runs after another: loops, renames, failure / stop / warnings, the open app, the form and `--after` |
 | `test_cookie_dialog_smoke.py` | Cookie-paste dialog |
 | `test_zacks_failure_breakdown.py` | FAIL_* sentinel classification |
@@ -5145,6 +5187,7 @@ sector / industry.
 | `jobs.py` (9.1.0) | Background jobs: the job list, checking a job's command, Task Scheduler through `schtasks` (one folder per data folder), the runner a task starts (`Trade_Scanner_FH.exe --run-job NAME`, branched off in `launch_scanner.py` before Qt), run records; 9.4.1: the start window's choice and starting the app (`start_choice`, `launch_app`), 72 hours for refresh tasks. 9.5.0: a job that runs after another (`follow`, `owed`) |
 | `runfile.py` (9.2.0) | In-app run files (`.tsfh.parquet`): every column of every period, hidden ones JSON-encoded with type tags, the report and settings in the parquet metadata |
 | `runs_index.py` (9.2.0) | What the Runs tab lists: discovery, grouping a run's files, ticker search, the default folders |
+| `job_report.py` (9.6.0) | What the background jobs did, kept until someone has read it: the runs finished since the window was last closed, each in words (steps, counts, warnings), and the "read" marker. Qt-free |
 | `job_progress.py` (9.5.0) | What a running background job is doing: its progress file, whether it is still alive (a named mutex Windows frees however the process ends), the request to stop it. Qt-free |
 | `notify.py` (9.1.0) | Windows toasts without Qt (`Shell_NotifyIconW` through ctypes, the call Qt's tray icon makes) and the toast texts for scan / backtest / failure |
 | `coloring.py` (moved in 9.3.0) | The colour rule engine (was `gui/coloring.py`, which stays as an alias of it): model, JSON, `default_rules()`, evaluation, and since 9.3.0 a spec's `color_rules` (`validate_spec_rules`, `spec_rules_payload`, `rules_schema`) and `paint_sheet` (cell colours on an openpyxl sheet, shared by the window's Excel export and the command line's XLSX). Qt-free, so the command line uses it |
@@ -5186,6 +5229,7 @@ sector / industry.
 | `gui/runs_tab.py` (9.2.0) | The Runs tab: folders, search, previews (rendered Markdown, tables, reports, text) |
 | `gui/job_watch.py` (9.2.0) | Noticing background jobs that finish while the app is open; the Open / Dismiss bar |
 | `gui/jobs_tab.py` (9.1.0) | Scans → Schedule… → Background jobs: the jobs table and the add / edit form (built on first view of the tab); 9.4.0: the refresh kinds and timing notes; 9.4.1: the *Ask at the start…* box |
+| `gui/report_window.py` (9.6.0) | The finished-jobs window (`Trade_Scanner_FH.exe --job-report`): its own process, one per data folder, reads `job_runs/` only; Close marks the list read |
 | `gui/progress_window.py` (9.5.0) | The progress window and its tray icon (`Trade_Scanner_FH.exe --job-progress`): its own process, one per data folder, reads `job_progress/` only |
 | `gui/start_prompt.py` (9.4.1) | The start window of a scheduled refresh: *Run in the background* (the default, also Esc) or *Open the app*, counting down 60 seconds to the background; loaded only by the job runner |
 | `gui/app_refresh.py` (9.4.0) | Data refreshes inside the open app: the hand-off poll, the refresh thread, the toast / record / reload when done; 9.5.0: starts what runs after it |
@@ -5225,6 +5269,33 @@ therefore refreshes that ticker's attributes at no extra cost, independently
 of whether the sweep ever runs.
 
 ## Changelog
+
+### v9.6.0 — a finished-jobs window, and the empty-price check fixed (2026-12)
+
+- **The finished-jobs window.** When the last background job ends (the end of
+  a chain, a job on its own, or a refresh the open app ran for a job), one
+  window lists every job and step since you last closed it, with the result,
+  the counts, warnings, failures, stops and the time taken. It stays until
+  you close it; a job that ends while it is open is added. The toasts stay.
+  See [When the last job ends](#when-the-last-job-ends-960).
+- **The empty-price check judged the wrong day after midnight.** A nightly
+  update runs past midnight, and a ticker going ex-dividend (or splitting)
+  that day came back with a price-less row dated that day. The check judged
+  the newest date it saw, found a handful of tickers there and stayed silent,
+  while the session the update was for had come back almost entirely without
+  prices. It now judges the session the update aimed for, and such rows are
+  no longer saved (they also made those tickers look up to date, so the next
+  update skipped them). The split / dividend re-anchor still happens. A deep
+  refresh is judged the same way; what it writes is unchanged.
+- **An empty bar is repaired by the next update even when its volume came
+  back lower.** The guard that keeps a settled bar from being replaced by a
+  provisional re-send also protected an empty bar whose provisional volume was
+  higher, night after night.
+- **The refresh log says what the check found** (`Last-bar health: …`); in a
+  background refresh that line used to be dropped. The OHLCV step of a
+  refresh's report carries the same numbers (`last_bar`).
+- A refresh the open app runs for a job keeps its whole report beside the run
+  record, as a background run does.
 
 ### v9.5.0 — watch, chain and trust your background jobs (2026-12)
 

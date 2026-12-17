@@ -8,7 +8,7 @@ first, each with its steps, counts, warnings, failures and time taken
 (`job_report`). A job that ends while it is open is added to it; another start
 only brings it forward. Closing it marks the list read. The toasts stay.
 
-Owner, 2026-12-17 (bug.9.5.0 BUG-02). It only READS the run records, so
+Owner, 2026-12-17 (BUG-9.5.0-02). It only READS the run records, so
 nothing in it can touch a job or the store.
 """
 from __future__ import annotations

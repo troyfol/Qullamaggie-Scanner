@@ -1,4 +1,4 @@
-"""9.6.0: the null-bar check and what the OHLCV update writes (bug.9.5.0 BUG-01).
+"""9.6.0: the null-bar check and what the OHLCV update writes (BUG-9.5.0-01).
 
 * 2026-12-15: the nightly update (00:00-02:03 ET on 12-16) saved 12-15 with no
   prices for 99% of the store, and the check stayed silent: it judged the
