@@ -134,6 +134,19 @@ def test_a_full_pull_is_capped_too(monkeypatch, tmp_path):
     assert _read(tmp_path, "NEW").index.max() == pd.Timestamp(D15)
 
 
+def test_a_cache_that_vanished_mid_update_is_capped_too(monkeypatch, tmp_path):
+    """The re-pull when the file disappeared between the date read and the
+    merge (a concurrent rebuild, antivirus)."""
+    monkeypatch.setattr(config, "PARQUET_DIR", tmp_path)
+    data_engine.clear_ohlcv_cache()
+    monkeypatch.setattr(data_engine, "_last_cached_date", lambda sym: pd.Timestamp("2026-12-12"))
+    _provider(monkeypatch, days=list(pd.bdate_range("2026-12-01", "2026-12-16")),
+              nulls=["2026-12-16"])
+    res = data_engine.download_one("GONE", through=D15)
+    assert res.status == "ok" and res.future_bars_dropped == 1
+    assert _read(tmp_path, "GONE").index.max() == pd.Timestamp(D15)
+
+
 def test_only_a_stray_row_leaves_the_file_as_it_was(store, monkeypatch, tmp_path):
     """BNT: nothing from the provider but the dividend's empty row."""
     store(dates=list(pd.bdate_range("2026-12-01", "2026-12-15")))
@@ -307,6 +320,24 @@ def test_a_deep_refresh_writes_uncapped_but_judges_the_last_session(quiet, monke
     assert all(kw["through"] is None for kw in seen), "Deep is left as it was"
     assert upd.health.session == pd.Timestamp(D15)
     assert any(ln.startswith("WARNING - SUSPECT OHLCV REFRESH") for ln in out.lines)
+
+
+def test_the_rate_limit_probe_is_capped_too(quiet, monkeypatch):
+    """After a rate-limited batch one ticker is tried on its own: same cap."""
+    syms, _ = quiet
+    got = {}
+
+    def many(batch, progress_cb=None, **kw):
+        return [ScrapeResult(s, status="error") for s in batch]
+
+    def one(sym, **kw):
+        got[sym] = kw.get("through")
+        return ScrapeResult(sym, status="ok")
+    monkeypatch.setattr(OU, "download_many", many)
+    monkeypatch.setattr(OU, "download_one", one)
+    upd = OU.OhlcvUpdate(syms, backoff_threshold=1, backoff_wait=0, max_retries=1)
+    upd.run()
+    assert got and set(got.values()) == {D15}
 
 
 def test_the_gap_repair_is_capped(quiet, monkeypatch):

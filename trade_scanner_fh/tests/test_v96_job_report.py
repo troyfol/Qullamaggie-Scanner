@@ -39,6 +39,8 @@ def _write_run(job, finished, *, out=None, **rec):
 
 DAILY_OUT = {
     "command": "refresh", "ok": True, "exit_code": 0, "warnings": [], "stopped": False,
+    # A refresh's own report has times too: it must not read as a run of its own.
+    "started": "2026-12-16T23:59:04", "finished": "2026-12-17T02:32:23",
     "steps": [
         {"name": "universe", "title": "Universe", "status": "ok", "summary": "16,180 tickers",
          "counts": {"tickers": 16180}, "seconds": 0.1},
@@ -334,6 +336,7 @@ def test_a_second_start_asks_the_open_one(window, monkeypatch):
     from trade_scanner_fh.gui import report_window as rw
     monkeypatch.setattr(single_instance, "acquire", lambda key: False)
     assert rw.main([]) == 0
+    assert (jr.report_dir() / jr.SHOW_FILE).exists(), "it asked the open one"
     w = window(_entries("A"))
     w.start()
     assert not jr.take_show_request(), "the window took the request"
