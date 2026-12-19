@@ -29,6 +29,18 @@ features at a live order-entry platform.
 
 ## Highlights
 
+- **New in v9.7.0** — see the
+  [changelog](#v970--scheduled-refreshes-repair-empty-prices-and-can-be-cancelled-2026-12):
+  - **A night with empty prices repairs itself.** When Yahoo serves the newest
+    session without prices, the update tries those tickers again at its end,
+    and a scheduled refresh goes on testing every 15 minutes for up to 3
+    hours. Whatever is still empty is fetched by the next update, so opening
+    the app in the morning is enough.
+  - **Cancel this run**, in the window a scheduled refresh asks with.
+  - **The Nasdaq calendar gives up when Nasdaq doesn't answer**, after about
+    5 minutes instead of 2 hours.
+  - **A scheduled refresh reports what the app would**: why tickers failed,
+    an update that gave up, a weekly sweep that was abandoned.
 - **New in v9.6.0** — see the
   [changelog](#v960--a-finished-jobs-window-and-the-empty-price-check-fixed-2026-12):
   - **A finished-jobs window.** When the last background job ends, one window
@@ -1180,8 +1192,9 @@ close it.
   newest session came back without prices), split artifacts, the Nasdaq
   calendar, Yahoo dates, the earnings refresh per source, and the weekly
   sweeps (run or not due). A scan shows its periods' counts and the file it
-  saved. A job that was skipped, stopped or failed says so, and so does a
-  warning. **Open log** has the whole log; **Copy** puts the list on the
+  saved. A job that was skipped, stopped, cancelled or failed says so, and so
+  does a warning. 9.7.0: a source's failures come with the reason and the
+  tickers. **Open log** has the whole log; **Copy** puts the list on the
   clipboard.
 - **Closing it marks the list read**; the next window starts from there. The
   run records stay (`schedule runs`, the Background jobs tab). Logging off or
@@ -1219,10 +1232,12 @@ that): **what the app does when you open it**:
 1. the store passes;
 2. the universe (when 7+ days old);
 3. the OHLCV update (skipped when no market close has happened since the
-   last one);
+   last one, unless that one left bars without prices);
 4. the split artifacts;
 5. the Nasdaq calendar (once a day) and the Yahoo slice after it;
-6. the earnings smart refresh (finviz + Zacks).
+6. the earnings smart refresh (finviz + Zacks);
+7. if Yahoo had no prices for many tickers, another try at those (9.7.0,
+   below).
 
 When they are due, it also runs the two long weekly sweeps the app only
 *offers* at launch: finviz attributes (~11 hours) and estimate revisions
@@ -1258,11 +1273,15 @@ Every refresh the Data menu has is a target:
   say how many tickers were left. A source that answered nothing at all is
   reported as a warning.
 - No Zacks cookies or no Finnhub key: that source is skipped and reported.
+- Nasdaq that doesn't answer for 5 calendar days in a row ends its sweep
+  (9.7.0); it isn't marked done, so the next refresh tries again.
 - A price store whose schema doesn't match this build is refused (exit 4);
   open the app, which asks.
 
 The app's *Auto-refresh Nasdaq calendar daily* switch is honoured. Tickers a
-source doesn't cover go on its skip list with a reason, as in the app.
+source doesn't cover go on its skip list with a reason, as in the app, and
+(9.7.0) the other failures go in the report behind *Show Last Zacks / Finviz
+Failures…*.
 
 **The app and a refresh share one clock.** When the OHLCV update, the Nasdaq
 sweep and the two weekly sweeps last ran is kept per data folder in
@@ -1271,11 +1290,34 @@ scheduled refresh the app skips what is already done. (Up to 9.3.0 these
 times were in the registry only, shared by every data folder of your user;
 the app still writes both.)
 
+**When Yahoo has no prices yet (9.7.0).** On some evenings and nights Yahoo
+serves the newest session without prices for a while, then puts it right. An
+update that ends with many empty bars (5% of the session, or a quarter of any
+400 tickers in a row) tests 8 of them, the most traded. If Yahoo has prices
+now, only the empty ones are fetched again, the most-traded first (about an
+hour for 7,000). If not:
+
+- **a background job** carries on with the calendar and the earnings, then
+  tests again every 15 minutes for up to 3 hours, before any weekly sweep. The
+  progress window shows how many are missing and when the next test is; *Stop*
+  ends the waiting, and opening the app meanwhile offers to stop it, as usual.
+- **the next update takes over**, in any case: an empty newest bar counts as
+  missing, so opening the app, *Force OHLCV Refresh* or the next scheduled
+  refresh fetches those tickers, though no new session has closed. A weekend
+  run does it too.
+
+The finished-jobs window says how it ended (*Empty prices: 7,061 of 7,093 empty
+2026-12-17 bar(s) now have prices*). Nothing after the session is written, and
+a bar that has a price is never replaced by an empty one.
+
 **When a scheduled refresh starts (9.4.1).** If the app is closed, a small
-window asks **Run in the background** or **Open the app**, and counts down
-60 seconds before running in the background (so an unattended night still
-runs). *Open the app* starts the app instead: its launch sequence does the same
-update and offers the weekly sweeps as usual. With the app open there is no
+window asks **Run in the background**, **Open the app** or **Cancel this
+run** (9.7.0), and counts down 60 seconds before running in the background
+(so an unattended night still runs; closing the window does the same). *Open
+the app* starts the app instead: its launch sequence does the same update and
+offers the weekly sweeps as usual. *Cancel this run* updates nothing this
+time: the jobs that run after it are skipped too, the run is listed as
+cancelled, and the next scheduled one goes ahead. With the app open there is no
 question (see below), a typed command line never asks, and `--no-prompt`
 (or unticking *Ask at the start…* in the Background jobs form) turns the window
 off for a job. A refresh job may run up to 72 hours before Task Scheduler stops
@@ -1305,8 +1347,9 @@ bad times (New York time):
 - **Before 17:00 on a weekday:** today's bar isn't settled, so the update
   stops at the previous session.
 - **About 20:00–21:20 on a weekday:** Yahoo serves the newest session null
-  for many tickers, and an update then can store null prices (the next update
-  repairs them).
+  for many tickers, and an update then can store null prices. It happens on
+  some nights after midnight too. The update tries again by itself (9.7.0,
+  above).
 
 Between 17:05 and 19:30, or after 21:30, avoids both.
 
@@ -1578,12 +1621,12 @@ scheduling work instead).
 | Symptom | Fix |
 |---------|-----|
 | Scan returns few or no rows | First check the funnel log for `Min Price` cutting almost everything — that means null cached prices, not a filter problem; run `Data → Deep OHLCV Refresh…`. Otherwise the OHLCV download is unfinished: wait for the toolbar status to go green, or `Data → Download Missing Tickers Only`. |
-| `WARNING - SUSPECT OHLCV REFRESH` after a refresh | The provider served the newest session with null prices — ≥ 5% of it overall, or ≥ 25% in some run of 400 consecutive tickers (v8.0.0; it was 50% overall, which missed a refresh that went bad part-way through). Treat every ticker's newest bar as suspect (volumes are understated too), wait for the session to settle, then `Data → Deep OHLCV Refresh…` over the whole store. Since v8.0.1 the session is also **watched**: the first update after the next close usually repairs it through its refetch overlap, and every update reports `OHLCV health: <date> re-checked — … now have prices, … still null` until it is resolved. **9.6.0:** the check judges the session the update aimed for (a run that crossed midnight used to judge a stray next-day row and stay silent), the refresh log carries its `Last-bar health:` line, and the next update repairs an empty bar even when the settled volume came back lower. |
+| `WARNING - SUSPECT OHLCV REFRESH` after a refresh | The provider served the newest session with null prices — ≥ 5% of it overall, or ≥ 25% in some run of 400 consecutive tickers (v8.0.0; it was 50% overall, which missed a refresh that went bad part-way through). Treat every ticker's newest bar as suspect (volumes are understated too), wait for the session to settle, then `Data → Deep OHLCV Refresh…` over the whole store. Since v8.0.1 the session is also **watched**: the first update after the next close usually repairs it through its refetch overlap, and every update reports `OHLCV health: <date> re-checked — … now have prices, … still null` until it is resolved. **9.6.0:** the check judges the session the update aimed for (a run that crossed midnight used to judge a stray next-day row and stay silent), the refresh log carries its `Last-bar health:` line, and the next update repairs an empty bar even when the settled volume came back lower. **9.7.0:** usually nothing to do: the update tries the empty bars again at its end, a scheduled refresh keeps testing for up to 3 hours, and any later update (opening the app is one) fetches what is still empty. A Deep OHLCV Refresh is for settling the volumes at once too. |
 | `⚠ 09-24 suspect` on the OHLCV status label, or an `OHLCV health reminder` line at launch | A flagged session has not yet been confirmed repaired (v8.0.1). The tooltip gives the counts. `Data → Deep OHLCV Refresh…` repairs it now; if the provider never supplies the missing prices (a handful of dead OTC names can stay null forever), `Data → Dismiss OHLCV Health Warnings…` clears the reminder — the bars themselves are not changed. A session clears on its own once fewer than 1% of its tickers **and** at most 10% of the bars flagged are still null. |
 | Window jumps or gets stuck when dragged to another (narrower or differently scaled) monitor | Fixed in v8.0.1. The window could not be narrower than 2,116 px — every toolbar and filter row was a single line — so it could not fit a 1,080 / 1,440 / 1,536 px-wide monitor, and Windows' resize on a scale change was refused. Rows now wrap (minimum ≈ 880 px with the dark theme), and when a move settles on a different monitor a window bigger than that monitor is shrunk and pulled fully onto it. It never resizes mid-drag (a held mouse button means you are still dragging). The window does not grow back when you return to a bigger monitor — maximize or resize it. |
 | `null re-sent bar(s) refused … (cached prices kept)` in the update summary | The provider re-sent a date you already hold with null prices, and the cached bar was kept (v8.0.1). Before v8.0.1 the null replaced it. Nothing to do; a large count means the provider is serving nulls — expect the suspect-refresh warning too. |
 | A ticker you expect is missing | It may be hidden — check **Hidden ▾** on the ribbon and the scan's "Hidden rows" log line. Hides persist across scans and presets. |
-| Cached bar is present but wrong (null price, stale volume) | `Data → Deep OHLCV Refresh…`. `Force OHLCV Refresh` will **not** fix it — it re-checks staleness, which passes on any file whose last date is current however bad its values. |
+| Cached bar is present but wrong (null price, stale volume) | `Data → Deep OHLCV Refresh…`. `Force OHLCV Refresh` re-checks staleness, which passes on any file whose last date is current: it fetches a newest bar without a price again (9.7.0), but not one with a wrong price or volume. |
 | Universe missing SEC tickers | No SEC contact email — see [Credentials](#credentials). |
 | Earnings filters all blank | Earnings parquets not filled — see [Filling the data stores](#filling-the-data-stores). |
 | Zacks fill keeps pausing | Imperva is blocking. Since 9.5.0 the fill gets new cookies by itself; a Firefox window that comes up needs you: answer what it asks, or press F5 if it says *Pardon Our Interruption*. Blocked again and again: wait an hour or so, zacks.com may be holding back your connection. |
@@ -1596,6 +1639,8 @@ scheduling work instead).
 | `RuntimeWarning: overflow encountered in cast` during a scan | One ticker's prices are garbage at the source (PADEF is the known one). Harmless: its Price Z is N/A and it cannot pass the price / volume gates. Add it to the blacklist to silence it. |
 | `Trade_Scanner_CLI` exits with code 3: "… is using this data folder" | A run with `--allow-writes` while the app (or another writing run) is open on the same data folder (9.1.0). Close the app and run it again, or set `refresh.revisions` to `"none"`. A scheduled job that hits this says so in its toast. |
 | The finished-jobs window didn't come up | It comes up when the last job ends and no other job is running, and only when something finished since it was last closed (9.6.0). A refresh handed to the open app brings it up when the app has run it. `Trade_Scanner_FH.exe --job-report --show` opens it. |
+| A scheduled refresh stays on *Empty prices* | Yahoo has no prices for the newest session yet; the job tests again every 15 minutes for up to 3 hours (9.7.0). *Stop* ends it: the next update, or opening the app, fetches those tickers. |
+| `gave up after 5 days in a row that Nasdaq didn't answer` | Nasdaq was unreachable, or is holding back your connection (9.7.0). Report dates already saved stay; the next refresh tries again. If nasdaq.com doesn't open in your browser either, it is not the app. |
 | A background job seems to do nothing | It shows a tray icon after about 4 seconds, possibly under the **^** arrow beside the clock (9.5.0). `Trade_Scanner_CLI schedule progress` says what is running. |
 | The app says it is already running, but no window is open | A command-line or scheduled run that writes the store (`--allow-writes`) is in progress (9.1.0). Start the app when it finishes; `Trade_Scanner_CLI schedule runs <job>` shows what ran. |
 | A scheduled job ran but no toast appeared | Focus Assist / Do Not Disturb holds notifications back. The job's record (`schedule runs <job>`, or `scanner_data\job_runs\<job>\`) has the result and `toast_shown`. A job runs only while you are logged on. |
@@ -4681,7 +4726,7 @@ never touched by a rebuild.
 | `job_chain.json` | JSON | A job whose start window was answered *Open the app* | **9.5.0.** Which job's followers the app starts once its launch update is over; removed then, or after 24 hours |
 | `job_report/seen.json` | JSON | The finished-jobs window was closed | **9.6.0.** Up to which run the list was read; the next window starts after it |
 | `job_progress/<run>.json`, `.stop` | JSON / text | A background job while it runs | **9.5.0.** Its step, count and latest line, for the progress window and the Background jobs tab; `.stop` asks that run to stop. Removed about 10 minutes after the run ends |
-| `job_runs/<job>/<time>.{json,log,out.json}` | JSON / text | Each background job run | **9.1.0.** The run's record (summary, exit code, seconds, results paths, `toast_shown`; 9.4.x: `handed_off` when a refresh went to the open app, `ran_in: "app"` for the app's own run of it, `opened_app` when you chose *Open the app*; 9.6.0: the app's run of a refresh keeps its report as `.out.json` too), everything it printed, and the command's JSON output. Newest 30 runs kept per job |
+| `job_runs/<job>/<time>.{json,log,out.json}` | JSON / text | Each background job run | **9.1.0.** The run's record (summary, exit code, seconds, results paths, `toast_shown`; 9.4.x: `handed_off` when a refresh went to the open app, `ran_in: "app"` for the app's own run of it, `opened_app` when you chose *Open the app*; 9.7.0: `cancelled` when you chose *Cancel this run*; 9.6.0: the app's run of a refresh keeps its report as `.out.json` too), everything it printed, and the command's JSON output. Newest 30 runs kept per job |
 | `earnings_history.parquet.pre_impossible_periods_v1`, `impossible_period_rows_removed_v1.csv`, `.impossible_periods_v1.done` | parquet / CSV / sentinel | 9.1.0's one-time launch pass | The store as it was before the rows whose quarter ends after its report date were removed, the list of those rows, and the marker. Never overwritten |
 
 **Outside `scanner_data/` (v9.0.0).** The command line and the backtest never
@@ -4785,8 +4830,8 @@ data directory.
 
 ## Testing
 
-Test suite at `trade_scanner_fh/tests/`: **4,003 tests, all passing** for
-v9.6.0 (3,543 at v9.0.0). v9.0.0 added about 960 across the filter registry (a drift guard, a
+Test suite at `trade_scanner_fh/tests/`: **4,051 tests, all passing** for
+v9.7.0 (3,543 at v9.0.0). v9.0.0 added about 960 across the filter registry (a drift guard, a
 property test that the funnel stage and the Display Only flag always agree,
 and parity fixtures generated by the real v8.2.0 code), every new family
 against hand computations, estimate revisions, the score, the run spec and the
@@ -4864,6 +4909,8 @@ client's rate limiter).
 | `test_browser_cookie_autorefresh.py` | Firefox launcher, reading its cookies, the monitor pin, the menu action |
 | `test_v95_zacks_cookies.py` | **9.5.0.** New Zacks cookies by themselves: the trial request, the reload, when the window comes up, the fill that carries on, short runs of blocks, the window's place |
 | `test_v96_ohlcv_session.py` | **9.6.0.** The empty-price check judges the session the update aimed for (the 2026-12-15 night), nothing after it is written, the split / dividend re-anchor still happens, a priced re-send repairs an empty bar |
+| `test_v97_empty_bars.py` | **9.7.0.** Bars that came back without a price: which count as missing, the second try (test a few, most-traded first), the launch gates, a background job's 15-minute tries and how they end |
+| `test_v97_refresh_gaps.py` | **9.7.0.** The Nasdaq sweep giving up, *Cancel this run*, and what a scheduled refresh left out next to the app's: failure reports, an update that gave up or crashed, an abandoned or "failed" weekly sweep |
 | `test_v96_job_report.py` | **9.6.0.** The finished-jobs window: what it lists, each run in words, when it comes up (the last job of a chain, not while another runs, a refresh the app ran), marking it read |
 | `test_v95_job_chain.py` | **9.5.0.** A job that runs after another: loops, renames, failure / stop / warnings, the open app, the form and `--after` |
 | `test_cookie_dialog_smoke.py` | Cookie-paste dialog |
@@ -5211,7 +5258,7 @@ sector / industry.
 | `backtest_stats.py` | The Scorecard: block bootstrap, trimmed means, effect sizes, Holm / Romano–Wolf, the ledger, holdout, placebo band, stability, rank IC |
 | `sector_industry.py` | finviz sector / industry parsing and store, overrides, the three-layer resolution |
 | `refresh.py` (9.4.0) | The data refreshes without the window: every target, `daily` (the launch sequence + due weekly sweeps), the unattended rules, the report and toast text |
-| `ohlcv_update.py` (9.4.0) | The OHLCV update (moved out of the app's `UpdateWorker`, which is now QThread + it) |
+| `ohlcv_update.py` (9.4.0) | The OHLCV update (moved out of the app's `UpdateWorker`, which is now QThread + it); 9.7.0: the second try at newest bars without a price |
 | `refresh_state.py` (9.4.0) | Per-data-folder refresh clock, the running refresh's status, the stop request, the hand-off requests |
 | `startup_passes.py` (9.4.0) | The launch's store passes (moved out of `main()`): ACL, sector ETF re-map, raw prune, migrations, EPS flags |
 | `app_prefs.py` (9.4.0) | The app's menu switches read from the registry without Qt (read only) |
@@ -5231,7 +5278,7 @@ sector / industry.
 | `gui/jobs_tab.py` (9.1.0) | Scans → Schedule… → Background jobs: the jobs table and the add / edit form (built on first view of the tab); 9.4.0: the refresh kinds and timing notes; 9.4.1: the *Ask at the start…* box |
 | `gui/report_window.py` (9.6.0) | The finished-jobs window (`Trade_Scanner_FH.exe --job-report`): its own process, one per data folder, reads `job_runs/` only; Close marks the list read |
 | `gui/progress_window.py` (9.5.0) | The progress window and its tray icon (`Trade_Scanner_FH.exe --job-progress`): its own process, one per data folder, reads `job_progress/` only |
-| `gui/start_prompt.py` (9.4.1) | The start window of a scheduled refresh: *Run in the background* (the default, also Esc) or *Open the app*, counting down 60 seconds to the background; loaded only by the job runner |
+| `gui/start_prompt.py` (9.4.1) | The start window of a scheduled refresh: *Run in the background* (the default, also Esc), *Open the app* or *Cancel this run* (9.7.0), counting down 60 seconds to the background; loaded only by the job runner |
 | `gui/app_refresh.py` (9.4.0) | Data refreshes inside the open app: the hand-off poll, the refresh thread, the toast / record / reload when done; 9.5.0: starts what runs after it |
 | `gui/revisions_refresh.py` | Refresh / Stop / Coverage for estimate revisions, the passer pre-pass |
 | `gui/multi_pick.py`, `gui/sector_overrides.py` | The name-list picker; Set sector / industry and the overrides list |
@@ -5269,6 +5316,41 @@ therefore refreshes that ticker's attributes at no extra cost, independently
 of whether the sweep ever runs.
 
 ## Changelog
+
+### v9.7.0 — scheduled refreshes repair empty prices, and can be cancelled (2026-12)
+
+- **Empty prices are fetched again.** A nightly update got more than half of a
+  session without prices from Yahoo, which had them an hour later, before the
+  job had even finished. Nothing asked again: a bar counted as current by its
+  date alone, so the gap stayed until the night after the next session (over a
+  weekend, until Monday night). Now an empty newest bar counts as missing; an
+  update tries such tickers once more at its end; a background job goes on
+  testing for up to 3 hours; and the launch update runs for them though no new
+  session has closed. See
+  [Data refreshes without the app](#data-refreshes-without-the-app-940).
+- **Cancel this run.** The window a scheduled refresh asks with has a third
+  button: nothing is updated this time, the jobs that run after it are skipped
+  (the window names them), and the next scheduled run goes ahead. Closing the
+  window still means *Run in the background*.
+- **The Nasdaq calendar sweep gives up after 5 days in a row it can't read.**
+  With Nasdaq not answering, it used to fail all ~129 days one by one, about a
+  minute each. It isn't marked done, so the next refresh tries again. A sweep
+  that ends early no longer records an older report as a ticker's last one.
+- **A scheduled refresh now does and says what the app does.** Comparing the
+  two step by step turned up:
+  - the per-ticker failure reports (*Show Last Zacks / Finviz Failures*) were
+    never written by a scheduled refresh; they are, and the finished-jobs
+    window says why tickers failed (`zacks: 6 errors - 5 HTTP 4xx (…)`);
+  - a weekly sweep that finviz throttled and the app would call *ABORTED* got
+    a tick; it is a warning now;
+  - one ticker's error marked the whole estimate-revisions sweep, and so the
+    job, as failed (the app's log said so too);
+  - a Zacks fill that crashed didn't take the report dates of what it had
+    already saved.
+- **An update that gave up isn't done.** A price update stopped by Yahoo's rate
+  limit says it will retry the rest at the next launch, but was recorded as
+  complete, so the next launch skipped it. The same went for one that crashed
+  in the app. Neither is marked done anymore.
 
 ### v9.6.0 — a finished-jobs window, and the empty-price check fixed (2026-12)
 

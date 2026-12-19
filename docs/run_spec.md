@@ -100,6 +100,11 @@ the finviz attribute and estimate-revisions sweeps when they are due
   - a Zacks block gets new cookies from Firefox, out of sight (9.5.0); if that
     doesn't work, Zacks alone stops;
   - a missing Zacks cookie or Finnhub key skips that source;
+  - Nasdaq not answering for 5 calendar days in a row ends its sweep (9.7.0);
+  - a newest session that came back without prices for many tickers is tried
+    again at the end of the price update, then once more after the earnings
+    (9.7.0; step `empty-prices`). A background job tests again every 15 minutes
+    for up to 3 hours; a typed command doesn't wait;
   - a schema mismatch is refused.
 - **The one-copy guard:** a refresh holds it for its whole run. If the app is
   open, the refresh is **handed to the app**, which runs it and toasts;
@@ -116,7 +121,8 @@ the finviz attribute and estimate-revisions sweeps when they are due
   option for that target; 3 refused (a refresh is running, or `--no-handoff`
   with the app open); 4 the store's schema doesn't match this build.
 - **Scheduled runs (9.4.1):** when the app is closed, a refresh job first asks
-  "Run in the background" or "Open the app" (60 seconds, then the background);
+  "Run in the background", "Open the app" or "Cancel this run" (9.7.0; 60
+  seconds without an answer: the background);
   `--no-prompt` in the job's command turns that off. A typed `refresh` never
   asks. Refresh jobs may run up to 72 hours. 9.5.0: a running job shows a
   progress window in the tray (the README's *Watching a job run*).

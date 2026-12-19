@@ -26,6 +26,7 @@ from .test_v94_refresh_engine import FakeUpdate, _steps, world  # noqa: F401  (f
 D16, D17 = date(2026, 12, 16), date(2026, 12, 17)
 T17 = pd.Timestamp(D17)
 SYMS = [f"T{i:04d}" for i in range(600)]
+_REAL_UPDATE = OU.OhlcvUpdate                    # `world` puts a fake in its place
 
 
 # ======================================================================
@@ -163,6 +164,7 @@ def test_a_stopped_or_rate_limited_pass_is_not_tried_again(night, monkeypatch):
     upd._stop.set()
     upd._finish(600, 0)
     assert len(y.asked) == 600 and upd.waiting_for_prices is False
+    assert not any("testing whether Yahoo" in ln for ln in upd.result.lines)
 
 
 def test_a_failed_second_fetch_keeps_the_first_result(night, monkeypatch):
@@ -387,6 +389,7 @@ def test_stop_ends_the_waiting(waiting):
     waiting["clock"].stop_at = 2
     rep = R.run("daily", job="Daily refresh")
     assert rep["stopped"] is True and len(waiting["clock"].waits) == 2
+    assert WaitingUpdate.made[0].tries == 2, "no further request after Stop"
     assert dict(_steps(rep))["empty-prices"] == "stopped"
     assert dict(_steps(rep))["attributes"] == "stopped"
 
@@ -398,3 +401,25 @@ def test_refresh_ohlcv_on_its_own_does_it_too(waiting):
 
 def test_an_ordinary_night_has_no_such_step(world):
     assert "empty-prices" not in dict(_steps(R.run("daily")))
+
+
+def test_the_real_updater_inside_the_real_refresh(world, night, monkeypatch):
+    """Nothing between them faked: Yahoo is empty for the update, its second
+    try and the first later one, then has everything but two dead names."""
+    from trade_scanner_fh import ticker_universe
+    monkeypatch.setattr(OU, "OhlcvUpdate", _REAL_UPDATE)
+    uni = pd.DataFrame({"symbol": SYMS, "etf": False, "adr": False})
+    uni.to_csv(config.TICKER_CSV, index=False)
+    monkeypatch.setattr(ticker_universe, "refresh_universe", lambda **k: uni)
+    monkeypatch.setattr(config, "REFERENCE_TICKERS", [])
+    monkeypatch.setattr(config, "OHLCV_EMPTY_RETRY_EVERY_MIN", 0.0)      # floored to 1 s
+    y = Yahoo(monkeypatch, priced=lambda s, n: n >= 616 and s not in ("T0001", "T0002"))
+    rep = R.run("daily", R.Options(sweeps=False), job="Daily refresh")
+    step = next(s for s in rep["steps"] if s["name"] == "empty-prices")
+    assert step["counts"] == {"session": "2026-12-17", "repaired": 598, "left": 2, "tries": 2,
+                              "last_bar": {"session": "2026-12-17", "null": 2, "on_session": 600,
+                                           "pct": 0.3}}
+    assert len(y.asked) == 600 + 8 + 8 + 600 and rep["warnings"] == [] and rep["ok"]
+    assert load_suspect_sessions() == {} and OU.empty_bars_waiting() == 0
+    # The next run the same night has nothing to do.
+    assert dict(_steps(R.run("daily", R.Options(sweeps=False))))["ohlcv"] == "skipped"
