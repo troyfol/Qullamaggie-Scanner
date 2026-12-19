@@ -537,13 +537,14 @@ def _empty_prices(run: Run, st: Step, *, wait: bool):
         run.stop_event.wait(every)
         if run.stopped():
             break
+        run.progress(first - left, first, detail="")      # the note is over
     left = len(upd.empty_left)
     st.counts = {"session": str(day), "repaired": first - left, "left": left, "tries": tries}
     health = last_bar_counts(getattr(upd, "health", None))
     if health:
         st.counts["last_bar"] = health
     st.summary = f"{first - left:,} of {first:,} empty {day} bar(s) now have prices"
-    if first > left:
+    if first > left and not run.stopped():
         from .data_engine import rebuild_split_artifacts
         try:                              # they were built from the empty bars
             rebuild_split_artifacts()

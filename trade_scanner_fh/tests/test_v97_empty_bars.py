@@ -376,6 +376,8 @@ def test_the_progress_window_shows_what_is_missing_not_the_last_test(waiting):
     R.run("daily", job="Daily refresh", run_obj=run)
     waits = [s for s in seen if s[2] and "next test at" in s[2]]
     assert [w[:2] for w in waits] == [(0, 300), (0, 300)]
+    after = [seen[seen.index(w) + 1] for w in waits]
+    assert all(a[2] == "" for a in after), "the note goes when the waiting does"
 
 
 def test_a_typed_refresh_tries_once_and_does_not_wait(waiting):
@@ -392,6 +394,22 @@ def test_stop_ends_the_waiting(waiting):
     assert WaitingUpdate.made[0].tries == 2, "no further request after Stop"
     assert dict(_steps(rep))["empty-prices"] == "stopped"
     assert dict(_steps(rep))["attributes"] == "stopped"
+
+
+def test_stop_in_the_middle_of_the_repair_lets_go_at_once(waiting, monkeypatch):
+    real = WaitingUpdate.try_empty_again
+
+    def partly(self):
+        real(self)
+        self.empty_left = SYMS[:100]
+        self.stop_event.set()
+        return True
+    monkeypatch.setattr(WaitingUpdate, "try_empty_again", partly)
+    WaitingUpdate.ready_at = 1
+    rep = R.run("daily", job="Daily refresh")
+    step = next(s for s in rep["steps"] if s["name"] == "empty-prices")
+    assert step["status"] == "stopped" and step["counts"]["repaired"] == 200
+    assert len(waiting["splits"]) == 1, "no minute-long rebuild after Stop; the next launch does it"
 
 
 def test_refresh_ohlcv_on_its_own_does_it_too(waiting):
