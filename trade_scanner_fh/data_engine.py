@@ -1234,10 +1234,11 @@ def _watched_bar_states(combined: pd.DataFrame, watch_dates) -> dict:
 # ── A full download that is shorter than the cache (9.7.1) ─────────────
 
 def _priced_days(df: pd.DataFrame) -> pd.DatetimeIndex:
-    """The calendar days on which `df` has a price."""
+    """The calendar days on which `df` has a price above zero. (Yahoo once sent
+    NFE 326 negative closes; a clean answer without those days is no loss.)"""
     if df is None or df.empty or "Close" not in df.columns:
         return pd.DatetimeIndex([])
-    idx = pd.DatetimeIndex(df.index[df["Close"].notna().to_numpy()])
+    idx = pd.DatetimeIndex(df.index[(df["Close"] > 0).to_numpy()])
     return (idx.tz_localize(None) if idx.tz is not None else idx).normalize()
 
 

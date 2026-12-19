@@ -100,6 +100,20 @@ def test_empty_prices_do_not_count_as_history(store, monkeypatch, tmp_path):
     assert _read(tmp_path)["Close"].notna().all()
 
 
+def test_days_with_impossible_prices_are_no_history(store, monkeypatch, tmp_path):
+    """NFE, 2026-12-14: 326 cached closes were negative (a fault at Yahoo). The
+    repair dropped them and got the rest right; that must stay possible."""
+    store(dates=YEAR)
+    p = tmp_path / "T.parquet"
+    df = pd.read_parquet(p)
+    df.iloc[:80, df.columns.get_loc("Close")] = -18.0
+    df.to_parquet(p)
+    _yahoo(monkeypatch, days=YEAR[80:], close=103.0)
+    res = data_engine.rebuild_ticker("T")
+    assert res.status == "ok" and not res.history_kept
+    assert len(_read(tmp_path)) == len(YEAR) - 80 and (_read(tmp_path)["Close"] > 0).all()
+
+
 def test_the_trim_to_the_history_window_is_not_a_loss(store, monkeypatch, tmp_path):
     """A cache older than the window (1,332 days) shrinks to it at a full pull."""
     monkeypatch.setattr(config, "OHLCV_HISTORY_YEARS", 1)
