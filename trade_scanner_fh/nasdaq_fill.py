@@ -99,6 +99,7 @@ def bulk_fill_nasdaq(
     days_back: int = 90,
     days_forward: int = 90,
     delay: float = 1.0,
+    on_give_up=None,
 ) -> tuple[int, int]:
     """Populate earnings_dates.parquet by sweeping the Nasdaq earnings
     calendar one day at a time via the finance-calendars package.
@@ -108,6 +109,11 @@ def bulk_fill_nasdaq(
 
     Returns ``(filled_count, error_count)``. Days Nasdaq has not published
     yet are not errors (9.4.0): they are counted and logged apart.
+
+    9.7.0: ``config.NASDAQ_CONSEC_FAIL_LIMIT`` days in a row that can't be
+    read end the sweep. The days left untried count as errors, so it can't
+    pass for a finished one, and ``on_give_up(failed_in_a_row, untried)`` is
+    called for the caller to say so.
     """
     universe_set = set(universe_symbols) - blacklist
     today = date.today()
@@ -129,16 +135,31 @@ def bulk_fill_nasdaq(
     ticker_dates: dict[str, list[date]] = {}
     raw_rows: list[dict] = []
     errors = 0
+    in_a_row = 0
+    limit = int(config.NASDAQ_CONSEC_FAIL_LIMIT)
+    ended_before: Optional[date] = None      # the first day never asked about
     unpublished: list[date] = []
     run_id = earnings_raw.new_run_id()
 
     for i, day in enumerate(dates):
         if stop_flag and stop_flag[0]:
             log.info("Nasdaq bulk fill stopped at day %d/%d", i, total)
+            ended_before = day
+            break
+        if limit > 0 and in_a_row >= limit:
+            untried = total - i
+            log.warning("Nasdaq bulk fill: %d calendar days in a row could not be "
+                        "read - giving up, %d of %d day(s) not tried",
+                        in_a_row, untried, total)
+            errors += untried
+            ended_before = day
+            if on_give_up:
+                on_give_up(in_a_row, untried)
             break
 
         try:
             df = fetch_calendar_day(day)
+            in_a_row = 0
             if df is None:
                 unpublished.append(day)
             elif not df.empty:
@@ -154,6 +175,7 @@ def bulk_fill_nasdaq(
         except Exception as exc:
             log.info("Nasdaq calendar %s could not be read: %s", day.isoformat(), exc)
             errors += 1
+            in_a_row += 1
 
         if progress_cb:
             progress_cb(i + 1, total)
@@ -170,12 +192,18 @@ def bulk_fill_nasdaq(
     # Convert collected (ticker → [dates]) into last/next consumer rows.
     now = datetime.now()
     new_rows: list[dict] = []
+    # 9.7.0: days are asked oldest first, so a sweep that ended before today
+    # may hold a ticker's older report and not its newest. It didn't learn
+    # `last_earnings` then (NaT never overwrites a known date).
+    knows_last = ended_before is None or ended_before > today
     for ticker, er_dates in ticker_dates.items():
         er_sorted = sorted(er_dates)
         past = [d for d in er_sorted if d <= today]
         future = [d for d in er_sorted if d > today]
-        last_e = pd.Timestamp(past[-1]) if past else pd.NaT
+        last_e = pd.Timestamp(past[-1]) if past and knows_last else pd.NaT
         next_e = pd.Timestamp(future[0]) if future else pd.NaT
+        if pd.isna(last_e) and pd.isna(next_e):
+            continue
         new_rows.append({
             "ticker": ticker,
             "last_earnings": last_e,

@@ -42,6 +42,7 @@ from .. import __version__, config, finnhub_client, scan_history
 from .. import hotkey as hotkey_mod
 from .. import periods, scoring
 from .. import refresh_state
+from ..ohlcv_update import empty_bars_waiting
 from ..data_engine import (
     cached_symbols, check_schema_version, describe_suspect_session,
     load_ohlcv, load_suspect_sessions, rebuild_ticker, reference_sessions,
@@ -2247,7 +2248,16 @@ class MainWindow(QMainWindow):
             and getattr(self._update_worker, "_stop", None) is not None
             and self._update_worker._stop.is_set()
         )
-        if not stopped:
+        # 9.7.0: one that crashed, or gave up on a rate limit, didn't complete
+        # either. Both used to be stamped, so the next launch skipped the rest
+        # ("Will retry remaining on next launch" never did).
+        unfinished = any(getattr(self._update_worker, attr, False) is True
+                         for attr in ("gave_up", "crashed"))
+        if unfinished:
+            self.log_panel.write_line(
+                "The OHLCV update did not finish; the next launch, or Data > Force "
+                "OHLCV Refresh, carries on with what is left.")
+        elif not stopped:
             self._stamp_ohlcv_run_now()
 
         # Daily Nasdaq calendar sweep (own cadence) + earnings smart
@@ -5559,12 +5569,17 @@ class MainWindow(QMainWindow):
             log.debug("Bad last_ohlcv_run_iso value: %r", last_iso)
             return True
 
-        verb = "running" if due else "current — skipping update"
+        # 9.7.0: no new close, but the last update left many tickers without a
+        # price on the newest session: fetch those (BUG-9.6.0-02).
+        waiting = 0 if due else empty_bars_waiting()
+        verb = ("running" if due else
+                f"{waiting:,} ticker(s) still have no price on the newest session, "
+                f"fetching them again" if waiting else "current — skipping update")
         self.log_panel.write_line(
             f"OHLCV: last completed update {last.isoformat(timespec='minutes')}; "
             f"last market close {close.isoformat(timespec='minutes')} → {verb}."
         )
-        return due
+        return due or bool(waiting)
 
     def _stamp_ohlcv_run_now(self) -> None:
         """Record the current time as the most recent COMPLETED OHLCV

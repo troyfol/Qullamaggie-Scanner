@@ -381,7 +381,8 @@ def cmd_schedule(args) -> int:
             recs = jobs.recent_runs(args.name, args.last)
             if not args.quiet:
                 for r in recs:
-                    how = "skipped" if r.get("skipped") else f"exit {r.get('exit_code')}"
+                    how = ("skipped" if r.get("skipped") else "cancelled"
+                           if r.get("cancelled") else f"exit {r.get('exit_code')}")
                     _err(f"  {r.get('started')}  {how}  {r.get('summary')}")
             _emit({"ok": True, "exit_code": 0, "runs": recs})
         elif act == "progress":

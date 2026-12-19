@@ -56,7 +56,7 @@ def world(tmp_parquets, monkeypatch):
     monkeypatch.setattr(data_engine, "rebuild_split_artifacts",
                         rec("splits", lambda: {"anchors": 2, "seam_tickers": 1}))
 
-    def nasdaq(syms, black, progress_cb=None, stop_flag=None):
+    def nasdaq(syms, black, progress_cb=None, stop_flag=None, on_give_up=None):
         progress_cb(130, 130)
         return 4, 0
     monkeypatch.setattr(nasdaq_fill, "bulk_fill_nasdaq", rec("nasdaq", nasdaq))

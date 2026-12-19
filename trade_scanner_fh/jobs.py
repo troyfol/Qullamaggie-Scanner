@@ -826,6 +826,9 @@ def _prune(folder: Path) -> None:
 # the same update and offers the weekly sweeps as usual. With the app open
 # there is no question (the refresh is handed to the app), a typed command
 # line never asks, and `--no-prompt` in a job's command turns it off.
+# 9.7.0: "Cancel this run" (owner, 2026-12-19) ends it there: nothing is
+# updated, the jobs that follow it are skipped as after a stop, and the next
+# scheduled run goes ahead as usual.
 # `_ASK(job, seconds)` shows the window (gui.start_prompt; tests seal it).
 
 _ASK = None
@@ -837,14 +840,14 @@ def _default_ask(job: "Job", seconds: int) -> str:
     except Exception:                                  # no Qt here: never ask
         return "background"
     try:
-        return ask(job.name, seconds=seconds)
+        return ask(job.name, seconds=seconds, after=[j.name for j in followers(job.name)])
     except Exception as exc:                           # noqa: BLE001
         log.warning("start prompt failed (%s); running in the background", exc)
         return "background"
 
 
 def start_choice(job: "Job") -> str:
-    """"app", "background", or "clicked" for this run of `job` (see above).
+    """"app", "cancel", "background", or "clicked" for this run of `job` (see above).
     "clicked" (9.5.0) = someone chose the background, so the progress window
     may open on screen; "background" = nobody answered, or nothing asked."""
     if job.command != "refresh" or "--no-prompt" in job.argv or job.after:
@@ -854,7 +857,7 @@ def start_choice(job: "Job") -> str:
         return "background"            # the app is open: the refresh is handed to it
     ask = _ASK if _ASK is not None else _default_ask
     answer = ask(job, PROMPT_SECONDS)
-    return answer if answer in ("app", "clicked") else "background"
+    return answer if answer in ("app", "clicked", "cancel") else "background"
 
 
 DETACHED_PROCESS = 0x00000008
@@ -1105,6 +1108,29 @@ def _opened_app_instead(job: "Job", folder: Path, stamp: str, started: datetime)
     return code
 
 
+def _cancelled_at_start(job: "Job", folder: Path, stamp: str, started: datetime) -> int:
+    """"Cancel this run" in the start window (9.7.0): nothing ran. A record and
+    no toast - whoever pressed it is looking at the screen. What follows the
+    job is skipped, as after a stop."""
+    chain = follow(job.name, ok=False, why="was cancelled")
+    finished = datetime.now()
+    record = {"job": job.name, "argv": list(job.argv),
+              "started": started.isoformat(timespec="seconds"),
+              "finished": finished.isoformat(timespec="seconds"),
+              "seconds": round((finished - started).total_seconds(), 1),
+              "exit_code": 0, "ok": True, "cancelled": True,
+              "summary": with_note(f"{job.name}: cancelled at the start - nothing was updated",
+                                   chain.pop("note")),
+              "toast_shown": None}
+    if any(chain.values()):
+        record["chain"] = {k: v for k, v in chain.items() if v}
+    with contextlib.suppress(OSError):
+        _config().atomic_write_text(folder / f"{stamp}.json",
+                                    json.dumps(record, indent=1, default=str))
+        _prune(folder)
+    return 0
+
+
 def _view_later(*, show: bool):
     """Bring up the progress window for a job that lasts: at once when someone
     just chose the background, else after VIEW_DELAY_SEC, in the tray. Returns
@@ -1143,6 +1169,8 @@ def run_job(name: str, *, toast: bool = True) -> int:
     choice = start_choice(job)
     if choice == "app":
         return _opened_app_instead(job, folder, stamp, started)
+    if choice == "cancel":
+        return _cancelled_at_start(job, folder, stamp, started)
     log_path = folder / f"{stamp}.log"
     out_path = folder / f"{stamp}.out.json"
     captured = io.StringIO()

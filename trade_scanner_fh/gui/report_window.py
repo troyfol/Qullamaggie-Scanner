@@ -41,7 +41,8 @@ MAX_SCREEN_SHARE = 0.75          # of the screen's height, before it scrolls
 
 _COLOR = {jr.OK: theme.TEXT, jr.WARNING: theme.STAR, jr.FAILED: theme.DISPLAY_TEXT,
           jr.STOPPED: theme.DISPLAY_TEXT, jr.SKIPPED: theme.MUTED,
-          jr.HANDED: theme.MUTED, jr.OPENED: theme.MUTED}
+          jr.HANDED: theme.MUTED, jr.OPENED: theme.MUTED,
+          jr.CANCELLED: theme.MUTED}
 
 
 class RunCard(QFrame):

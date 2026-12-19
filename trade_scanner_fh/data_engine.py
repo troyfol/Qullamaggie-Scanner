@@ -222,10 +222,35 @@ def _footer_span(path: Path) -> Optional[tuple[pd.Timestamp, pd.Timestamp, int]]
     Returns None when the file is empty, has no ``Date`` column, or was written
     without statistics.
     """
+    md = _read_footer(path)
+    return None if md is None else _span_of_footer(md)
+
+
+def _read_footer(path: Path):
     try:
-        md = pq_reader.read_metadata(path)
+        return pq_reader.read_metadata(path)
     except Exception:
         return None
+
+
+def _footer_has_empty_close(md) -> bool:
+    """Does the file hold a Close without a value anywhere? (9.7.0) From the
+    footer's null count, so it costs nothing on top of the span. A file written
+    without that statistic says yes: the caller then looks at the bar itself."""
+    try:
+        idx = md.schema.to_arrow_schema().get_field_index("Close")
+        if idx < 0:
+            return False
+        for rg in range(md.num_row_groups):
+            st = md.row_group(rg).column(idx).statistics
+            if st is None or not st.has_null_count or st.null_count > 0:
+                return True
+        return False
+    except Exception:
+        return True
+
+
+def _span_of_footer(md) -> Optional[tuple[pd.Timestamp, pd.Timestamp, int]]:
     try:
         if md.num_rows == 0:
             return None
@@ -654,7 +679,7 @@ def describe_suspect_session(key: str, entry: dict) -> str:
     )
 
 
-def cached_spans(symbols: list[str]) -> dict:
+def cached_spans(symbols: list[str], *, empty_close: Optional[set] = None) -> dict:
     """``{symbol: (first, last, rows) | None}`` — ONE footer read per symbol.
 
     The launch path needs a file's last date (staleness) and its first date +
@@ -662,12 +687,41 @@ def cached_spans(symbols: list[str]) -> dict:
     once and share: the sweep measured 10.6 ms/file COLD across 11,854 files
     (~125 s), which is disk seek, not parsing — paying it twice would put two
     minutes on every launch for nothing.
+
+    ``empty_close`` (9.7.0): a set to add the symbols to whose file holds a
+    Close without a value, from the same footer. `empty_newest_bars` then only
+    opens those.
     """
     out: dict = {}
     for sym in symbols:
         p = _parquet_path(sym)
-        out[sym] = _footer_span(p) if p.exists() else None
+        md = _read_footer(p) if p.exists() else None
+        out[sym] = None if md is None else _span_of_footer(md)
+        if empty_close is not None and md is not None and _footer_has_empty_close(md):
+            empty_close.add(sym)
     return out
+
+
+def newest_close_is_empty(symbol: str) -> bool:
+    """Is the ticker's newest cached bar there but without a price? (9.7.0)"""
+    try:
+        df = pd.read_parquet(_parquet_path(symbol), columns=["Close"])
+    except Exception:
+        return False
+    return bool(len(df) and pd.isna(df["Close"].iloc[-1]))
+
+
+def empty_newest_bars(symbols, day, spans: dict, empty_close: set) -> list[str]:
+    """The tickers whose newest bar is `day`'s and has no price (9.7.0).
+
+    Staleness is judged by a file's last DATE, so such a ticker looked current
+    until the next session: the 2026-12-17 bars that came back empty stayed
+    empty all of the next day (BUG-9.6.0-02). The update now fetches them
+    again. ``spans`` / ``empty_close`` come from `cached_spans`."""
+    want = _naive_day(day)
+    return [s for s in symbols
+            if s in empty_close and spans.get(s) is not None
+            and _naive_day(spans[s][1]) == want and newest_close_is_empty(s)]
 
 
 def find_interior_gaps(

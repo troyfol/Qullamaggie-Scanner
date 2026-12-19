@@ -327,7 +327,7 @@ def test_normal_update_passes_no_forced_window(_qapp, monkeypatch):
     ordinary staleness path and forward force_start=None."""
     from trade_scanner_fh.gui import workers as workers_mod
 
-    monkeypatch.setattr(OU, "cached_spans", lambda syms: {})
+    monkeypatch.setattr(OU, "cached_spans", lambda syms, **k: {})
     monkeypatch.setattr(OU, "_last_cached_date", lambda s: None)
 
     worker = workers_mod.UpdateWorker(["AAA"])

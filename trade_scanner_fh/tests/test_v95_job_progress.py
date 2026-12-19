@@ -435,10 +435,14 @@ def test_the_countdown_and_a_click_are_told_apart(_qapp, monkeypatch):
     from trade_scanner_fh.gui import start_prompt as sp
     real = sp.build
     boxes = []
-    monkeypatch.setattr(sp, "build", lambda n, s: boxes.append(real(n, s)) or boxes[-1])
+    monkeypatch.setattr(sp, "build", lambda n, s, after=(): boxes.append(real(n, s, after)) or boxes[-1])
     for pick, want in ((1, sp.CLICKED), (2, sp.APP)):
         QTimer.singleShot(50, lambda i=pick: boxes[-1][i].click())
         assert sp.ask("D", seconds=60) == want
+    QTimer.singleShot(50, lambda: boxes[-1][0].cancel_run_button.click())
+    assert sp.ask("D", seconds=60) == sp.CANCEL             # 9.7.0
+    QTimer.singleShot(50, lambda: boxes[-1][0].close())     # the window's own X
+    assert sp.ask("D", seconds=60) == sp.CLICKED
     assert sp.ask("D", seconds=1) == sp.BACKGROUND          # counted down by itself
 
 

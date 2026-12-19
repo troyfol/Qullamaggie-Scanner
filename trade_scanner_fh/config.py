@@ -889,6 +889,18 @@ OHLCV_NAN_MIN_SAMPLE = 100
 OHLCV_NAN_BURST_WINDOW = 400
 OHLCV_NAN_BURST_WARN_PCT = 25.0
 
+# 9.7.0 (BUG-9.6.0-02): the second try. Yahoo serves the newest session without
+# prices for a while on some evenings and nights, then puts it right: the
+# 2026-12-18 00:00-02:03 run got 80% empty bars until about 01:25 and normal
+# ones after. So an update that ends suspect tests this many of the empty
+# tickers, the most-traded first, and when at least half now have a price it
+# fetches all of the empty ones again.
+OHLCV_EMPTY_RETRY_PROBE = 8
+# A scheduled refresh that is told "still empty" tests again this often, for at
+# most this long (owner, 2026-12-19), before it leaves them to the next update.
+OHLCV_EMPTY_RETRY_EVERY_MIN = 15
+OHLCV_EMPTY_RETRY_MAX_HOURS = 3.0
+
 # -- Suspect-session watch (v8.0.1) ----------------------------------------
 # A session the warning above flags is written here, with the list of tickers
 # whose bar on it was null, and every later OHLCV run re-checks exactly those
@@ -1440,6 +1452,11 @@ NASDAQ_REFRESH_DAYS = 1
 # sweep failed 130 of 130 days (no network) and was still stamped, so the day's
 # dates were never retried. A larger failure share leaves the sweep due.
 NASDAQ_SWEEP_MAX_FAIL_FRACTION = 0.10
+# 9.7.0 (BUG-9.6.0-01): the sweep gives up after this many calendar days in a
+# row that could not be read, like Zacks does. A day that times out costs about
+# a minute (30 s, a 5 s wait, one retry), so on 2026-12-18, with Nasdaq not
+# answering at all, the sweep spent 2 h 05 min failing 129 times.
+NASDAQ_CONSEC_FAIL_LIMIT = 5
 # v9.0.0 (README open issue 13): when the calendar's last report (as of the
 # scan end) is more than this many days newer than every captured quarter, the
 # quarter is treated as reported-but-uncaptured: Last Report Date shows the

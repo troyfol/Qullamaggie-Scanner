@@ -31,10 +31,10 @@ VIEWER_KEY = "viewer"                # the results window's own one-copy mutex
 FIRST_LOOK_HOURS = 24                # with no marker yet: the last day's runs
 MAX_LISTED = 200                     # a window never lists more than this
 
-OK, WARNING, FAILED, STOPPED, SKIPPED, HANDED, OPENED = (
-    "ok", "warning", "failed", "stopped", "skipped", "handed", "opened")
+OK, WARNING, FAILED, STOPPED, SKIPPED, HANDED, OPENED, CANCELLED = (
+    "ok", "warning", "failed", "stopped", "skipped", "handed", "opened", "cancelled")
 MARK = {OK: "✓", WARNING: "!", FAILED: "✗", STOPPED: "■", SKIPPED: "–",
-        HANDED: "→", OPENED: "→"}
+        HANDED: "→", OPENED: "→", CANCELLED: "–"}
 STEP_MARK = {"ok": "✓", "warning": "!", "failed": "✗", "stopped": "■", "skipped": "–"}
 
 
@@ -132,6 +132,8 @@ def state(entry: dict) -> str:
     rec, out = entry["record"], entry.get("output") or {}
     if rec.get("skipped"):
         return SKIPPED
+    if rec.get("cancelled"):
+        return CANCELLED
     if rec.get("handed_off"):
         return HANDED
     if rec.get("opened_app"):
@@ -169,6 +171,25 @@ def _plural(n, word: str) -> str:
     return f"{n:,} {word}" + ("" if n == 1 else "s")
 
 
+_KIND_WORDS = {"not_found": "not covered", "empty": "not covered", "http_4xx": "HTTP 4xx",
+               "http_5xx": "HTTP 5xx", "http_429": "rate limited"}
+
+
+def _failure_text(src: dict) -> str:
+    """9.7.0: 'why' behind a source's errors: '5 HTTP 4xx (AAA, BBB, ...), 1
+    network (CCC)', the most common first."""
+    named = src.get("failures")
+    if not isinstance(named, dict) or not named:
+        return ""
+    counts = src.get("failure_counts") or {}
+    bits = []
+    for kind in sorted(named, key=lambda k: -int(counts.get(k, len(named[k])))):
+        n, tickers = int(counts.get(kind, len(named[kind]))), [str(t) for t in named[kind][:8]]
+        word = _KIND_WORDS.get(kind, kind.replace("_", " "))
+        bits.append(f"{n:,} {word} ({', '.join(tickers)}{', ...' if n > len(tickers) else ''})")
+    return ", ".join(bits)
+
+
 def _step_lines(step: dict) -> list:
     status = step.get("status") or "ok"
     title = step.get("title") or step.get("name") or "step"
@@ -189,14 +210,17 @@ def _step_lines(step: dict) -> list:
         more = counts.get("errors", len(failed))
         tail = f" and {more - 10:,} more" if isinstance(more, int) and more > 10 else ""
         lines.append(f"    failed: {', '.join(map(str, failed[:10]))}{tail}")
-    for name, src in (counts.get("sources") or {}).items():
-        if isinstance(src, dict) and (src.get("errors") or src.get("stopped")):
+    sources = counts.get("sources") or ({counts["source"]: counts} if counts.get("source") else {})
+    for name, src in sources.items():
+        if isinstance(src, dict) and (src.get("errors") or src.get("stopped")
+                                      or src.get("failures")):
             bits = []
             if src.get("errors"):
                 bits.append(_plural(src["errors"], "error"))
             if src.get("stopped"):
                 bits.append("stopped")
-            lines.append(f"    {name}: {', '.join(bits)}")
+            why = _failure_text(src)
+            lines.append(f"    {name}: {', '.join(bits)}" + (" - " if bits and why else "") + why)
     return lines
 
 

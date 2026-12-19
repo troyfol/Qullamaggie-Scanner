@@ -7,6 +7,11 @@ rate-limited download with backoff, the anomaly report, the interior-gap
 repair (liquid names first), the null last-bar health check and the
 suspect-session re-check.
 
+9.7.0 (BUG-9.6.0-02): a newest bar without a price is missing, not current, so
+any later update fetches it again; and an update that ends with many of them
+tries once more right away (`_second_try`). A scheduled refresh keeps trying
+for a while (`try_empty_again`, refresh.py).
+
 The app's `gui.workers.UpdateWorker` is `QThread` + this class and turns the
 four `_emit_*` hooks into its signals, so the app behaves exactly as before.
 The command line's `refresh` (and a scheduled refresh job) uses
@@ -27,7 +32,8 @@ import pandas as pd
 from . import config
 from .data_engine import (
     _last_cached_date, cached_spans, clear_ohlcv_cache, download_many,
-    download_one, find_interior_gaps, load_suspect_sessions, median_dollar_volume,
+    download_one, empty_newest_bars, find_interior_gaps, load_suspect_sessions,
+    median_dollar_volume,
     rebuild_ticker, record_gap_attempts, reference_sessions,
     save_suspect_sessions, select_gap_rebuilds, summarize_last_bar_health,
     trading_days_back, update_suspect_sessions, watched_session_days,
@@ -78,6 +84,19 @@ def target_session(now_et: Optional[datetime] = None):
     return config.most_recent_trading_day(day)
 
 
+def empty_bars_waiting() -> int:
+    """How many tickers of the newest session an earlier update left without a
+    price (the flagged list, 9.7.0); 0 when that session isn't flagged. The
+    launch gate of the app and of the daily refresh treats them as an update
+    that is due, though no market close has happened since the last one."""
+    try:
+        entry = load_suspect_sessions().get(target_session().isoformat())
+        return len((entry or {}).get("still_null") or ())
+    except Exception as exc:              # a reminder list never stops a launch
+        log.debug("flagged bars not read: %s", exc)
+        return 0
+
+
 class OhlcvUpdater:
     """Incrementally updates OHLCV parquet files (the body of the app's
     `UpdateWorker`, 9.4.0). Reports through four hooks a subclass overrides:
@@ -126,6 +145,23 @@ class OhlcvUpdater:
         self._through = None
         self._judge_through = None
         self.health = None
+        # 9.7.0. `gave_up`: a rate limit ended the download pass early;
+        # `crashed`: it raised. Neither is a finished update, so neither may
+        # be stamped as one. `empty_left`: tickers of `_empty_day` that still
+        # have no price, most-traded first; `waiting_for_prices`: there are
+        # many of them, so it is worth asking again later.
+        self.gave_up = False
+        self.crashed = False
+        self.empty_left: list[str] = []
+        self.waiting_for_prices = False
+        self._empty_day = None
+        self._tried_again = 0
+        self._now_priced = 0
+
+    @property
+    def empty_day(self):
+        """The session `empty_left` is about, as a date (None: none)."""
+        return None if self._empty_day is None else self._empty_day.date()
 
     def request_stop(self):
         self._stop.set()
@@ -147,6 +183,7 @@ class OhlcvUpdater:
             self._do_update()
         except Exception as exc:
             log.error("UpdateWorker crashed: %s", exc, exc_info=True)
+            self.crashed = True
             self._emit_log(f"OHLCV update error: {exc}")
             self._emit_finished(0, 0)
 
@@ -174,7 +211,8 @@ class OhlcvUpdater:
         # (needs first + last + row count). Measured 10.6 ms/file cold across
         # 11,854 files, so reading the same footers twice would add ~2 minutes
         # to every launch.
-        self._spans = cached_spans(self.symbols)
+        holed: set = set()
+        self._spans = cached_spans(self.symbols, empty_close=holed)
 
         stale = []
         missing = []
@@ -196,15 +234,23 @@ class OhlcvUpdater:
                 if last < target:
                     stale.append(sym)
 
-        to_update = stale + missing
+        # 9.7.0: a bar without a price isn't data. Judged by date alone, the
+        # 2026-12-17 bars that came back empty looked current until the next
+        # session (BUG-9.6.0-02).
+        empty = empty_newest_bars(self.symbols, target, self._spans, holed)
+        if empty and not (stale or missing):
+            return self._fetch_only_empty(empty)
+
+        to_update = stale + missing + empty
         if not to_update:
             self._emit_log("OHLCV data is up to date.")
             log.info("OHLCV data is up to date.")
             self._emit_finished(0, 0)
             return
 
-        msg = (f"OHLCV update: {len(stale)} stale, {len(missing)} missing "
-               f"-> updating {len(to_update)} tickers...")
+        msg = (f"OHLCV update: {len(stale)} stale, {len(missing)} missing"
+               + (f", {len(empty)} without a price on {target_date}" if empty else "")
+               + f" -> updating {len(to_update)} tickers...")
         self._emit_log(msg)
         log.info(msg)
 
@@ -264,8 +310,118 @@ class OhlcvUpdater:
         updated, errors = self._download_pass(to_update, force_start=force_start)
         self._finish(updated, errors)
 
-    def _download_pass(self, to_update: list[str], *,
-                       force_start=None) -> tuple[int, int]:
+    # ── Newest bars without a price (9.7.0, BUG-9.6.0-02) ─────────────
+
+    def _fetch_only_empty(self, empty: list[str]) -> None:
+        """Every ticker has a bar for the newest session, but these have no
+        price on it: fetch them again. A few are simply fetched; for many, a
+        test of the most-traded ones first says whether Yahoo has them yet."""
+        day = self._through
+        msg = (f"OHLCV update: every ticker is at {day}, but {len(empty):,} have no "
+               f"price on it -> fetching those again...")
+        self._emit_log(msg)
+        log.info(msg)
+        if len(empty) <= config.OHLCV_NAN_MIN_SAMPLE:
+            self._finish(*self._download_pass(empty), try_again=False)
+            return
+        self._empty_day = pd.Timestamp(day)
+        self.empty_left = self._most_traded_first(empty)
+        if self._fetch_empty():
+            self._finish(self._now_priced, 0, try_again=False)
+        else:
+            self.waiting_for_prices = not self._stop.is_set()
+            self._emit_finished(0, 0)
+
+    def _most_traded_first(self, symbols: list[str]) -> list[str]:
+        volume = {}
+        for sym in symbols:
+            if self._stop.is_set():
+                break
+            volume[sym] = median_dollar_volume(sym) or 0.0
+        return sorted(symbols, key=lambda s: -volume.get(s, 0.0))
+
+    def _second_try(self) -> None:
+        """The pass ended with many newest bars empty. Yahoo may have put them
+        right meanwhile (2026-12-18: empty until about 01:25, the pass ended
+        02:03), so try those tickers once more before judging the run."""
+        if self._judge_through is None or self._stop.is_set() or self.gave_up:
+            return
+        health = summarize_last_bar_health(self._results, through=self._judge_through)
+        if not health.is_suspect():
+            return
+        day = health.session
+        empty = [r.symbol for r in self._results
+                 if getattr(r, "status", None) == "ok" and r.last_bar_date == day
+                 and r.last_bar_nan]
+        self._emit_log(f"{len(empty):,} of {health.total:,} tickers came back without a "
+                       f"price on {day.date()}: testing whether Yahoo has them now...")
+        self._empty_day = day
+        self.empty_left = self._most_traded_first(empty)
+        self._fetch_empty()
+
+    def _fetch_empty(self) -> bool:
+        """Test a few of `empty_left`; when Yahoo has prices, fetch them all.
+        Returns whether it had. Never writes a bar after the judged session,
+        never overwrites a priced one, and leaves the run's own error list and
+        verdict alone."""
+        day, todo = self._empty_day, list(self.empty_left)
+        sample = todo[:max(1, int(config.OHLCV_EMPTY_RETRY_PROBE))]
+        keep = (self._through, self.overwrite, list(self._failed_tickers), self.gave_up)
+        self._through, self.overwrite = self._judge_through, False
+        try:
+            before = len(self._results)
+            self._download_pass(sample, label="Test")
+            priced = sum(1 for r in self._results[before:] if _priced_on(r, day))
+            ready = priced * 2 >= len(sample)
+            if ready and not self._stop.is_set():
+                rest = todo[len(sample):]
+                self._emit_log(f"Yahoo has {day.date()} prices now ({priced} of {len(sample)} "
+                               f"tested): fetching {len(rest):,} more ticker(s), the "
+                               f"most-traded first...")
+                self._download_pass(rest, label="Empty bars")
+            elif not ready:
+                self._emit_log(f"Yahoo still has no {day.date()} prices "
+                               f"({priced} of {len(sample)} tested).")
+        finally:
+            self._through, self.overwrite, self._failed_tickers, self.gave_up = keep
+        self._keep_latest_results()
+        have = {r.symbol for r in self._results if _priced_on(r, day)}
+        self.empty_left = [s for s in todo if s not in have]
+        self._tried_again = max(self._tried_again, len(todo))
+        self._now_priced += len(todo) - len(self.empty_left)
+        return ready
+
+    def _keep_latest_results(self) -> None:
+        """One result a ticker: a second fetch that worked replaces the first in
+        place, so the checks judge what is on disk, in the order of the run."""
+        at: dict = {}
+        out: list = []
+        for r in self._results:
+            sym = getattr(r, "symbol", None)
+            if sym not in at:
+                at[sym] = len(out)
+                out.append(r)
+            elif getattr(r, "status", None) == "ok":
+                out[at[sym]] = r
+        self._results = out
+
+    def try_empty_again(self) -> bool:
+        """A later try at the bars that were still empty (a scheduled refresh,
+        every OHLCV_EMPTY_RETRY_EVERY_MIN). Returns whether any got a price;
+        `waiting_for_prices` says whether another try is worth it."""
+        if not self.empty_left or self._stop.is_set():
+            self.waiting_for_prices = False
+            return False
+        before = self._now_priced
+        if self._fetch_empty():
+            health = self._report_last_bar_health()
+            self._update_suspect_sessions(health)
+            self.waiting_for_prices = bool(
+                health is not None and health.is_suspect() and self.empty_left)
+        return self._now_priced > before
+
+    def _download_pass(self, to_update: list[str], *, force_start=None,
+                       label: str = "OHLCV update") -> tuple[int, int]:
         """Run the batched, rate-limited download loop over ``to_update``.
 
         Shared by the ordinary incremental update and the deep refresh so both
@@ -319,16 +475,16 @@ class OhlcvUpdater:
                 self._emit_progress(completed, total)
             if completed % 200 == 0 or completed == total:
                 self._emit_log(
-                    f"OHLCV update: {completed}/{total} "
+                    f"{label}: {completed}/{total} "
                     f"({updated} ok, {errors} err)"
                 )
-                log.info("OHLCV update: %d/%d (%d ok, %d err)",
+                log.info("%s: %d/%d (%d ok, %d err)", label,
                          completed, total, updated, errors)
 
         batch_start = 0
         while batch_start < total:
             if self._stop.is_set():
-                self._emit_log(f"OHLCV update stopped at {completed}/{total}")
+                self._emit_log(f"{label} stopped at {completed}/{total}")
                 break
 
             batch = to_update[batch_start:batch_start + BATCH_SIZE]
@@ -399,14 +555,23 @@ class OhlcvUpdater:
                         f"Stopping update. Will retry remaining on next launch."
                     )
                     log.warning("Rate limit persists, stopping update")
+                    # 9.7.0: not a finished update (see `gave_up`). It used to be
+                    # stamped as one, so the next launch skipped what was left.
+                    self.gave_up = True
                     break
 
         return updated, errors
 
-    def _finish(self, updated: int, errors: int) -> None:
-        """End-of-run reporting shared by both update modes: anomaly
-        persistence, the null last-bar health check, the interior gap sweep,
-        and the completion signal."""
+    def _finish(self, updated: int, errors: int, *, try_again: bool = True) -> None:
+        """End-of-run reporting shared by both update modes: the second try at
+        empty newest bars (9.7.0), anomaly persistence, the null last-bar
+        health check, the interior gap sweep, and the completion signal."""
+        if try_again:
+            try:
+                self._second_try()
+            except Exception as exc:  # a repair must never break the update
+                log.warning("second try at the empty bars failed: %s", exc, exc_info=True)
+
         # Audit 2026-08-16 (F12): persist what `validate_ticker` found instead
         # of logging it at INFO and dropping it on the floor.
         try:
@@ -455,12 +620,17 @@ class OhlcvUpdater:
                + (f", {nonpos_bars:,} bar(s) with a close <= 0 not written "
                   f"({nonpos_tickers:,} ticker(s))" if nonpos_bars else "")
                + (f", {late_bars:,} bar(s) dated after {self._through} not written "
-                  f"({late_tickers:,} ticker(s))" if late_bars else ""))
+                  f"({late_tickers:,} ticker(s))" if late_bars else "")
+               + (f", {self._now_priced:,} of {self._tried_again:,} empty bar(s) priced by a "
+                  f"second fetch" if self._tried_again and try_again else ""))
         self._emit_log(msg)
         log.info(msg)
 
         health = self._report_last_bar_health()
         self._update_suspect_sessions(health)
+        self.waiting_for_prices = bool(
+            self.empty_left and not self._stop.is_set()
+            and health is not None and health.is_suspect())
 
         self._emit_error_tickers(self._failed_tickers)
         self._emit_finished(updated, errors)
@@ -515,11 +685,11 @@ class OhlcvUpdater:
                 f"drops out of scans, and RS reads blank if a benchmark is "
                 f"among them. The provider was serving an unsettled bar — "
                 f"treat EVERY ticker's {session} bar as suspect, not only the "
-                f"null ones (their Volume is typically understated too). Once "
-                f"the session has settled, run Data > Deep OHLCV Refresh over "
-                f"the whole store to repair it. Every later OHLCV update "
-                f"re-checks these bars and reports whether they now carry "
-                f"prices; until they do, a reminder shows at each launch."
+                f"null ones (their Volume is typically understated too). Every "
+                f"later OHLCV update - opening the app is one - fetches the empty "
+                f"ones again and re-checks these bars; until they carry prices, a "
+                f"reminder shows at each launch. Data > Deep OHLCV Refresh "
+                f"re-requests the whole store."
             )
             self._emit_log(warning)
             log.warning(warning)
@@ -630,6 +800,13 @@ class OhlcvUpdater:
         return repaired
 
 
+def _priced_on(result, day) -> bool:
+    """Did this fetch leave the ticker with a price on `day`?"""
+    return (getattr(result, "status", None) == "ok"
+            and getattr(result, "last_bar_date", None) == day
+            and not getattr(result, "last_bar_nan", False))
+
+
 @dataclass
 class UpdateResult:
     updated: int = 0
@@ -637,6 +814,7 @@ class UpdateResult:
     failed_tickers: list = field(default_factory=list)
     stopped: bool = False
     crashed: bool = False
+    gave_up: bool = False            # a rate limit ended it early (9.7.0)
     lines: list = field(default_factory=list)
 
 
@@ -675,5 +853,6 @@ class OhlcvUpdate(OhlcvUpdater):
     def run(self) -> UpdateResult:
         self._run_update()
         self.result.stopped = self._stop.is_set()
-        self.result.crashed = any(ln.startswith("OHLCV update error:") for ln in self.result.lines)
+        self.result.crashed = self.crashed
+        self.result.gave_up = self.gave_up
         return self.result

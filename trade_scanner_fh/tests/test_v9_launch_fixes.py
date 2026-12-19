@@ -112,7 +112,7 @@ def _run_worker(monkeypatch, fake_fill):
 
 
 def test_worker_reports_the_outcome_before_finished(_qapp, monkeypatch):
-    def fill(syms, skip, *, progress_cb, stop_flag):
+    def fill(syms, skip, *, progress_cb, stop_flag, on_give_up=None):
         for i in range(130):
             progress_cb(i + 1, 130)
         return 0, 130
@@ -123,7 +123,7 @@ def test_worker_reports_the_outcome_before_finished(_qapp, monkeypatch):
 
 
 def test_worker_reports_a_crash(_qapp, monkeypatch):
-    def fill(syms, skip, *, progress_cb, stop_flag):
+    def fill(syms, skip, *, progress_cb, stop_flag, on_give_up=None):
         progress_cb(1, 130)
         raise RuntimeError("calendar exploded")
     seen = _run_worker(monkeypatch, fill)

@@ -246,7 +246,7 @@ def quiet(monkeypatch, tmp_path):
     monkeypatch.setattr(OU, "target_session", lambda now=None: D15)
     syms = [f"T{i:05d}" for i in range(1253)] + [f"S{i}" for i in range(5)]
     monkeypatch.setattr(OU, "cached_spans",
-                        lambda symbols: {s: (pd.Timestamp("2026-12-01"), pd.Timestamp("2026-12-12"), 9)
+                        lambda symbols, **k: {s: (pd.Timestamp("2026-12-01"), pd.Timestamp("2026-12-12"), 9)
                                          for s in symbols})
     return syms, saved
 
@@ -317,7 +317,12 @@ def test_a_deep_refresh_writes_uncapped_but_judges_the_last_session(quiet, monke
     monkeypatch.setattr(OU, "download_many", _fake_many(res, seen))
     upd = OU.OhlcvUpdate(syms, force_days_back=5)
     out = upd.run()
-    assert all(kw["through"] is None for kw in seen), "Deep is left as it was"
+    # The whole window is asked for uncapped; 9.7.0's second try at the bars
+    # that came back empty is capped and never overwrites.
+    first = [kw for kw in seen if kw["force_start"] is not None]
+    again = [kw for kw in seen if kw["force_start"] is None]
+    assert first and all(kw["through"] is None for kw in first), "Deep is left as it was"
+    assert again and all(kw["through"] == D15 and kw["overwrite"] is False for kw in again)
     assert upd.health.session == pd.Timestamp(D15)
     assert any(ln.startswith("WARNING - SUSPECT OHLCV REFRESH") for ln in out.lines)
 

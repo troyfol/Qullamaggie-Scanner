@@ -366,6 +366,9 @@ class EarningsFillWorker(QThread):
                     self.symbols, self.blacklist,
                     progress_cb=self._on_progress,
                     stop_flag=self._stop,
+                    on_give_up=lambda in_a_row, untried: self.log_msg.emit(
+                        f"Nasdaq didn't answer for {in_a_row} calendar days in a row: "
+                        f"giving up, {untried} day(s) not tried."),
                 )
             elif self.mode == "yahoo_refresh":
                 # v9.0.0: refresh EXACTLY these tickers (the chained daily

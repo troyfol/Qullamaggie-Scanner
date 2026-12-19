@@ -259,7 +259,9 @@ def _on_done(win, worker, summary: dict, on_done) -> None:
     if getattr(win, "_rev_worker", None) is worker:
         win._rev_worker = None
     label = _KIND_LABEL.get(worker.kind, "Revisions refresh")
-    if summary.get("error"):
+    # A crash is reported as text under "error"; the sweep counts the tickers
+    # that failed under the same key (9.7.0: one of those is not a crash).
+    if isinstance(summary.get("error"), str):
         _say(win, f"{label} failed: {summary['error']}")
     else:
         tail = (" (ABORTED - finviz throttling; the next run resumes from "
