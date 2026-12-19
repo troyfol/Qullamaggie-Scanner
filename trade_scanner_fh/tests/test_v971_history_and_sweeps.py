@@ -82,7 +82,7 @@ def test_a_one_day_answer_does_not_replace_the_history(store, monkeypatch, tmp_p
     (YEAR[-8:], True),                                   # starts late (CIMG: 1,319 -> 8)
     (YEAR[:1] + YEAR[-40:], True),                       # starts right, the middle missing
     (YEAR[:30], True),                                   # stops early
-    ([d + pd.Timedelta(days=370) for d in YEAR[:60]], True),   # only days after the cache
+    ([d + pd.Timedelta(days=385) for d in YEAR], True),  # as many days, all after the cache
 ])
 def test_how_much_may_be_missing(store, monkeypatch, tmp_path, answer, kept):
     store(dates=YEAR)

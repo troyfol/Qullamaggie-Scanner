@@ -14,6 +14,7 @@ import dataclasses
 import json
 import math
 import random
+import zlib
 import re
 from datetime import date
 from pathlib import Path
@@ -249,7 +250,9 @@ _HOOKED_OR_CHECKED = [s for s in R.STANDARD_SPECS
 
 @pytest.mark.parametrize("spec", _HOOKED_OR_CHECKED, ids=lambda s: s.key)
 def test_stage_and_display_flag_agree_on_every_value(spec):
-    rng = random.Random(hash(spec.key) & 0xFFFF)
+    # A fixed seed: hash() is salted per run, and 1 salt in 60 drew no passing
+    # value for days_until_er_max.
+    rng = random.Random(zlib.crc32(spec.key.encode()))
     flagged_any = rejected_any = 0
     for trial in range(60):
         over = {}

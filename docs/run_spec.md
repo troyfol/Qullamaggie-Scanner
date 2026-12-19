@@ -105,6 +105,10 @@ the finviz attribute and estimate-revisions sweeps when they are due
     again at the end of the price update, then once more after the earnings
     (9.7.0; step `empty-prices`). A background job tests again every 15 minutes
     for up to 3 hours; a typed command doesn't wait;
+  - a ticker Yahoo now has far less history for than the store keeps its stored
+    prices (9.7.1); the update's last line counts them;
+  - a weekly sweep that is due takes every ticker last fetched more than 5 days
+    ago (9.7.1);
   - a schema mismatch is refused.
 - **The one-copy guard:** a refresh holds it for its whole run. If the app is
   open, the refresh is **handed to the app**, which runs it and toasts;

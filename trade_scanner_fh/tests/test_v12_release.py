@@ -20,7 +20,7 @@ EXAMPLES = Path(__file__).resolve().parents[2] / "docs" / "examples"
 
 
 def test_the_version_is_9_7_0():
-    assert __version__ == "9.7.0"
+    assert __version__ == "9.7.1"
 
 
 @pytest.mark.parametrize("key", V9)
