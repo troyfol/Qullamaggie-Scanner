@@ -948,7 +948,7 @@ class MainWindow(QMainWindow):
             "the last %d days, stalest first. One earnings-page request each "
             "at the shared finviz pacing - hours for a full run. Not part of "
             "the market-open update; refuses to start while another finviz "
-            "job runs." % config.ESTIMATE_REVISIONS_STALE_DAYS)
+            "job runs." % config.ESTIMATE_REVISIONS_REFETCH_DAYS)
         act_rev_sweep.triggered.connect(self._refresh_estimate_revisions)
         data_menu.addAction(act_rev_sweep)
         act_rev_stop = QAction("Stop Estimate Revisions Refresh", self)
@@ -2905,22 +2905,28 @@ class MainWindow(QMainWindow):
         if not syms:
             return
 
-        self.log_panel.write_line(f"Rebuild: deleting + re-downloading {len(syms)} ticker(s)...")
+        self.log_panel.write_line(f"Rebuild: re-downloading {len(syms)} ticker(s)...")
         ok = 0
         errs = 0
+        kept = 0                        # 9.7.1: Yahoo sent less than the cache has
         for s in syms:
             try:
                 res = rebuild_ticker(s)
                 if res.status == "ok":
                     ok += 1
                     self.log_panel.write_line(f"  {s}: rebuilt ({res.rows_received} rows)")
+                elif getattr(res, "history_kept", False):
+                    kept += 1
+                    self.log_panel.write_line(f"  {s}: NOT rebuilt — {res.error_msg}")
                 else:
                     errs += 1
                     self.log_panel.write_line(f"  {s}: {res.status} — {res.error_msg}")
             except Exception as exc:
                 errs += 1
                 self.log_panel.write_line(f"  {s}: ERROR {exc}")
-        self.status.showMessage(f"Rebuild complete: {ok} ok, {errs} errors")
+        self.status.showMessage(
+            f"Rebuild complete: {ok} ok, {errs} errors"
+            + (f", {kept} left as they were (Yahoo has less history)" if kept else ""))
         # Any IPO row-count entries for rebuilt tickers are now stale
         for s in syms:
             self._ipo_row_count_cache.pop(s, None)
@@ -3500,7 +3506,7 @@ class MainWindow(QMainWindow):
 
         Note this is the *cadence* question ("should we offer a sweep?"),
         which is separate from `finviz_snapshot.stale_symbols` ("which tickers
-        are out of date?"). Both read the same constant, but a sweep can be
+        are out of date?", FINVIZ_SNAPSHOT_REFETCH_DAYS). A sweep can be
         due with nothing stale, and tickers can be stale between sweeps
         because the free earnings scavenge refreshes only what it touches.
         """

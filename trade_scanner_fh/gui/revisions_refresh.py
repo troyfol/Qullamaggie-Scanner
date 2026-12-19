@@ -109,11 +109,11 @@ def stamp_sweep_now(win) -> None:
 
 def sweep_candidates(win) -> tuple:
     """`(stale, covered, skip)`: the covered tickers whose revisions are
-    older than ESTIMATE_REVISIONS_STALE_DAYS (stalest first)."""
+    older than ESTIMATE_REVISIONS_REFETCH_DAYS (stalest first)."""
     covered = rsw.covered_symbols()
     skip = set(win._combined_finviz_skip_set())
     stale = rsw.stale_symbols(sorted(covered),
-                              max_age_days=config.ESTIMATE_REVISIONS_STALE_DAYS,
+                              max_age_days=config.ESTIMATE_REVISIONS_REFETCH_DAYS,
                               skip=skip)
     return stale, covered, skip
 
@@ -140,7 +140,7 @@ def maybe_prompt_sweep(win) -> None:
             "stopped at any time; everything already fetched is kept.<br><br>"
             "Run it now?"
             % (format(len(stale), ","), format(len(covered), ","),
-               config.ESTIMATE_REVISIONS_STALE_DAYS, rsw.eta_hours(len(stale)),
+               config.ESTIMATE_REVISIONS_REFETCH_DAYS, rsw.eta_hours(len(stale)),
                config.FINVIZ_MIN_INTERVAL_SEC),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)
@@ -173,7 +173,7 @@ def refresh_menu(win) -> None:
         QMessageBox.information(
             win, "Estimate Revisions",
             "Everything is current: every covered ticker was fetched within "
-            "the last %d days." % config.ESTIMATE_REVISIONS_STALE_DAYS)
+            "the last %d days." % config.ESTIMATE_REVISIONS_REFETCH_DAYS)
         return
     msg = ("Finviz-covered tickers: %s<br>"
            "Skip-listed: %s<br>"
@@ -184,7 +184,7 @@ def refresh_menu(win) -> None:
            "everything already fetched is kept, and the next run resumes "
            "with whatever is still stalest.<br><br>Start the refresh?"
            % (format(len(covered), ","), format(len(skip & covered), ","),
-              config.ESTIMATE_REVISIONS_STALE_DAYS, format(len(stale), ","),
+              config.ESTIMATE_REVISIONS_REFETCH_DAYS, format(len(stale), ","),
               config.FINVIZ_MIN_INTERVAL_SEC, rsw.eta_hours(len(stale))))
     if QMessageBox.question(
             win, "Refresh Estimate Revisions", msg,

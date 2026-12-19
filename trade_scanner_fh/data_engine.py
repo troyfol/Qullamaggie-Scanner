@@ -63,6 +63,10 @@ class ScrapeResult:
     # Incoming bars dated after the session the update aimed for, not written
     # (9.6.0, see `_drop_bars_after`).
     future_bars_dropped: int = 0
+    # A full download came back far shorter than the cached history, so the
+    # cached one was kept (9.7.1, see `_history_lost`). With status "no_data"
+    # nothing was written; with "ok" the new bars were added to the old ones.
+    history_kept: bool = False
     # State of each date the caller asked to watch, read from the frame as it
     # was written: True = null Close, False = priced, None = no bar that day
     # (v8.0.1 suspect-session re-check). Empty unless `watch_dates` was given.
@@ -1227,6 +1231,75 @@ def _watched_bar_states(combined: pd.DataFrame, watch_dates) -> dict:
     return out
 
 
+# ── A full download that is shorter than the cache (9.7.1) ─────────────
+
+def _priced_days(df: pd.DataFrame) -> pd.DatetimeIndex:
+    """The calendar days on which `df` has a price."""
+    if df is None or df.empty or "Close" not in df.columns:
+        return pd.DatetimeIndex([])
+    idx = pd.DatetimeIndex(df.index[df["Close"].notna().to_numpy()])
+    return (idx.tz_localize(None) if idx.tz is not None else idx).normalize()
+
+
+def _history_lost(old_df: pd.DataFrame, new_df: pd.DataFrame) -> "Optional[tuple[int, int]]":
+    """``(days cached, days sent)`` when writing `new_df` over `old_df` would
+    lose history, else None.
+
+    Only days a full pull asks for count (OHLCV_HISTORY_YEARS back), up to the
+    cache's last one, so the routine trim to that window is not a loss. Counted
+    rather than judged by the first day: an answer that starts right but has
+    most of the middle missing, or most of its prices empty, is as bad."""
+    floor = pd.Timestamp(datetime.now().date()) - timedelta(
+        days=365 * config.OHLCV_HISTORY_YEARS - 15)
+    had = _priced_days(old_df)
+    had = had[had >= floor]
+    if not len(had):
+        return None
+    sent = _priced_days(new_df)
+    sent = sent[(sent >= floor) & (sent <= had.max())]
+    if (len(had) - len(sent) >= config.OHLCV_HISTORY_KEEP_MIN_DAYS
+            and len(sent) < len(had) * config.OHLCV_HISTORY_KEEP_SHARE):
+        return len(had), len(sent)
+    return None
+
+
+def _rescale_to(old_df: pd.DataFrame, new_df: pd.DataFrame,
+                splits: float) -> Optional[pd.DataFrame]:
+    """`old_df` on the price basis of `new_df`, or None when that can't be told.
+
+    A split or dividend after the last cached bar moves every cached price by
+    ONE factor, and the update asks again for the last cached days, so the
+    factor is the ratio of the closes both have. `splits` is the product of the
+    new split ratios: volume moves by it alone, and the factor has to fit it
+    (what is left over is the dividend's share)."""
+    both = pd.concat([old_df["Close"].rename("old"), new_df["Close"].rename("new")],
+                     axis=1, join="inner").dropna()
+    both = both[(both["old"] > 0) & (both["new"] > 0)]
+    if both.empty or not splits > 0:
+        return None
+    ratio = both["new"] / both["old"]
+    factor = float(ratio.median())
+    if ratio.max() > ratio.min() * 1.05 or not 0.5 <= factor * splits <= 1.1:
+        return None
+    out = old_df.copy()
+    for col in ("Open", "High", "Low", "Close"):
+        if col in out.columns:
+            out[col] = out[col] * factor
+    if "Volume" in out.columns and splits != 1.0:
+        out["Volume"] = (out["Volume"] * splits).round().astype(old_df["Volume"].dtype)
+    return out
+
+
+def _read_or_none(path: Path) -> Optional[pd.DataFrame]:
+    """The cached frame, or None when the file is missing or unreadable (then
+    there is nothing to protect)."""
+    try:
+        return pd.read_parquet(path) if path.exists() else None
+    except Exception as exc:                              # noqa: BLE001
+        log.warning("%s is unreadable, so a full download replaces it: %s", path.name, exc)
+        return None
+
+
 # ── Single-ticker download ─────────────────────────────────────────────
 
 def download_one(
@@ -1346,6 +1419,7 @@ def download_one(
         # triggers one full re-download, so within ~a quarter every affected
         # ticker is corrected with no bulk operation and no data deletion.
         corp_action = None
+        rescaled = None                 # 9.7.1: the cache, on the new price basis
         if last_date is not None and not new_df.empty:
             # Only actions AFTER the last cached bar are new. The refetch
             # overlap above deliberately re-downloads bars already on disk, so
@@ -1375,10 +1449,33 @@ def download_one(
             full_start = (
                 datetime.now() - timedelta(days=365 * config.OHLCV_HISTORY_YEARS)
             ).strftime("%Y-%m-%d")
-            new_df = _download_raw(symbol, full_start, end)
-            # Treat as a full pull from here on
-            last_date = None
-            result.was_incremental = False
+            full_df = _download_raw(symbol, full_start, end)
+            cached = _read_or_none(pq)
+            lost = _history_lost(cached, full_df)
+            if lost is None:
+                new_df = full_df
+                # Treat as a full pull from here on
+                last_date = None
+                result.was_incremental = False
+            else:
+                # 9.7.1 (BUG-9.7.0-01): FULC's split on 2026-12-15 replaced
+                # 1,314 days with 2. Keep the cache, moved to the new price
+                # basis, and add the new bars to it.
+                result.history_kept = True
+                result.error_msg = (f"Yahoo sent {lost[1]:,} of the {lost[0]:,} cached days; "
+                                    f"the cached history was kept")
+                ratios = (unseen["Stock Splits"] if "Stock Splits" in unseen.columns
+                          else pd.Series(dtype=float))
+                rescaled = _rescale_to(cached, new_df, float(ratios[ratios > 0].prod()))
+                if rescaled is None:
+                    # No day in common to take the factor from: mixing two
+                    # price bases would fake a jump, so nothing is written.
+                    result.status = "no_data"
+                    log.warning("%s — %s; its %s can't be applied to it, so the new bars "
+                                "were not added", symbol, result.error_msg, kind)
+                    return result
+                log.warning("%s — %s and moved to the new price basis (%s)",
+                            symbol, result.error_msg, kind)
 
         # 9.6.0: nothing dated after the session the update aimed for (after
         # the split/dividend check above, which must see the whole answer).
@@ -1390,7 +1487,7 @@ def download_one(
         # Merge with existing cache if incremental
         prior_rows = None
         if last_date is not None and pq.exists():
-            old_df = pd.read_parquet(pq)
+            old_df = rescaled if rescaled is not None else pd.read_parquet(pq)
             prior_rows = len(old_df)
             # v8.0.1: before either merge rule below — a null re-send must not
             # displace real cached prices, overwrite requested or not.
@@ -2070,7 +2167,12 @@ def rebuild_ticker(symbol: str, *, through: Optional[date] = None) -> ScrapeResu
     that download_one does a full pull; on success the backup is dropped, and
     on ANY failure the original is restored. This guarantees a failed rebuild
     (network error / rate-limit / no data) never leaves the ticker with NO
-    cached history — the previous (delete-then-download) order could."""
+    cached history — the previous (delete-then-download) order could.
+
+    9.7.1 (BUG-9.7.0-01): an answer far shorter than the cached history counts
+    as a failure too (`_history_lost`). Yahoo serves only the last day or so of
+    a ticker that stopped trading or changed its symbol, and that single row
+    used to replace years of prices. The result then says ``history_kept``."""
     p = _parquet_path(symbol)
     bak = None
     if p.exists():
@@ -2088,6 +2190,14 @@ def rebuild_ticker(symbol: str, *, through: Optional[date] = None) -> ScrapeResu
     result = download_one(symbol, through=through)
 
     if bak is not None:
+        lost = None
+        if result.status == "ok" and p.exists():
+            lost = _history_lost(_read_or_none(bak), _read_or_none(p))
+            if lost is not None:
+                result.status, result.history_kept = "no_data", True
+                result.rows_received = 0
+                result.error_msg = (f"Yahoo sent {lost[1]:,} of the {lost[0]:,} cached days; "
+                                    f"the cached history was kept")
         if result.status == "ok" and p.exists():
             # Fresh file written — drop the backup.
             try:
@@ -2101,10 +2211,13 @@ def rebuild_ticker(symbol: str, *, through: Optional[date] = None) -> ScrapeResu
                 if p.exists():
                     p.unlink()
                 bak.rename(p)
-                log.warning(
-                    "Rebuild of %s did not produce data (status=%s) — restored "
-                    "the prior cache", symbol, result.status,
-                )
+                if lost is not None:
+                    log.warning("Rebuild of %s: %s", symbol, result.error_msg)
+                else:
+                    log.warning(
+                        "Rebuild of %s did not produce data (status=%s) — restored "
+                        "the prior cache", symbol, result.status,
+                    )
                 clear_ohlcv_cache()
             except OSError as exc:
                 log.error(

@@ -943,7 +943,7 @@ def _revisions(run: Run, st: Step, *, scheduled: bool):
         st.status, st.summary = "skipped", "no finviz-covered ticker"
         return
     skip = run.combined("finviz")
-    stale = rsw.stale_symbols(sorted(covered), max_age_days=config.ESTIMATE_REVISIONS_STALE_DAYS,
+    stale = rsw.stale_symbols(sorted(covered), max_age_days=config.ESTIMATE_REVISIONS_REFETCH_DAYS,
                               skip=skip)
     refresh_state.set_stamp(refresh_state.REVISIONS_SWEEP)    # stamped when a sweep STARTS
     if not stale:
@@ -1152,6 +1152,8 @@ def _short_step(s: dict) -> Optional[str]:
         return None
     if status == "failed":
         return f"{label} FAILED"
+    if name == "earnings" and status == "stopped" and not c.get("due"):
+        return "earnings stopped"        # 9.7.1: it read "none due", unchecked
     if name == "ohlcv":
         txt = f"OHLCV {c.get('updated', 0):,} updated"
         return txt + (" (gave up early)" if c.get("gave_up") else

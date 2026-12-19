@@ -138,6 +138,8 @@ class OhlcvUpdater:
         # validate_ticker anomalies can be persisted at the end instead of
         # being logged at INFO and discarded.
         self._results: list = []
+        # 9.7.1: gap repairs where Yahoo sent less history than the cache has.
+        self._history_kept: set = set()
         # 9.6.0: the session this run aims for. `_through` caps what the
         # ordinary update writes (None for a deep refresh, which is left as it
         # was); `_judge_through` is the newest session the null-bar check may
@@ -462,6 +464,8 @@ class OhlcvUpdater:
                 updated += 1
             elif res.status == "stopped":
                 pass  # cancelled via stop_flag — don't count as error
+            elif getattr(res, "history_kept", False):
+                pass  # 9.7.1: cache kept on purpose, counted in `_finish`
             else:
                 errors += 1
                 self._failed_tickers.append(res.symbol)
@@ -610,6 +614,8 @@ class OhlcvUpdater:
         nonpos_bars, nonpos_tickers = sum(nonpos), sum(1 for n in nonpos if n > 0)
         late = [getattr(r, "future_bars_dropped", 0) or 0 for r in self._results]
         late_bars, late_tickers = sum(late), sum(1 for n in late if n > 0)
+        kept = {r.symbol for r in self._results if getattr(r, "history_kept", False)}
+        kept |= self._history_kept
         msg = (f"OHLCV update complete: {updated} updated, {errors} errors"
                + (f", {gaps_fixed} gap-repaired" if gaps_fixed else "")
                + (f", {overwritten:,} cached bar(s) overwritten"
@@ -621,6 +627,9 @@ class OhlcvUpdater:
                   f"({nonpos_tickers:,} ticker(s))" if nonpos_bars else "")
                + (f", {late_bars:,} bar(s) dated after {self._through} not written "
                   f"({late_tickers:,} ticker(s))" if late_bars else "")
+               + (f", {len(kept):,} ticker(s) kept their price history (Yahoo now sends only "
+                  f"part of it: {', '.join(sorted(kept)[:8])}{', …' if len(kept) > 8 else ''})"
+                  if kept else "")
                + (f", {self._now_priced:,} of {self._tried_again:,} empty bar(s) priced by a "
                   f"second fetch" if self._tried_again and try_again else ""))
         self._emit_log(msg)
@@ -786,6 +795,8 @@ class OhlcvUpdater:
                 continue
             if res.status == "ok":
                 repaired += 1
+            elif getattr(res, "history_kept", False):
+                self._history_kept.add(sym)
             if i % 25 == 0 or i == len(todo):
                 self._emit_log(
                     f"OHLCV gap repair: {i}/{len(todo)} ({repaired} rebuilt)")

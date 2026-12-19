@@ -427,7 +427,7 @@ def stale_symbols(
     random slice.
     """
     if stale_days is None:
-        stale_days = config.FINVIZ_SNAPSHOT_STALE_DAYS
+        stale_days = config.FINVIZ_SNAPSHOT_REFETCH_DAYS
     skip = {s.upper() for s in (skip or set())}
     syms = [s.upper().strip() for s in universe if s and str(s).strip()]
     syms = [s for s in syms if s not in skip]

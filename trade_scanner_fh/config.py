@@ -989,6 +989,15 @@ OHLCV_GAP_ATTEMPTS_FILE = ".ohlcv_gap_attempts.json"
 OHLCV_GAP_LIQUID_DOLLAR_VOL = 1_000_000
 OHLCV_GAP_LIQUIDITY_BARS = 60
 
+# 9.7.1 (BUG-9.7.0-01): a full re-download never throws history away. Once a
+# ticker stops trading or changes its symbol, Yahoo serves only its last day or
+# so, and the gap repair (and the re-download after a split or dividend) wrote
+# that over five years of prices: 35 tickers in two weeks (OGN 1,255 days -> 1).
+# The cached file stays when the answer has fewer than this share of its priced
+# days, and at least this many days would go.
+OHLCV_HISTORY_KEEP_SHARE = 0.8
+OHLCV_HISTORY_KEEP_MIN_DAYS = 5
+
 # -- OHLCV anomaly report (audit 2026-08-16, F12) --------------------------
 # `validate_ticker` is the only OHLCV integrity check in the project — negative
 # and zero prices, OHLC bound violations, duplicate dates, price jumps, date
@@ -1297,9 +1306,14 @@ FINVIZ_SNAPSHOT_URL = "https://finviz.com/quote.ashx?t={sym}"
 # to slow the sweep without also slowing the earnings fill.
 FINVIZ_SNAPSHOT_MIN_INTERVAL_SEC = 4.0
 FINVIZ_SNAPSHOT_JITTER_SEC = 1.0
-# Staleness window for the sweep. These are slow-moving fundamentals and the
-# free scavenge keeps actively-reporting names fresher than this on its own.
+# Days between two sweeps. These are slow-moving fundamentals and the free
+# scavenge keeps actively-reporting names fresher than this on its own.
 FINVIZ_SNAPSHOT_STALE_DAYS = 7
+# 9.7.1 (BUG-9.7.0-02): which tickers a sweep takes. It must be less than the 7
+# days between two sweeps: a sweep takes most of a day, so one that starts at
+# the same hour as the week before found its own rows a few hours too young,
+# fetched next to nothing, and still counted as done for another week.
+FINVIZ_SNAPSHOT_REFETCH_DAYS = 5
 FINVIZ_SNAPSHOT_BULK_CHECKPOINT = DATA_DIR / ".finviz_snapshot_checkpoint.json"
 # Skip list SEPARATE from FINVIZ_BLACKLIST_FILE. That one records "finviz has
 # no earningsData for this ticker", which is true of every ETF and says
@@ -1315,11 +1329,13 @@ FINVIZ_SNAPSHOT_BLACKLIST_FILE = DATA_DIR / "finviz_snapshot_blacklist.txt"
 # read lazily by the scan only when a revision family is live.
 # `revisions_store.py` holds the schema and the merge rules.
 ESTIMATE_REVISIONS_DIR = DATA_DIR / "estimate_revisions"
-# The sweep (`Data -> Refresh Estimate Revisions...`) refetches a ticker whose
-# newest fetch is older than this; a week matches the launch prompt's cadence.
+# Days between two sweeps (`Data -> Refresh Estimate Revisions...`, the launch
+# prompt, the daily refresh).
 # No checkpoint file: the sweep orders by each file's age, so a stopped run
 # resumes with whatever is still stalest.
 ESTIMATE_REVISIONS_STALE_DAYS = 7
+# Which tickers it takes (9.7.1, see FINVIZ_SNAPSHOT_REFETCH_DAYS).
+ESTIMATE_REVISIONS_REFETCH_DAYS = 5
 # Per-run "Refresh revisions for passers": ask before fetching more than this
 # many tickers (~4 s each at the shared finviz pacing).
 ESTIMATE_REVISIONS_PASSER_CAP = 300
