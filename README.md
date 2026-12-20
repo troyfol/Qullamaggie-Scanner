@@ -5338,9 +5338,11 @@ of whether the sweep ever runs.
   than 80% of the stored days that have a price is refused, and the update's
   last line says how many tickers kept their history. After a split or
   dividend the stored prices are moved to the new price basis, by the factor of
-  the days both answers have; without such a day nothing is written. Histories
-  lost before this version can't be downloaded again; a copy of
-  `scanner_data/ohlcv/` from before is the only source.
+  the days both answers have; without such a day nothing is written. If a
+  history was already cut and the ticker still trades, try
+  `Data → Rebuild Tickers…`: Yahoo can have its older years again later. For a
+  ticker that stopped trading, a copy of `scanner_data/ohlcv/` from before is
+  the only source.
 - **A weekly sweep takes every ticker.** The Finviz attribute and estimate
   revision sweeps come due after 7 calendar days but took only tickers fetched
   more than 7 × 24 hours ago. A sweep takes most of a day, so the next one,
