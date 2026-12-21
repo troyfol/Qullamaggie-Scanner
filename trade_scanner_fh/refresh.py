@@ -595,6 +595,7 @@ def _nasdaq(run: Run, st: Step, *, scheduled: bool) -> bool:
         return False
     seen = {"total": 0}
     gave_up: list = []
+    nasdaq_fill.last_failure = ""         # this sweep's, not an earlier one's
 
     def prog(d, t):
         seen["total"] = int(t)
@@ -614,7 +615,9 @@ def _nasdaq(run: Run, st: Step, *, scheduled: bool) -> bool:
         st.counts.update(day_errors=errors - untried, not_tried=untried)
         st.summary = (f"{filled:,} tickers updated; gave up after {in_a_row} days in a row "
                       f"that Nasdaq didn't answer ({untried:,} of {seen['total']:,} not tried)")
-        why = "Nasdaq didn't answer"
+        # 9.7.2: say how it failed - "sent nothing back" is the case where
+        # Nasdaq holds a request it doesn't like (BUG-9.7.1-02).
+        why = nasdaq_fill.describe_failure(getattr(nasdaq_fill, "last_failure", ""))
     if run.stopped():
         st.status = "stopped"
     elif ok:
@@ -656,6 +659,21 @@ def _source_fill(run: Run, key: str, symbols: list, skip: set, *, mode: str) -> 
         _report_failures(run, key, out, failed)
 
 
+# 9.7.2 (BUG-9.7.1-03): Zacks failure kinds that mean "no answer" - not a
+# ticker Zacks doesn't cover, not a page it changed: timeouts, server errors,
+# rate limits and blocks the new cookies didn't lift.
+_ZACKS_NO_ANSWER = frozenset({"network", "http_5xx", "http_429", "blocked"})
+
+
+def _failure_kinds(failed: dict, keep) -> dict:
+    """``{kind: count}`` of the failures whose kind `keep` accepts."""
+    out: dict = {}
+    for kind, _detail in failed.values():
+        if keep(kind):
+            out[kind] = out.get(kind, 0) + 1
+    return out
+
+
 def _report_failures(run: Run, key: str, out: dict, failed: dict) -> None:
     """9.7.0: what the app does after every fill and a refresh never did: the
     per-ticker failure report behind Data > Show Last <Source> Failures. Like
@@ -685,8 +703,10 @@ def _run_source(run: Run, key: str, symbols: list, skip: set, mode: str, out: di
                      "Data > Set Zacks Cookies)")
             out["skipped"] = "no cookies"
             return out
-        from .zacks_browser import BlockHandler
+        from .zacks_browser import BlockHandler, SilentHandler, renew_if_stale
+        from .zacks_scraper import FAIL_NETWORK
         on_block = BlockHandler(should_stop=run.stopped, say=run.say)
+        on_silent = SilentHandler(should_stop=run.stopped, say=run.say)
 
         def block_cb(*args):
             answer = on_block(*args)
@@ -694,38 +714,69 @@ def _run_source(run: Run, key: str, symbols: list, skip: set, mode: str, out: di
                 for t in [t for t, (k, _d) in failed.items() if k == FAIL_BLOCKED]:
                     failed.pop(t)
             return answer
+
+        def silent_cb(count, session):
+            answer = on_silent(count, session)
+            if answer == "continue":      # 9.7.2: those `count` are asked again
+                for t in [t for t, (k, _d) in failed.items() if k == FAIL_NETWORK][-int(count):]:
+                    failed.pop(t)
+            return answer
+        # 9.7.2 (BUG-9.7.1-03): new cookies first when the saved ones are stale,
+        # instead of after 5 blocked requests (and only when Zacks is asked).
+        fresh = (renew_if_stale(should_stop=run.stopped, say=run.say)
+                 if any(s not in skip for s in symbols) else None)
+        if fresh is not None and fresh.ok:
+            out["cookies_renewed"] = 1
         fn = bulk_fill_zacks if mode == "bulk" else targeted_fill_zacks
         try:
             filled, errors = fn(symbols, skip, stop_flag=run.stop_flag,
-                                progress_cb=on_block.progress(run.part_progress(key)),
+                                progress_cb=on_silent.progress(
+                                    on_block.progress(run.part_progress(key))),
                                 delay_sec=ZACKS_DELAY_SEC,
                                 consec_error_limit=ZACKS_CONSEC_ERROR_LIMIT,
-                                on_block_callback=block_cb, failed_cb=failed_cb)
+                                on_block_callback=block_cb, failed_cb=failed_cb,
+                                on_silent_callback=silent_cb)
         except Exception:
             _dates_after_a_crash(symbols)
             raise
         for t in [t for t, (k, _d) in failed.items() if k == FAIL_NOT_FOUND]:
             run.add_skip("zacks", t, "not_found")
         if on_block.renewed:
-            out["cookies_renewed"] = on_block.renewed
+            out["cookies_renewed"] = out.get("cookies_renewed", 0) + on_block.renewed
         if on_block.gave_up:
             run.warn(f"Zacks blocked the run and was stopped with {on_block.left:,} ticker(s) "
                      f"left: {on_block.gave_up}. In the app, Data > Refresh Zacks Cookies "
                      f"gets new ones")
             out["blocked"] = True
             out["not_asked"] = on_block.left
-        elif errors and not filled and not (on_block.stopped or run.stopped()):
+        elif on_silent.gave_up:
+            # 9.7.2 (BUG-9.7.1-03): stopped instead of waiting on every ticker.
+            run.warn(f"Zacks stopped answering after {filled:,} ticker(s) and was stopped; "
+                     f"{on_silent.left:,} ticker(s) got no answer and are asked again "
+                     f"next time")
+            out["silent"] = True
+            out["not_asked"] = on_silent.left
+        elif errors and not (on_block.stopped or run.stopped()):
             # 9.5.0: a source that answered nothing is not "ok". A ticker it
-            # doesn't cover is an answer.
-            why: dict = {}
-            for k, _d in failed.values():
-                if k != FAIL_NOT_FOUND:
-                    why[k] = why.get(k, 0) + 1
-            if why:
-                kind = max(why, key=why.get)
-                run.warn(f"Zacks answered for none of {errors:,} ticker(s) ({why[kind]:,} x "
-                         f"{kind.replace('_', ' ')})")
-                out["no_answer"] = True
+            # doesn't cover is an answer. 9.7.2: nor is one that answered for a
+            # handful - 16 of 94 on 2026-12-20, and the step said "ok".
+            if not filled:
+                why = _failure_kinds(failed, lambda k: k != FAIL_NOT_FOUND)
+                if why:
+                    kind = max(why, key=why.get)
+                    run.warn(f"Zacks answered for none of {errors:,} ticker(s) ({why[kind]:,} x "
+                             f"{kind.replace('_', ' ')})")
+                    out["no_answer"] = True
+            else:
+                why = _failure_kinds(failed, lambda k: k in _ZACKS_NO_ANSWER)
+                short, asked = sum(why.values()), filled + errors
+                if (short >= config.ZACKS_NO_ANSWER_WARN_MIN
+                        and short >= config.ZACKS_NO_ANSWER_WARN_SHARE * asked):
+                    kind = max(why, key=why.get)
+                    run.warn(f"Zacks answered for only {filled:,} of {asked:,} ticker(s) "
+                             f"({why[kind]:,} x {kind.replace('_', ' ')}); the others are "
+                             f"asked again next time")
+                    out["no_answer"] = True
         out.update(filled=filled, errors=errors)
         return out
     import importlib
@@ -909,6 +960,15 @@ def _attributes(run: Run, st: Step, *, scheduled: bool):
         return
     universe = [str(x).upper().strip() for x in run.universe_symbols() if str(x).strip()]
     skip = run.combined("finviz_snapshot")
+    # 9.7.2 (BUG-9.7.1-05): a refresh asks old "not found" entries of tickers
+    # that still trade again.
+    rechecks: list = []
+    if not gap:
+        try:
+            rechecks = fvs.not_found_rechecks(fvs.listed_symbols(run.universe_df()))
+        except Exception as exc:                         # noqa: BLE001
+            log.warning("finviz 'not found' re-check skipped: %s", exc)
+        skip = skip - set(rechecks)
     base = fvs.missing_symbols(universe, skip=skip) if gap else fvs.stale_symbols(universe, skip=skip)
     have = set(base)
     try:
@@ -917,18 +977,37 @@ def _attributes(run: Run, st: Step, *, scheduled: bool):
         log.debug("sector/industry due list failed: %s", exc)
         extra = []
     todo = base + extra
+    have = set(todo)
+    todo += [s for s in rechecks if s not in have]
     if not gap:
         refresh_state.set_stamp(refresh_state.FINVIZ_SWEEP)   # stamped when a sweep STARTS
     if not todo:
         st.status, st.summary = "ok", "nothing stale"
         return
     hours = len(todo) * config.FINVIZ_SNAPSHOT_MIN_INTERVAL_SEC / 3600.0
-    run.say(f"Finviz attributes: {len(todo):,} ticker(s) (~{hours:.1f} h)")
-    summary = ff.run_sweep(todo, skip=skip,
-                           on_not_found=lambda s: run.add_skip("finviz_snapshot", s, "not_found"),
+    run.say(f"Finviz attributes: {len(todo):,} ticker(s) (~{hours:.1f} h)"
+            + (f", {len(rechecks):,} of them 'not found' before and asked again"
+               if rechecks else ""))
+    missing_again: set = set()
+
+    def not_found(sym):
+        missing_again.add(str(sym).upper())
+        run.add_skip("finviz_snapshot", sym, "not_found")
+    import pandas as pd
+    since = pd.Timestamp.now(tz="UTC")
+    summary = ff.run_sweep(todo, skip=skip, on_not_found=not_found,
                            progress=lambda d, t, _s: run.progress(d, t), should_stop=run.stopped)
     run.save_skips()
     _sweep_result(run, st, summary, len(todo), "Data > Refresh Finviz Attributes")
+    if rechecks:
+        served, missing = fvs.settle_not_found_rechecks(rechecks, missing_again, since=since)
+        run.skip("finviz_snapshot").difference_update(served)
+        st.counts.update(rechecked=len(rechecks), back_on_finviz=len(served),
+                         still_not_found=len(missing))
+        run.say(f"Finviz attributes: of {len(rechecks):,} 'not found' ticker(s) asked again, "
+                f"{len(served):,} are back on finviz"
+                + (f" ({', '.join(served[:8])}{', ...' if len(served) > 8 else ''})" if served else "")
+                + f", {len(missing):,} still missing")
 
 
 def _revisions(run: Run, st: Step, *, scheduled: bool):

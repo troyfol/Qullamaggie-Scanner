@@ -12,7 +12,7 @@ from datetime import date, timedelta
 
 import pandas as pd
 import pytest
-import requests
+from curl_cffi import requests  # 9.7.2: the calendar goes out through curl_cffi
 
 from trade_scanner_fh import config, earnings_cache, nasdaq_fill
 

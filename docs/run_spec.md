@@ -109,6 +109,16 @@ the finviz attribute and estimate-revisions sweeps when they are due
     prices (9.7.1); the update's last line counts them;
   - a weekly sweep that is due takes every ticker last fetched more than 5 days
     ago (9.7.1);
+  - Zacks cookies older than 20 minutes are renewed before the first request;
+    5 tickers in a row without an answer get one new connection, then Zacks
+    stops with a warning; so does a fill where 5+ and 20%+ of the tickers got
+    no answer (9.7.2);
+  - after the price update, up to 200 trading tickers whose file starts late
+    are asked for the days before it; one with 5+ of them is rebuilt, kept only
+    if no priced day went missing (9.7.2); the update's last lines count them;
+  - a weekly attribute refresh asks again for up to 300 "not found" tickers on
+    a listed exchange that still trade and were listed 90+ days ago (9.7.2);
+  - the ticker list is due by calendar days, like the sweeps (9.7.2);
   - a schema mismatch is refused.
 - **The one-copy guard:** a refresh holds it for its whole run. If the app is
   open, the refresh is **handed to the app**, which runs it and toasts;

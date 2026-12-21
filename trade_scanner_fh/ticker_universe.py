@@ -522,6 +522,18 @@ def _load_previous_universe(csv_path: Path) -> set:
         ) from exc
 
 
+def universe_age_days(csv_path: Optional[Path] = None, *, today=None) -> Optional[int]:
+    """Calendar days since the ticker list was written (9.7.2), or None when
+    its time can't be read. Today's file is 0 days old, last Saturday's is 7
+    whatever the hour."""
+    path = csv_path if csv_path is not None else config.TICKER_CSV
+    try:
+        written = datetime.fromtimestamp(path.stat().st_mtime).date()
+    except (OSError, ValueError, OverflowError):
+        return None
+    return ((today or datetime.now().date()) - written).days
+
+
 def refresh_universe(
     force: bool = False,
     skip_validation: bool = False,
@@ -540,9 +552,13 @@ def refresh_universe(
     csv_path: Path = config.TICKER_CSV
 
     if not force and csv_path.exists():
-        age = datetime.now() - datetime.fromtimestamp(csv_path.stat().st_mtime)
-        if age < timedelta(days=config.UNIVERSE_STALE_DAYS):
-            log.info("Universe CSV is %s old -- skipping refresh.", age)
+        # 9.7.2 (BUG-9.7.1-04): calendar days, as the weekly sweeps count them.
+        # Elapsed time missed the weekly turn whenever the nightly run reached
+        # this step a few seconds earlier than the week before ("6 days,
+        # 23:59:52 old -- skipping refresh", 2026-12-19).
+        days = universe_age_days(csv_path)
+        if days is not None and days < config.UNIVERSE_STALE_DAYS:
+            log.info("Universe CSV is %d calendar day(s) old -- skipping refresh.", days)
             return pd.read_csv(csv_path)
 
     log.info("=" * 60)

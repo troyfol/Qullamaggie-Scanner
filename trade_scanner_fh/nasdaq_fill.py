@@ -19,6 +19,14 @@ does the request itself — same URL and headers as the library — with a
 timeout (the library has none, so a stalled connection could hang a sweep),
 reads a null calendar as "not published yet", and only a real fetch problem
 counts as an error.
+
+9.7.2 (BUG-9.7.1-02): the request no longer sends finance-calendars' headers.
+Their User-Agent is a 2020 Chrome 83 on Linux, and since the night of
+2026-12-17 Nasdaq takes such a request and never answers (the connection and
+TLS are fine, then nothing): the sweep failed every night while nasdaq.com
+opened in a browser on the same PC. It now goes out through curl_cffi with the
+browser profile the Zacks requests use (`config.BROWSER_IMPERSONATE`), whose
+TLS handshake, User-Agent and client hints all name the same Chrome.
 """
 from __future__ import annotations
 
@@ -44,17 +52,40 @@ class CalendarFetchError(RuntimeError):
     """A calendar day could not be read (network, HTTP status, bad reply)."""
 
 
+# What the page that calls this API sends besides the browser's own headers.
+# No User-Agent: the curl_cffi profile supplies one that matches its handshake.
+_HEADERS = {
+    "accept": "application/json, text/plain, */*",
+    "origin": "https://www.nasdaq.com",
+    "referer": "https://www.nasdaq.com/",
+}
+
+# 9.7.2: why the last day of the last sweep could not be read ("ReadTimeout:
+# ...", "HTTP 403"), for the warning when the sweep gives up. "" when none.
+last_failure = ""
+
+
 def _request_day(day: date, timeout: float):
-    import requests
-    from finance_calendars.finance_calendars import headers
-    r = requests.get(CALENDAR_URL, headers=headers,
-                     params={"date": day.strftime("%Y-%m-%d")}, timeout=timeout)
+    from curl_cffi import requests
+    r = requests.get(CALENDAR_URL, headers=_HEADERS,
+                     params={"date": day.strftime("%Y-%m-%d")}, timeout=timeout,
+                     impersonate=config.BROWSER_IMPERSONATE)
     if r.status_code != 200:
         raise CalendarFetchError(f"HTTP {r.status_code}")
     try:
         return r.json()
     except ValueError as exc:
         raise CalendarFetchError(f"not JSON ({exc})") from exc
+
+
+def describe_failure(text: str) -> str:
+    """The warning's words for why Nasdaq's days could not be read (9.7.2)."""
+    t = str(text or "")
+    if "timed out" in t.lower() or "timeout" in t.lower():
+        return "Nasdaq took the requests and sent nothing back"
+    if t.startswith("HTTP "):
+        return f"Nasdaq refused the requests ({t})"
+    return "Nasdaq didn't answer" + (f" ({t[:80]})" if t else "")
 
 
 def fetch_calendar_day(day: date, *, timeout: float = FETCH_TIMEOUT_SEC,
@@ -115,6 +146,8 @@ def bulk_fill_nasdaq(
     pass for a finished one, and ``on_give_up(failed_in_a_row, untried)`` is
     called for the caller to say so.
     """
+    global last_failure
+    last_failure = ""
     universe_set = set(universe_symbols) - blacklist
     today = date.today()
     start = today - timedelta(days=days_back)
@@ -174,6 +207,7 @@ def bulk_fill_nasdaq(
                         })
         except Exception as exc:
             log.info("Nasdaq calendar %s could not be read: %s", day.isoformat(), exc)
+            last_failure = str(exc)
             errors += 1
             in_a_row += 1
 

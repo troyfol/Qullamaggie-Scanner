@@ -353,6 +353,11 @@ class FillSpec:
     block_mode: str = "backoff"
     # Wording of the parse-failure spike message: "<label> page format".
     page_format_label: str = "the source's"
+    # 9.7.2 (BUG-9.7.1-03): failure kinds that mean "no answer at all" (Zacks:
+    # network timeouts). They reset the block streak above, so a source that
+    # stopped answering was asked ticker after ticker: 78 x 20 s on 2026-12-20.
+    # A streak of these reaching `silent_limit` calls `on_silent_callback`.
+    silent_failure_kinds: Optional[tuple[str, ...]] = None
 
 
 def run_fill_loop(
@@ -375,6 +380,8 @@ def run_fill_loop(
     after_finalize=None,
     on_block_pause=None,
     consec_error_limit: Optional[int] = None,
+    on_silent_callback=None,
+    silent_limit: Optional[int] = None,
 ) -> tuple[int, int]:
     """Common loop body for the per-source bulk / gap fills.
 
@@ -401,6 +408,10 @@ def run_fill_loop(
         consec_error_limit: the streak that triggers a block in
             ``block_mode="callback"`` (clamped to at least 1). Backoff mode
             reads ``<prefix>_CONSEC_BLOCK_LIMIT`` from config instead.
+        on_silent_callback: ``(consec_silent) -> "continue"|"stop"`` (9.7.2),
+            called once ``silent_limit`` tickers in a row failed with one of
+            ``spec.silent_failure_kinds``; "stop" ends the run, anything else
+            retries those tickers (after a new connection, say).
 
     Returns ``(filled_count, error_count)``. ``filled_count`` counts
     every ticker that produced at least one history row written to
@@ -476,6 +487,12 @@ def run_fill_loop(
     # used to rewind on block recovery so the failed window retries
     # under (potentially) fresh state.
     first_fail_idx: Optional[int] = None
+    # 9.7.2: the "no answer" streak (spec.silent_failure_kinds), apart from
+    # the block streak. Anything else - an answer, a block - ends it.
+    silent_kinds = tuple(spec.silent_failure_kinds or ())
+    silent_on = bool(silent_kinds) and on_silent_callback is not None and bool(silent_limit)
+    consec_silent = 0
+    first_silent_idx: Optional[int] = None
 
     # Parse-failure spike alarm (B2): fetch attempts vs. parse_error
     # classifications across the run. A spiking fraction means the
@@ -549,6 +566,15 @@ def run_fill_loop(
         spike_attempts += 1
         if result.failure == PARSE_FAILURE_KIND:
             spike_parse_fails += 1
+
+        if silent_kinds:
+            if result.failure in silent_kinds:
+                consec_silent += 1
+                if first_silent_idx is None:
+                    first_silent_idx = i
+            else:
+                consec_silent = 0
+                first_silent_idx = None
 
         if after_fetch is not None:
             after_fetch(sym, result)
@@ -662,6 +688,28 @@ def run_fill_loop(
         if (i + 1) % 200 == 0:
             log.info("%s: %d/%d processed (%d filled, %d errors, %d blocks)",
                      label, i + 1, total, filled, errors, blocks_so_far)
+
+        # 9.7.2 (BUG-9.7.1-03): the source stopped answering. The callback
+        # tries once more (a new connection) or ends the run; either way it
+        # is no longer 20 s of waiting per ticker for the rest of the list.
+        if silent_on and consec_silent >= int(silent_limit):
+            log.warning("%s: %d ticker(s) in a row got no answer", label, consec_silent)
+            decision = on_silent_callback(consec_silent)
+            if decision == "stop":
+                log.info("%s: stopped at %d/%d - no answer", label, i + 1, total)
+                break
+            rewind = consec_silent
+            errors = max(0, errors - rewind)
+            i = first_silent_idx if first_silent_idx is not None else i
+            consec_silent, first_silent_idx = 0, None
+            consec_errors, first_fail_idx = 0, None
+            log.info("%s: asking the %d ticker(s) that got no answer again (i=%d)",
+                     label, rewind, i)
+            if progress_cb:
+                progress_cb(i, total)
+            if delay_sec > 0:
+                time.sleep(delay_sec)
+            continue
 
         # Block trigger, callback mode (Zacks): no pause. The callback blocks
         # until the user refreshes the cookies or gives up.

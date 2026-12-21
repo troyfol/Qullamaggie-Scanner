@@ -32,9 +32,10 @@ import pandas as pd
 from . import config
 from .data_engine import (
     _last_cached_date, cached_spans, clear_ohlcv_cache, download_many,
-    download_one, empty_newest_bars, find_interior_gaps, load_suspect_sessions,
-    median_dollar_volume,
-    rebuild_ticker, record_gap_attempts, reference_sessions,
+    download_one, empty_newest_bars, find_interior_gaps, find_late_starts,
+    head_days_available, ipo_explained, keeps_every_day, load_suspect_sessions,
+    median_dollar_volume, _head_checks_path,
+    rebuild_ticker, record_gap_attempts, reference_sessions, select_head_checks,
     save_suspect_sessions, select_gap_rebuilds, summarize_last_bar_health,
     trading_days_back, update_suspect_sessions, watched_session_days,
     write_anomaly_report,
@@ -599,6 +600,12 @@ class OhlcvUpdater:
                 gaps_fixed = self._repair_interior_gaps()
             except Exception as exc:
                 log.warning("OHLCV gap sweep skipped: %s", exc, exc_info=True)
+        # 9.7.2 (BUG-9.7.1-01): and the days before a file's first one.
+        if config.OHLCV_HEAD_CHECK_ENABLED and not self._stop.is_set():
+            try:
+                self._complete_late_starts()
+            except Exception as exc:
+                log.warning("late-start check skipped: %s", exc, exc_info=True)
 
         overwritten = sum(
             getattr(r, "bars_overwritten", 0) or 0 for r in self._results
@@ -809,6 +816,77 @@ class OhlcvUpdater:
         if attempted:
             clear_ohlcv_cache()
         return repaired
+
+    #: 9.7.2: Yahoo requests in a row that failed before the late-start check
+    #: stops for the run (a rate limit, no network).
+    HEAD_FAILS_IN_A_ROW = 5
+
+    def _complete_late_starts(self) -> int:
+        """Complete the price files of trading tickers that start too late
+        (9.7.2, BUG-9.7.1-01). Yahoo first serves a renamed ticker under its
+        new symbol with a few days and adds the old years later, and the gap
+        sweep only looks between a file's first and last day, so such a file
+        stayed short: 26 tickers that trade for $10,000+ a day were rebuilt by
+        hand on 2026-12-19.
+
+        Each ticker picked (`select_head_checks`) costs one request for the
+        days before its first one. With `config.OHLCV_HEAD_MIN_DAYS` priced
+        days there, it is rebuilt - and the rebuild kept only when no priced
+        day went missing (`keeps_every_day`). Every ticker asked is recorded,
+        so it is asked again only after `config.OHLCV_HEAD_RECHECK_DAYS`.
+        Returns how many files were completed."""
+        sessions = reference_sessions()
+        if sessions is None or len(sessions) == 0:
+            return 0
+        late = find_late_starts(self.symbols, sessions=sessions,
+                                spans=getattr(self, "_spans", None))
+        if not late:
+            return 0
+        todo = select_head_checks(late, liquidity=median_dollar_volume,
+                                  explained=ipo_explained(late))
+        if not todo:
+            log.info("late-start check: %d ticker(s) start late, all asked recently", len(late))
+            return 0
+        self._emit_log(
+            f"Price histories that start late: {len(late):,} trading ticker(s); asking "
+            f"Yahoo about the days before {len(todo):,} of them this run")
+        asked: list[str] = []
+        done: list[str] = []
+        fails = 0
+        for sym in todo:
+            if self._stop.is_set():
+                break
+            try:
+                n = head_days_available(sym, before=late[sym], since=sessions[0])
+            except Exception as exc:                     # noqa: BLE001
+                fails += 1
+                log.debug("late-start check: %s not asked - %s", sym, exc)
+                if fails >= self.HEAD_FAILS_IN_A_ROW:
+                    log.warning("late-start check stopped: %d Yahoo requests in a row "
+                                "failed (last: %s)", fails, exc)
+                    break
+                continue
+            fails = 0
+            asked.append(sym)
+            if n < config.OHLCV_HEAD_MIN_DAYS:
+                continue
+            try:
+                res = rebuild_ticker(sym, through=self._through,
+                                     accept=keeps_every_day(config.OHLCV_HEAD_MIN_DAYS))
+            except Exception as exc:                     # noqa: BLE001
+                log.debug("late-start rebuild failed for %s: %s", sym, exc)
+                continue
+            if res.status == "ok":
+                done.append(sym)
+        record_gap_attempts(asked, path=_head_checks_path())
+        if done:
+            clear_ohlcv_cache()
+        msg = (f"Price histories that start late: {len(asked):,} asked, {len(done):,} "
+               f"completed" + (f" ({', '.join(done[:10])}{', ...' if len(done) > 10 else ''})"
+                               if done else ""))
+        self._emit_log(msg)
+        log.info(msg)
+        return len(done)
 
 
 def _priced_on(result, day) -> bool:

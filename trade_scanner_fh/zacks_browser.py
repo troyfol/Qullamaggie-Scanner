@@ -412,10 +412,13 @@ def capturing() -> bool:
 
 def renew_cookies(*, attended: bool = False, geometry: Optional[tuple] = None,
                   should_stop: Optional[Callable[[], bool]] = None,
-                  say: Optional[Callable[[str], None]] = None) -> Renewal:
+                  say: Optional[Callable[[str], None]] = None,
+                  quiet_only: bool = False) -> Renewal:
     """Get new Zacks cookies from Firefox and save them (see the module's
     text). `attended`: somebody is at the app, so a window that had to come up
-    waits for them. Never raises."""
+    waits for them. `quiet_only` (9.7.2): never bring the window up - when the
+    out-of-sight tries fail, give up (the fill's block handling still can).
+    Never raises."""
     stop = should_stop or (lambda: False)
     tell = say or (lambda msg: log.info("%s", msg))
     t0 = time.monotonic()
@@ -430,7 +433,7 @@ def renew_cookies(*, attended: bool = False, geometry: Optional[tuple] = None,
         if zs._cookie_signature(now) != saved:           # the other one got them
             return Renewal(True, new=True, cookies=_count(now),
                            seconds=time.monotonic() - t0)
-        res = _renew(stop, tell, attended, geometry, saved)
+        res = _renew(stop, tell, attended, geometry, saved, quiet_only=quiet_only)
     except Exception as exc:                             # noqa: BLE001
         log.exception("the Zacks cookie refresh failed")
         res = Renewal(False, f"{type(exc).__name__}: {exc}")
@@ -455,7 +458,8 @@ def _open_out_of_sight(profile, stop) -> Optional[float]:
     return opened
 
 
-def _renew(stop, tell, attended: bool, geometry, saved: str) -> Renewal:
+def _renew(stop, tell, attended: bool, geometry, saved: str, *,
+           quiet_only: bool = False) -> Renewal:
     profile = zs.get_zacks_profile_dir()
     if running(profile):
         # Left open by an earlier version of the app, or by hand. Firefox
@@ -499,6 +503,8 @@ def _renew(stop, tell, attended: bool, geometry, saved: str) -> Renewal:
                     if opened is None:
                         break
                     continue
+                if quiet_only:
+                    break                                # 9.7.2: never shown
                 shown_at = now
                 tell("Zacks: still no cookies that work - bringing up the Firefox window. "
                      "Answer what the page asks, or reload it (F5) if it says 'Pardon Our "
@@ -578,4 +584,83 @@ class BlockHandler:
             session.refresh_cookies()
         self._say(f"Zacks: {'new cookies' if res.new else 'the saved cookies work again'} "
                   f"after {res.seconds:.0f} s - carrying on")
+        return "continue"
+
+
+# ── before the first request, and when Zacks stops answering (9.7.2) ──────
+
+def renew_if_stale(*, max_age_sec: Optional[float] = None,
+                   should_stop: Optional[Callable[[], bool]] = None,
+                   say: Optional[Callable[[str], None]] = None) -> Optional[Renewal]:
+    """New cookies before a fill's first request when the saved ones are older
+    than `config.ZACKS_COOKIES_FRESH_SEC` (BUG-9.7.1-03). Zacks's token lasts
+    about 20 minutes, so every fill, in the app and in a scheduled run alike,
+    used to open with 5 blocked requests - the kind of traffic bot protection
+    counts against a visitor. Out of sight only: when that fails the fill goes
+    ahead, and its block handling renews them the usual way. None when the
+    saved cookies are fresh (or there are none). Never raises."""
+    try:
+        from . import config
+        age = zs.zacks_cookies_age_sec()
+        limit = config.ZACKS_COOKIES_FRESH_SEC if max_age_sec is None else float(max_age_sec)
+        if age is None or age < limit:
+            return None
+        tell = say or (lambda msg: log.info("%s", msg))
+        tell(f"Zacks: the saved cookies are {age / 60:.0f} min old - getting new ones "
+             f"before the first request")
+        res = renew_cookies(should_stop=should_stop, say=say, quiet_only=True)
+        if not res.ok and not res.stopped:
+            tell(f"Zacks: no new cookies yet ({res.reason}) - starting with the saved ones")
+        return res
+    except Exception as exc:                             # noqa: BLE001
+        log.warning("Zacks: the cookie check before the fill failed: %s", exc)
+        return None
+
+
+class SilentHandler:
+    """The `on_silent_callback` of a Zacks fill (BUG-9.7.1-03): Zacks stopped
+    answering, `config.ZACKS_SILENT_LIMIT` tickers in a row timed out. A timeout
+    is not a block, so the fill used to go on waiting 20 s for every ticker left
+    (78 of them, 30 minutes, on 2026-12-20) and called it done.
+
+    A new connection is tried; when no ticker gets an answer after that either,
+    the fill stops, and those left are due again at the next refresh. One per
+    fill; the app's fill and a background refresh share it. `progress` wraps the
+    fill's progress callback, so it knows how far the fill got."""
+
+    MAX_TRIES = 10               # new connections in one fill, whatever happens
+
+    def __init__(self, *, should_stop: Callable[[], bool], say: Callable[[str], None]):
+        self._stop, self._say = should_stop, say
+        self.done = 0
+        self.total = 0
+        self.tries = 0
+        self.gave_up = False
+        self.left = 0            # tickers without an answer when it stopped
+        self._tried_at = -1
+
+    def progress(self, cb: Optional[Callable] = None) -> Callable:
+        def counted(done, total):
+            self.done, self.total = int(done), int(total)
+            if cb is not None:
+                cb(done, total)
+        return counted
+
+    def __call__(self, count: int, session) -> str:
+        if self._stop():
+            return "stop"
+        if self.done <= self._tried_at or self.tries >= self.MAX_TRIES:
+            self.gave_up = True
+            self.left = max(0, self.total - self.done) + int(count)
+            self._say(f"Zacks: still no answer on a new connection - stopped; "
+                      f"{self.left:,} ticker(s) are asked again next time")
+            return "stop"
+        self._tried_at = self.done
+        self.tries += 1
+        self._say(f"Zacks: {count} ticker(s) in a row got no answer - trying a new connection")
+        if session is not None:
+            try:
+                session.reconnect()
+            except Exception as exc:                     # noqa: BLE001
+                log.warning("Zacks: a new connection could not be opened: %s", exc)
         return "continue"

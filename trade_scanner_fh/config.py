@@ -998,6 +998,27 @@ OHLCV_GAP_LIQUIDITY_BARS = 60
 OHLCV_HISTORY_KEEP_SHARE = 0.8
 OHLCV_HISTORY_KEEP_MIN_DAYS = 5
 
+# 9.7.2 (BUG-9.7.1-01): a history that starts too late is completed. Yahoo first
+# serves a renamed ticker under its new symbol with a few days, and adds the old
+# years later; the gap sweep only looks INSIDE a file's own dates, so the file
+# stayed short (26 trading tickers rebuilt by hand on 2026-12-19). After the
+# update, a trading ticker whose file starts at least OHLCV_HEAD_LATE_DAYS after
+# the reference's first session is asked once for the days before its first one;
+# with at least OHLCV_HEAD_MIN_DAYS priced days there, it is rebuilt, and the
+# rebuild is kept only if it lost no priced day. Bounded per run and asked again
+# only after OHLCV_HEAD_RECHECK_DAYS. Measured 2026-12-21: 5,861 trading files
+# start late; finviz's IPO date explains 4,734 (not SONN, whose IPO date is the
+# rename), so the IPO date only orders the queue.
+OHLCV_HEAD_CHECK_ENABLED = True
+OHLCV_HEAD_LATE_DAYS = 30
+OHLCV_HEAD_MIN_DAYS = 5
+OHLCV_HEAD_MAX_CHECKS_PER_RUN = 200
+OHLCV_HEAD_RECHECK_DAYS = 90
+OHLCV_HEAD_CHECKS_FILE = ".ohlcv_head_checks.json"
+# A ticker "still trades" when its newest bar is one of the reference's last
+# this-many sessions (the head check and the finviz "not found" re-check).
+TRADING_RECENT_SESSIONS = 5
+
 # -- OHLCV anomaly report (audit 2026-08-16, F12) --------------------------
 # `validate_ticker` is the only OHLCV integrity check in the project — negative
 # and zero prices, OHLC bound violations, duplicate dates, price jumps, date
@@ -1416,6 +1437,12 @@ SKIP_RECHECK_DAYS = 90
 # finviz fill from a single menu click; a bounded batch keeps the follow-up
 # gap fill something the user can reason about, and the action can be repeated.
 SKIP_RECHECK_MAX = 500
+# 9.7.2 (BUG-9.7.1-05): the weekly finviz attribute sweep asks again for its
+# "not found" entries at least SKIP_RECHECK_DAYS old, of tickers that still
+# trade, at most this many a sweep (~4 s each). A ticker finviz serves again
+# leaves the list; one it still lacks is dated again. The attributes list had no
+# re-check at all: DDC (about $4.4M a day) was back on finviz and never asked.
+FINVIZ_NOT_FOUND_RECHECK_MAX = 300
 # Same defense for the other attacker-controllable upstreams (Imperva-fronted
 # Zacks; Finnhub). A legitimate page/response is tens of KB, so a 25 MB ceiling
 # never trips on real data but caps the memory + parse cost of a hostile or
@@ -1473,6 +1500,27 @@ NASDAQ_SWEEP_MAX_FAIL_FRACTION = 0.10
 # a minute (30 s, a 5 s wait, one retry), so on 2026-12-18, with Nasdaq not
 # answering at all, the sweep spent 2 h 05 min failing 129 times.
 NASDAQ_CONSEC_FAIL_LIMIT = 5
+
+# 9.7.2 (BUG-9.7.1-02 / -03): the browser both Nasdaq and Zacks requests present,
+# a curl_cffi profile: its TLS handshake, User-Agent and client hints all name the
+# same Chrome. Nasdaq stopped answering the 2020 Chrome 83 User-Agent the
+# finance-calendars headers carry (2026-12-18), and the Zacks requests said
+# Chrome 131 on macOS and Chrome 127 on Windows at once. Nothing overrides the
+# profile's own User-Agent any more. Profiles change with curl_cffi versions.
+BROWSER_IMPERSONATE = "chrome131"
+# 9.7.2 (BUG-9.7.1-03): a Zacks fill that gets no answer (timeouts) this many
+# tickers in a row tries once more on a new connection, then stops and warns.
+# On 2026-12-20 it waited 20 s on each of 78 tickers (30 min) and said "ok".
+ZACKS_SILENT_LIMIT = 5
+# ... and warns when at least this many tickers, and this share of those it
+# asked, got no answer (timeouts, server errors, rate limits, unrecovered blocks).
+# A normal night fails 6-8 of 60-70, mostly tickers Zacks doesn't cover.
+ZACKS_NO_ANSWER_WARN_MIN = 5
+ZACKS_NO_ANSWER_WARN_SHARE = 0.20
+# Saved Zacks cookies older than this are renewed BEFORE the first request: the
+# token lasts about 20 minutes, so every fill used to start with 5 blocked
+# requests, which bot protection reads as a bot.
+ZACKS_COOKIES_FRESH_SEC = 20 * 60
 # v9.0.0 (README open issue 13): when the calendar's last report (as of the
 # scan end) is more than this many days newer than every captured quarter, the
 # quarter is treated as reported-but-uncaptured: Last Report Date shows the

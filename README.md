@@ -29,6 +29,16 @@ features at a live order-entry platform.
 
 ## Highlights
 
+- **New in v9.7.2** — see the
+  [changelog](#v972--nasdaq-answers-again-and-a-silent-zacks-is-reported-2026-12):
+  - **The Nasdaq earnings calendar works again.** Since mid-December 2026
+    Nasdaq ignored the requests the app sent (they named a 2020 browser), so
+    every sweep failed while nasdaq.com opened fine in a browser.
+  - **A Zacks fill that gets no answers stops and says so.** It used to wait
+    20 seconds on every ticker left and report *ok*.
+  - **A price history that starts too late is completed.** A ticker that changed
+    its symbol could stay with only its newest days although Yahoo has its years.
+  - **Small holes no longer hide** behind the reference ticker's shorter file.
 - **New in v9.7.1** — see the
   [changelog](#v971--price-histories-are-kept-and-weekly-sweeps-are-complete-2026-12):
   - **Price history is never thrown away.** When a ticker stops trading or
@@ -369,6 +379,9 @@ header string → paste it into the dialog. When Zacks' Imperva layer later
 starts blocking, a fill gets new cookies by itself (9.5.0, also in a scheduled
 refresh): Firefox, on a profile of its own, loads a page out of sight, and
 closes once the cookies work. Its window comes up only when the page needs you.
+Since v9.7.2 cookies older than 20 minutes are renewed that way before a fill's
+first request (Zacks's token lasts about that long), and the profile keeps no
+page cache on disk.
 `Data → Refresh Zacks Cookies (Open Browser)…` does the same on request. See
 [Cookie acquisition flow](#cookie-acquisition-flow-firefox).
 
@@ -442,6 +455,11 @@ attributes are more than 5 days old or missing, **plus any ticker with no sector
 industry yet**, so the first run after upgrading fills industry for the whole
 universe in one pass. The confirmation shows how many tickers are due and how
 many of them are there only for their sector / industry.
+
+Since v9.7.2 a refresh also asks again for up to 300 tickers finviz once
+reported missing: on a listed exchange, still trading, and on the skip list for
+90 days or more. One that has a page now leaves the skip list; one still missing
+waits another 90 days.
 
 `Gap Fill Finviz Attributes…` fetches only tickers with no attributes at all or
 no sector / industry yet (new listings, tickers a stopped run never reached).
@@ -1280,6 +1298,10 @@ Every refresh the Data menu has is a target:
   comes up for 5 minutes; then Zacks alone stops, and the toast and the log
   say how many tickers were left. A source that answered nothing at all is
   reported as a warning.
+- Zacks that stops answering (5 tickers in a row time out) gets one new
+  connection; if that doesn't help, Zacks stops with a warning and the rest
+  is due again next time (9.7.2). A fill where 5 or more tickers and 20% or more
+  of them got no answer is a warning too.
 - No Zacks cookies or no Finnhub key: that source is skipped and reported.
 - Nasdaq that doesn't answer for 5 calendar days in a row ends its sweep
   (9.7.0); it isn't marked done, so the next refresh tries again.
@@ -2020,11 +2042,11 @@ modules, 12 `gui/` modules, 1 `tools/` helper, 74 files under `tests/`).
 | `earnings_series.py` | 393 | Quarter-run analytics shared by the six consecutive-growth / accelerating-quarters filters: pool construction from a ticker's history (quarter cap, missing-slot detection), the shared gap + sign step rules, longest-run counting, and two-pass series construction with Longest / Most Recent / Backward Only selection | `build_quarter_points`, `consecutive_growth_run`, `accelerating_series`, `QuarterPoint`, `AcceleratingSeries`, `METRIC_COLUMNS` |
 | `earnings_reconcile.py` | 462 | Multi-source priority chain unifier (`nasdaq > yahoo > finviz > zacks > finnhub`) | `reconcile_earnings_dates` |
 | `earnings_raw.py` | 316 | Append-only raw audit/replay layer (one parquet per fill run per source) | `new_run_id`, `append_zacks_rows`, `append_finnhub_rows`, `append_finviz_rows`, `append_nasdaq_rows`, `append_yahoo_rows`, `read_raw`, `prune_old_raw` |
-| `nasdaq_fill.py` | 141 | Nasdaq finance-calendars bulk fill (writes earnings_dates only) | `bulk_fill_nasdaq` |
+| `nasdaq_fill.py` | 141 | Nasdaq earnings-calendar bulk fill (writes earnings_dates only); 9.7.2: the request goes out with the shared browser profile | `bulk_fill_nasdaq`, `describe_failure` |
 | `yahoo_fill.py` | 216 | yfinance gap + spot fills (writes earnings_dates only) | `targeted_fill_yahoo`, `spot_fill_yahoo` |
 | `finnhub_fill.py` | 644 | Finnhub deep-history bulk/gap/spot with step-back-on-block + resumable checkpoint + period_ending day-1 normalization + fiscal-year multi-record dedup (loop delegated to `fill_framework.run_fill_loop`) | `bulk_fill_finnhub`, `gap_fill_finnhub`, `spot_fill_finnhub`, `find_finnhub_gap_tickers` |
 | `zacks_scraper.py` | 1178 | HTTP scraper + Firefox cookie path (strict + drift-tolerant fallback `obj_data` parsers) | `ZacksSession`, `fetch_earnings_history`, `launch_firefox_for_zacks_cookies`, `read_cookies_from_firefox_profile`, `set_zacks_cookies` |
-| `zacks_browser.py` | 581 | **9.5.0.** New Zacks cookies by themselves: Firefox out of sight, the trial request, when its window comes up, a background fill's block handler. Qt-free | `renew_cookies`, `try_cookies`, `BlockHandler`, `park_new_window`, `show_window`, `pinned_monitor` |
+| `zacks_browser.py` | 581 | **9.5.0.** New Zacks cookies by themselves: Firefox out of sight, the trial request, when its window comes up, a background fill's block handler; 9.7.2: cookies renewed before a fill, the "no answer" handler. Qt-free | `renew_cookies`, `try_cookies`, `BlockHandler`, `renew_if_stale`, `SilentHandler`, `park_new_window`, `show_window`, `pinned_monitor` |
 | `finnhub_client.py` | 409 | Finnhub REST primitives (rate limiter, key storage, /stock/earnings, /calendar/earnings, /stock/profile2, failure-kind sentinels) | `fetch_earnings_history`, `fetch_calendar_earnings_window`, `fetch_earnings_dates`, `fetch_company_profile`, `fetch_sector`, `verify_api_key`, `get_api_key`, `set_api_key`, `last_failure_kind` |
 | `hotkey.py` | 522 | Qt-free per-row HOTKEY ticker sender (testable headless) | `HotkeyConfig`, `send_ticker` |
 | `tradestation.py` | 237 | TradeStation watchlist bridge | `TradeStationBridge` |
@@ -4918,6 +4940,7 @@ client's rate limiter).
 | `test_v95_zacks_cookies.py` | **9.5.0.** New Zacks cookies by themselves: the trial request, the reload, when the window comes up, the fill that carries on, short runs of blocks, the window's place |
 | `test_v96_ohlcv_session.py` | **9.6.0.** The empty-price check judges the session the update aimed for (the 2026-12-15 night), nothing after it is written, the split / dividend re-anchor still happens, a priced re-send repairs an empty bar |
 | `test_v97_empty_bars.py` | **9.7.0.** Bars that came back without a price: which count as missing, the second try (test a few, most-traded first), the launch gates, a background job's 15-minute tries and how they end |
+| `test_v972_fixes.py` | **9.7.2.** The Nasdaq request's browser and its give-up words, a Zacks fill that gets no answers (a new connection, then stop), the partial-answer warning, cookies renewed before the first request, the Zacks profile's cache, the ticker list by calendar days, finviz "not found" re-checks (refresh and app), holes behind the reference's shorter file, completing late-starting histories |
 | `test_v971_history_and_sweeps.py` | **9.7.1.** A full download that is shorter than the stored history (a one-day answer, holes, empty prices, the routine trim), a split or dividend on a kept history, what the update and the rebuild window say, and weekly sweeps that take every ticker |
 | `test_v97_refresh_gaps.py` | **9.7.0.** The Nasdaq sweep giving up, *Cancel this run*, and what a scheduled refresh left out next to the app's: failure reports, an update that gave up or crashed, an abandoned or "failed" weekly sweep |
 | `test_v96_job_report.py` | **9.6.0.** The finished-jobs window: what it lists, each run in words, when it comes up (the last job of a chain, not while another runs, a refresh the app ran), marking it read |
@@ -5325,6 +5348,49 @@ therefore refreshes that ticker's attributes at no extra cost, independently
 of whether the sweep ever runs.
 
 ## Changelog
+
+### v9.7.2 — Nasdaq answers again, and a silent Zacks is reported (2026-12)
+
+Found by the first weekly audit of the nightly refresh.
+
+- **The Nasdaq earnings calendar works again.** The app sent the headers of the
+  `finance-calendars` package, whose browser name is a 2020 Chrome on Linux.
+  From the night of 2026-12-17 Nasdaq took such requests and never answered,
+  so every sweep failed and the report dates froze, while nasdaq.com opened in
+  a browser on the same PC. The calendar now goes out with the same browser
+  profile as the Zacks requests, and the warning says how the requests failed.
+- **A Zacks fill that gets no answers stops.** One night Zacks's bot protection
+  held this PC for half an hour: 78 of 94 tickers timed out, 20 seconds each,
+  and the step said *ok*. A timeout isn't a block, so the fill never paused.
+  Now 5 tickers in a row without an answer get one new connection; if that
+  doesn't help, Zacks stops and the warning says how many tickers are left.
+  A fill where 5 or more tickers and 20% or more of them got no answer is a
+  warning as well, not only one where Zacks answered for none.
+- **Zacks requests name one browser.** They said Chrome 131 on macOS and Chrome
+  127 on Windows at once; the browser profile's own headers go out alone now.
+  Cookies older than 20 minutes are renewed before the first request instead of
+  after 5 blocked ones, and the Zacks Firefox profile keeps no page cache (it
+  had grown to almost 1 GB).
+- **A price history that starts too late is completed.** Yahoo first serves a
+  ticker under a new symbol with a few days and adds its older years later; the
+  gap repair only looked between a file's first and last day, so such a file
+  stayed short. After the price update, up to 200 trading tickers whose file
+  starts later than the reference's are asked for the days before it (liquid
+  ones first, each again after 90 days). With 5 or more such days the ticker is
+  rebuilt, and the rebuild is kept only if no stored day with a price is missing.
+- **Small holes no longer hide.** The gap repair compares a file's row count
+  with the reference ticker's sessions. Right after SPY's file was trimmed to
+  five years, older files kept a few months SPY no longer had, and those rows
+  hid their real holes (34 trading tickers, 102 days here). A file that starts
+  before the reference is now counted only inside the reference's window.
+- **Finviz "not found" tickers are asked again.** The attribute skip list never
+  re-checked an entry, so a ticker finviz lacked for a day kept its attributes
+  frozen. A weekly refresh now asks again for up to 300 of them (listed, still
+  trading, listed for 90+ days); found ones leave the list.
+- **The weekly ticker-list refresh can't miss by seconds.** It was due after 7 × 24
+  hours, and a nightly run that reached it a few seconds earlier than the week
+  before skipped it for another day; it counts calendar days now, like the
+  weekly sweeps.
 
 ### v9.7.1 — price histories are kept, and weekly sweeps are complete (2026-12)
 

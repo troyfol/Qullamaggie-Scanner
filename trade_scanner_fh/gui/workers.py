@@ -508,6 +508,8 @@ class ZacksFillWorker(QThread):
         self._failures_by_kind: dict[str, list[str]] = {}
         # {symbol: detail} for the same run — see the failure_details signal.
         self._failure_details: dict[str, str] = {}
+        # 9.7.2: the run's "no answer" handler (see _zacks_progress).
+        self._silent = None
 
     def _on_ticker_failed(
         self, symbol: str, kind: str, detail: "str | None" = None,
@@ -610,6 +612,22 @@ class ZacksFillWorker(QThread):
             log.error("_on_imperva_block crashed: %s", exc, exc_info=True)
             return "stop"
 
+    def _zacks_progress(self):
+        """9.7.2: the fill's progress callback, through this run's
+        `SilentHandler` (BUG-9.7.1-03), after the saved cookies were renewed
+        if they were stale (`zacks_browser.renew_if_stale`)."""
+        from ..zacks_browser import SilentHandler, renew_if_stale
+        renew_if_stale(should_stop=lambda: self._stop[0], say=self.log_msg.emit)
+        self._silent = SilentHandler(should_stop=lambda: self._stop[0],
+                                     say=self.log_msg.emit)
+        return self._silent.progress(lambda d, t: self.progress.emit(d, t))
+
+    def _on_zacks_silent(self, count: int, session) -> str:
+        """9.7.2: Zacks stopped answering - one new connection, then stop."""
+        if self._silent is None:
+            return "continue"
+        return self._silent(count, session)
+
     def run(self):
         from ..earnings_history import (
             bulk_fill_zacks, targeted_fill_zacks,
@@ -637,7 +655,7 @@ class ZacksFillWorker(QThread):
                 )
                 filled, errors = bulk_fill_zacks(
                     self.symbols, self.blacklist,
-                    progress_cb=lambda d, t: self.progress.emit(d, t),
+                    progress_cb=self._zacks_progress(),
                     stop_flag=self._stop,
                     delay_sec=self.delay_sec,
                     flush_every=self.flush_every,
@@ -645,6 +663,7 @@ class ZacksFillWorker(QThread):
                     consec_error_limit=self.consec_error_limit,
                     on_block_callback=self._on_imperva_block,
                     failed_cb=self._on_ticker_failed,
+                    on_silent_callback=self._on_zacks_silent,
                 )
             elif self.mode == "smart":
                 candidates = find_smart_refresh_candidates(
@@ -663,7 +682,7 @@ class ZacksFillWorker(QThread):
                 )
                 filled, errors = targeted_fill_zacks(
                     candidates, self.blacklist,
-                    progress_cb=lambda d, t: self.progress.emit(d, t),
+                    progress_cb=self._zacks_progress(),
                     stop_flag=self._stop,
                     delay_sec=self.delay_sec,
                     flush_every=self.flush_every,
@@ -671,6 +690,7 @@ class ZacksFillWorker(QThread):
                     consec_error_limit=self.consec_error_limit,
                     on_block_callback=self._on_imperva_block,
                     failed_cb=self._on_ticker_failed,
+                    on_silent_callback=self._on_zacks_silent,
                 )
             else:  # "targeted"
                 candidates = [s for s in self.symbols if s not in self.blacklist]
@@ -680,7 +700,7 @@ class ZacksFillWorker(QThread):
                 )
                 filled, errors = targeted_fill_zacks(
                     self.symbols, self.blacklist,
-                    progress_cb=lambda d, t: self.progress.emit(d, t),
+                    progress_cb=self._zacks_progress(),
                     stop_flag=self._stop,
                     delay_sec=self.delay_sec,
                     flush_every=self.flush_every,
@@ -688,6 +708,7 @@ class ZacksFillWorker(QThread):
                     consec_error_limit=self.consec_error_limit,
                     on_block_callback=self._on_imperva_block,
                     failed_cb=self._on_ticker_failed,
+                    on_silent_callback=self._on_zacks_silent,
                 )
 
             # NO reconcile here. Every zacks fill path runs through

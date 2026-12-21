@@ -3597,6 +3597,10 @@ class MainWindow(QMainWindow):
     #: AttributeError) for a missing attribute, so getattr-with-default
     #: would not save the log handlers there.
     _fv_sweep_kind = "refresh"
+    #: 9.7.2 (BUG-9.7.1-05): ``(asked, still_missing, since)`` of the "not
+    #: found" tickers a refresh asks again, or None. A class default for the
+    #: same bypass-init reason as `_fv_sweep_kind`.
+    _fv_rechecks = None
 
     _FV_SWEEP_LABELS = {
         "refresh": ("Finviz attribute refresh", "Finviz attributes"),
@@ -3617,6 +3621,24 @@ class MainWindow(QMainWindow):
         fetches a handful of new listings must not push the full refresh's
         reminder back a week.
         """
+        # 9.7.2 (BUG-9.7.1-05): a refresh also asks old "not found" entries of
+        # tickers that still trade again (finviz_snapshot.not_found_rechecks).
+        self._fv_rechecks = None
+        if kind == "refresh":
+            try:
+                from .. import finviz_snapshot as _fvs
+                df = getattr(self, "_universe_df", None)
+                if df is None or getattr(df, "empty", True):
+                    df = load_universe()
+                rechecks = _fvs.not_found_rechecks(_fvs.listed_symbols(df))
+            except Exception as exc:                    # noqa: BLE001
+                log.warning("finviz 'not found' re-check skipped: %s", exc)
+                rechecks = []
+            if rechecks:
+                have = set(symbols)
+                symbols = list(symbols) + [t for t in rechecks if t not in have]
+                skip = set(skip) - set(rechecks)
+                self._fv_rechecks = (set(rechecks), set(), pd.Timestamp.now(tz="UTC"))
         worker = FinvizSnapshotSweepWorker(symbols, skip=skip, parent=self)
         worker.progress.connect(self._on_fv_sweep_progress)
         worker.finished_sweep.connect(self._on_fv_sweep_done)
@@ -3878,6 +3900,9 @@ class MainWindow(QMainWindow):
     def _on_fv_sweep_not_found(self, symbol: str):
         """Definitive 404 only - never a block. See finviz_snapshot_fill."""
         sym = (symbol or "").upper().strip()
+        rechecks = self._fv_rechecks
+        if rechecks and sym in rechecks[0]:
+            rechecks[1].add(sym)              # 9.7.2: still missing, dated again
         if not sym or sym in self._finviz_snapshot_blacklist:
             return
         self._finviz_snapshot_blacklist.add(sym)
@@ -3894,6 +3919,20 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             log.warning("Could not save the finviz snapshot skip list: %s",
                         exc)
+        rechecks, self._fv_rechecks = self._fv_rechecks, None
+        if rechecks:                          # 9.7.2 (BUG-9.7.1-05)
+            try:
+                from .. import finviz_snapshot as _fvs
+                served, missing = _fvs.settle_not_found_rechecks(
+                    rechecks[0], rechecks[1], since=rechecks[2])
+                self._finviz_snapshot_blacklist.difference_update(served)
+                self.log_panel.write_line(
+                    "Finviz attributes: of %d 'not found' ticker(s) asked again, %d are "
+                    "back on finviz%s, %d still missing"
+                    % (len(rechecks[0]), len(served),
+                       " (%s)" % ", ".join(served[:8]) if served else "", len(missing)))
+            except Exception as exc:                    # noqa: BLE001
+                log.warning("finviz 'not found' re-check not settled: %s", exc)
         if summary.get("error"):
             self.status.showMessage(
                 "%s failed: %s" % (self._fv_sweep_label(0), summary["error"]))

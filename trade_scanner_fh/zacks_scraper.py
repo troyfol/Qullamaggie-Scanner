@@ -90,29 +90,21 @@ PERMANENT_FAIL_KINDS = frozenset({FAIL_REJECTED_SYMBOL, FAIL_HTTP_4XX})
 # stable; bump to a newer profile (chrome146 etc.) only if Zacks's Imperva
 # starts flagging chrome131. Available profiles change with curl_cffi
 # version — see `curl_cffi.requests.impersonate.BrowserTypeLiteral`.
-_IMPERSONATE_PROFILE = "chrome131"
+# 9.7.2: shared with the Nasdaq calendar (config.BROWSER_IMPERSONATE).
+_IMPERSONATE_PROFILE = config.BROWSER_IMPERSONATE
 
 log = logging.getLogger("scanner.zacks")
 
 _BASE_URL = "https://www.zacks.com/stock/research/{ticker}/earnings-calendar"
 
-# Default headers for every Zacks request. The User-Agent matters — Zacks's
-# Imperva front rejects requests that don't look like a real browser. Other
-# headers are present-but-not-strictly-required-yet; cheap insurance.
-_DEFAULT_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/127.0.0.0 Safari/537.36"
-    ),
-    "Accept": (
-        "text/html,application/xhtml+xml,application/xml;q=0.9,"
-        "image/avif,image/webp,*/*;q=0.8"
-    ),
-    "Accept-Language": "en-US,en;q=0.9",
-    "Accept-Encoding": "gzip, deflate, br",
-    "Connection": "keep-alive",
-}
+# Headers added to the profile's own. 9.7.2 (BUG-9.7.1-03): none. This used to
+# set a Chrome 127 on Windows User-Agent and a Firefox-style Accept over a
+# profile whose handshake and client hints say Chrome 131 on macOS - one
+# request naming two browsers, which is what bot protection looks for. The
+# profile alone sends a complete, consistent Chrome (User-Agent, Accept,
+# Accept-Language, Accept-Encoding, sec-ch-ua, sec-fetch-*); measured
+# 2026-12-21 against an echo service, and Zacks pages come back with it.
+_DEFAULT_HEADERS: dict = {}
 
 # obj_data keys → spec columns
 _EPS_KEY = "earnings_announcements_earnings_table"
@@ -551,6 +543,17 @@ def set_zacks_cookies(cookie_string: str) -> bool:
         return False
 
 
+def zacks_cookies_age_sec() -> Optional[float]:
+    """Seconds since the saved cookies were written, or None when there are
+    none (9.7.2). Zacks's token lasts about 20 minutes, so older ones get
+    renewed before a fill's first request instead of after 5 blocked ones."""
+    import time as _time
+    try:
+        return max(0.0, _time.time() - _cookies_path().stat().st_mtime)
+    except OSError:
+        return None
+
+
 def has_zacks_cookies() -> bool:
     """True iff a non-empty cookie string is stored."""
     return bool(get_zacks_cookies())
@@ -642,7 +645,28 @@ user_pref("browser.startup.page", 0);
 user_pref("browser.startup.homepage", "about:blank");
 user_pref("browser.sessionstore.resume_session_once", false);
 user_pref("browser.sessionstore.resume_from_crash", false);
+// 9.7.2: no page cache on disk. This profile loads one page a few times a day,
+// and its cache2 folder had grown to 979 MB in 52,681 files (2026-12-21).
+user_pref("browser.cache.disk.enable", false);
 """
+
+# 9.7.2: the profile's disk-cache folder, emptied before Firefox starts on it.
+_PROFILE_CACHE_DIR = "cache2"
+
+
+def clear_profile_cache(profile) -> int:
+    """Delete the Zacks profile's page cache (9.7.2). Call only while no
+    Firefox runs on the profile. Returns how many files went; never raises."""
+    import shutil
+    from pathlib import Path
+    cache = Path(profile) / _PROFILE_CACHE_DIR
+    if not cache.is_dir():
+        return 0
+    n = sum(1 for p in cache.rglob("*") if p.is_file())
+    shutil.rmtree(cache, ignore_errors=True)
+    if n:
+        log.info("Zacks Firefox profile: page cache removed (%d files)", n)
+    return n
 
 # Domain we filter to. Imperva sets cookies on the apex domain
 # `.zacks.com`; we also accept the bare `zacks.com` form.
@@ -872,6 +896,9 @@ def launch_firefox_for_zacks_cookies(*, url: str = _ZACKS_REFRESH_URL):
         return None
 
     profile = ensure_zacks_profile_dir()
+    # 9.7.2: the only caller (zacks_browser._renew) has closed any Firefox on
+    # this profile first, so its page cache can go (user.js keeps it off now).
+    clear_profile_cache(profile)
     # `-new-window <url>` is the explicit form: Firefox treats it as the
     # ONLY page to load, defeating both the saved homepage and any
     # session-restore data the profile carries. Passing the URL as a
@@ -965,6 +992,26 @@ class ZacksSession:
             self.last_status_code = None
 
     def __enter__(self) -> "ZacksSession":
+        self._open()
+        return self
+
+    def reconnect(self) -> int:
+        """A new connection with the saved cookies (9.7.2, BUG-9.7.1-03): what
+        a fill tries when Zacks stops answering. The keep-alive connection is
+        dropped, so the next request opens a fresh one. Returns how many
+        cookies the new session carries."""
+        if self._session is not None:
+            try:
+                self._session.close()
+            except Exception:
+                pass
+        self._open()
+        try:
+            return len(self._session.cookies)
+        except Exception:
+            return 0
+
+    def _open(self) -> None:
         # impersonate=<chrome version> is the secret sauce — libcurl
         # mirrors Chrome's exact TLS Hello so Imperva's JA3 fingerprint
         # check sees a real browser and doesn't gate behind a JS
@@ -984,7 +1031,6 @@ class ZacksSession:
                 # curl_cffi's Session.cookies.set follows requests semantics
                 self._session.cookies.set(name, value, domain=".zacks.com", path="/")
             log.debug("ZacksSession started with %d injected cookies", len(jar))
-        return self
 
     def __exit__(self, *exc) -> None:
         if self._session is not None:

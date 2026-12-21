@@ -10,7 +10,7 @@ date-sensitive read is clamped to the scan's End date (point-in-time).
 The GUI lives in `gui/`; user data lives in `scanner_data/` beside the exe
 (or `TRADE_SCANNER_FH_DATA_DIR` when running from source).
 """
-__version__ = "9.7.1"
+__version__ = "9.7.2"
 __title__ = "trade_scanner_fh"
 
 

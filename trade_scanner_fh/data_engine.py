@@ -351,6 +351,23 @@ def trading_days_back(n: int, *, sessions: Optional[pd.DatetimeIndex] = None) ->
     return idx[pos].date()
 
 
+def still_trading(symbols, *, sessions: Optional[pd.DatetimeIndex] = None,
+                  spans: Optional[dict] = None, recent: Optional[int] = None) -> set:
+    """The `symbols` whose newest cached bar is one of the reference's last
+    `recent` sessions (`config.TRADING_RECENT_SESSIONS`) - the tickers that
+    still trade (9.7.2). Empty when the reference isn't cached. ``spans``:
+    precomputed `cached_spans` output, else the footers are read."""
+    sess = sessions if sessions is not None else reference_sessions()
+    if sess is None or len(sess) == 0:
+        return set()
+    n = int(config.TRADING_RECENT_SESSIONS if recent is None else recent)
+    floor = sess[max(0, len(sess) - max(1, n))]
+    syms = [s for s in symbols if s]
+    if spans is None:
+        spans = cached_spans(syms)
+    return {s for s in syms if spans.get(s) is not None and spans[s][1] >= floor}
+
+
 class LastBarHealth(NamedTuple):
     """Null-price rate on the most recent session covered by a set of results.
 
@@ -748,10 +765,18 @@ def find_interior_gaps(
 
     ``spans``: precomputed ``cached_spans`` output. Supply it to reuse the
     footer reads the caller already did rather than paying for them twice.
+
+    9.7.2 (BUG-9.7.1-06): a file that starts BEFORE the reference's first
+    session is counted from that session on. The reference is re-downloaded
+    and trimmed to five years while older files keep their first months, and
+    those rows (which the reference has no sessions for) offset the file's real
+    holes: 34 trading tickers hid 102 missing days that way on 2026-12-21. Only
+    such files have their dates read; the rest is still footers only.
     """
     sess = sessions if sessions is not None else reference_sessions()
     if sess is None or len(sess) == 0:
         return {}
+    first = sess[0]
     out: dict[str, int] = {}
     for sym in symbols:
         if spans is not None:
@@ -762,12 +787,36 @@ def find_interior_gaps(
         if span is None:
             continue
         lo, hi, rows = span
+        if lo < first <= hi:
+            inside = _rows_from(sym, first, hi)
+            if inside is None:
+                continue
+            lo, rows = first, inside
         expected = int(sess.searchsorted(hi, "right")
                        - sess.searchsorted(lo, "left"))
         missing = expected - rows
         if missing > 0:
             out[sym] = missing
     return out
+
+
+def _rows_from(symbol: str, start: pd.Timestamp, end: pd.Timestamp) -> Optional[int]:
+    """How many of the cached file's rows are dated from `start` through `end`
+    (calendar days), reading its Date column only; None when it can't be read
+    (9.7.2). `end` is the span's last day: the update reuses spans read before
+    it wrote tonight's bar, and that bar must not offset a missing day."""
+    try:
+        import pyarrow.parquet as pq
+        col = pq.read_table(_parquet_path(symbol), columns=["Date"]).column(0)
+        idx = pd.DatetimeIndex(col.to_pandas())
+    except Exception as exc:                              # noqa: BLE001
+        log.debug("gap sweep: %s dates unreadable - %s", symbol, exc)
+        return None
+    if idx.tz is not None:
+        idx = idx.tz_convert(None)
+    days = idx.normalize()
+    return int(((days >= pd.Timestamp(start).normalize())
+                & (days <= pd.Timestamp(end).normalize())).sum())
 
 
 # ── Gap-rebuild attempt ledger ─────────────────────────────────────────
@@ -778,13 +827,19 @@ def _gap_attempts_path() -> Path:
     return config.DATA_DIR / config.OHLCV_GAP_ATTEMPTS_FILE
 
 
-def load_gap_attempts() -> dict:
+def _head_checks_path() -> Path:
+    """The late-start check's ledger (9.7.2), same shape as the gap one."""
+    return config.DATA_DIR / config.OHLCV_HEAD_CHECKS_FILE
+
+
+def load_gap_attempts(path: Optional[Path] = None) -> dict:
     """``{ticker: ISO date of last rebuild attempt}``. Any unreadable or
     malformed file degrades to "no attempts recorded" — the ledger is an
-    optimisation, and losing it costs a repeated rebuild, never data."""
+    optimisation, and losing it costs a repeated rebuild, never data.
+    ``path``: another ledger of the same shape (9.7.2: the late-start one)."""
     import json
     try:
-        raw = _gap_attempts_path().read_text(encoding="utf-8")
+        raw = (path or _gap_attempts_path()).read_text(encoding="utf-8")
         data = json.loads(raw)
     except (OSError, UnicodeDecodeError, ValueError):
         return {}
@@ -793,18 +848,20 @@ def load_gap_attempts() -> dict:
     return {str(k): str(v) for k, v in data.items() if k}
 
 
-def record_gap_attempts(symbols: list[str], *, today=None) -> None:
+def record_gap_attempts(symbols: list[str], *, today=None,
+                        path: Optional[Path] = None) -> None:
     """Stamp today against each symbol we just tried to repair. Never raises."""
     import json
     if not symbols:
         return
     stamp = (today or datetime.now().date()).isoformat()
-    data = load_gap_attempts()
+    target = path or _gap_attempts_path()
+    data = load_gap_attempts(target)
     for s in symbols:
         data[str(s)] = stamp
     try:
         config.atomic_write_text(
-            _gap_attempts_path(), json.dumps(data, indent=1, sort_keys=True))
+            target, json.dumps(data, indent=1, sort_keys=True))
     except OSError as exc:
         log.debug("gap attempt ledger write failed: %s", exc)
 
@@ -886,6 +943,121 @@ def select_gap_rebuilds(
     if cap is not None and cap >= 0:
         eligible = eligible[:int(cap)]
     return [s for s, _ in eligible]
+
+
+# ── Histories that start too late (9.7.2, BUG-9.7.1-01) ─────────────────
+
+def find_late_starts(symbols, *, sessions: Optional[pd.DatetimeIndex] = None,
+                     spans: Optional[dict] = None) -> dict:
+    """``{symbol: first cached day}`` for the tickers that still trade and
+    whose file starts at least `config.OHLCV_HEAD_LATE_DAYS` after the
+    reference's first session. The gap sweep judges a file only between its
+    own first and last day, so one that Yahoo first served short (a renamed
+    symbol, backfilled with its old years later) stayed short for good."""
+    sess = sessions if sessions is not None else reference_sessions()
+    if sess is None or len(sess) == 0:
+        return {}
+    late_from = sess[0] + pd.Timedelta(days=int(config.OHLCV_HEAD_LATE_DAYS))
+    syms = [s for s in symbols if s]
+    if spans is None:
+        spans = cached_spans(syms)
+    trading = still_trading(syms, sessions=sess, spans=spans)
+    return {s: spans[s][0] for s in syms if s in trading and spans[s][0] >= late_from}
+
+
+def ipo_explained(late: dict, *, within_days: int = 14) -> set:
+    """The `late` tickers whose first cached day is within `within_days` after
+    finviz's IPO date - most likely a real new listing. Only ORDERS the check:
+    a renamed ticker can carry its rename as IPO date (SONN, 2026-12-19)."""
+    if not late:
+        return set()
+    try:
+        from . import finviz_snapshot as fvs
+        df = fvs.load_store()
+        ipo = pd.to_datetime(df.set_index(fvs.SYMBOL_COL)["ipo_date"], errors="coerce")
+    except Exception as exc:                              # noqa: BLE001
+        log.debug("late-start check: no IPO dates - %s", exc)
+        return set()
+    out = set()
+    for sym, first in late.items():
+        when = ipo.get(sym)
+        if when is None or pd.isna(when):
+            continue
+        when = _naive_day(when)
+        if when <= first <= when + pd.Timedelta(days=within_days):
+            out.add(sym)
+    return out
+
+
+def select_head_checks(late: dict, *, limit: Optional[int] = None,
+                       recheck_days: Optional[int] = None, today=None,
+                       liquidity=None, explained: Optional[set] = None) -> list[str]:
+    """Which late starters to ask Yahoo about this run: none asked within
+    `config.OHLCV_HEAD_RECHECK_DAYS`, liquid first, then those the IPO date
+    doesn't explain, shortest file first; at most
+    `config.OHLCV_HEAD_MAX_CHECKS_PER_RUN`."""
+    if not late:
+        return []
+    cap = config.OHLCV_HEAD_MAX_CHECKS_PER_RUN if limit is None else limit
+    days = config.OHLCV_HEAD_RECHECK_DAYS if recheck_days is None else recheck_days
+    cutoff = (today or datetime.now().date()) - timedelta(days=int(days))
+    asked = load_gap_attempts(_head_checks_path())
+    eligible = []
+    for sym, first in late.items():
+        prior = asked.get(str(sym))
+        if prior:
+            try:
+                if datetime.fromisoformat(prior).date() > cutoff:
+                    continue
+            except (TypeError, ValueError):
+                pass
+        eligible.append((sym, first))
+    explained = explained or set()
+    floor = config.OHLCV_GAP_LIQUID_DOLLAR_VOL
+
+    def rank(item):
+        sym, first = item
+        dv = None
+        if liquidity is not None:
+            try:
+                dv = liquidity(sym)
+            except Exception:                             # noqa: BLE001
+                dv = None
+        liquid = dv is not None and dv >= floor
+        return (0 if liquid else 2) + (1 if sym in explained else 0), -first.value, str(sym)
+    eligible.sort(key=rank)
+    if cap is not None and cap >= 0:
+        eligible = eligible[:int(cap)]
+    return [s for s, _ in eligible]
+
+
+def head_days_available(symbol: str, *, before: pd.Timestamp, since: pd.Timestamp) -> int:
+    """How many priced days Yahoo has for `symbol` from `since` up to the day
+    before `before` (both calendar days). Raises when the request fails."""
+    df = _download_raw(symbol, start=pd.Timestamp(since).date().isoformat(),
+                       end=pd.Timestamp(before).date().isoformat())
+    days = _priced_days(df)
+    return int((days < pd.Timestamp(before).normalize()).sum())
+
+
+def keeps_every_day(min_gain: int):
+    """A `rebuild_ticker` acceptance test (9.7.2): keep the new file only when
+    it lost none of the old one's priced days (inside the depth a full pull
+    asks for) and has at least `min_gain` more of them. Returns why not, or
+    None."""
+    def accept(old_df: pd.DataFrame, new_df: pd.DataFrame) -> Optional[str]:
+        floor = pd.Timestamp(datetime.now().date()) - timedelta(
+            days=365 * config.OHLCV_HISTORY_YEARS - 15)
+        had = _priced_days(old_df)
+        had = had[had >= floor]
+        got = _priced_days(new_df)
+        lost = len(had.difference(got))
+        if lost:
+            return f"Yahoo's answer lacks {lost:,} of the cached days"
+        if len(got[got >= floor]) < len(had) + int(min_gain):
+            return "Yahoo's answer is not longer"
+        return None
+    return accept
 
 
 def _bars_after(index: pd.Index, cutoff: pd.Timestamp) -> "pd.Series | list":
@@ -2158,7 +2330,8 @@ def check_schema_version() -> tuple[str, Optional[int], int]:
 
 # ── Manual ticker-cache rebuild (Phase 4 R9) ────────────────────────────
 
-def rebuild_ticker(symbol: str, *, through: Optional[date] = None) -> ScrapeResult:
+def rebuild_ticker(symbol: str, *, through: Optional[date] = None,
+                   accept=None) -> ScrapeResult:
     """Re-download a ticker's full price history from scratch. Use when a past
     stock split left cached prices unadjusted, or to recover from a corrupt
     cache for a single ticker. ``through`` is passed to download_one (9.6.0:
@@ -2173,7 +2346,11 @@ def rebuild_ticker(symbol: str, *, through: Optional[date] = None) -> ScrapeResu
     9.7.1 (BUG-9.7.0-01): an answer far shorter than the cached history counts
     as a failure too (`_history_lost`). Yahoo serves only the last day or so of
     a ticker that stopped trading or changed its symbol, and that single row
-    used to replace years of prices. The result then says ``history_kept``."""
+    used to replace years of prices. The result then says ``history_kept``.
+
+    9.7.2: ``accept(old_df, new_df)`` may refuse the new file too (it returns
+    why, or None to keep it); the old one is then put back the same way. The
+    late-start check keeps a rebuild only when no priced day went missing."""
     p = _parquet_path(symbol)
     bak = None
     if p.exists():
@@ -2191,14 +2368,20 @@ def rebuild_ticker(symbol: str, *, through: Optional[date] = None) -> ScrapeResu
     result = download_one(symbol, through=through)
 
     if bak is not None:
-        lost = None
+        lost = refused = None
         if result.status == "ok" and p.exists():
-            lost = _history_lost(_read_or_none(bak), _read_or_none(p))
+            old_df, new_df = _read_or_none(bak), _read_or_none(p)
+            lost = _history_lost(old_df, new_df)
             if lost is not None:
                 result.status, result.history_kept = "no_data", True
                 result.rows_received = 0
                 result.error_msg = (f"Yahoo sent {lost[1]:,} of the {lost[0]:,} cached days; "
                                     f"the cached history was kept")
+            elif accept is not None and old_df is not None and new_df is not None:
+                refused = accept(old_df, new_df)
+                if refused:
+                    result.status, result.rows_received = "no_data", 0
+                    result.error_msg = f"{refused}; the cached file was kept"
         if result.status == "ok" and p.exists():
             # Fresh file written — drop the backup.
             try:
@@ -2214,6 +2397,8 @@ def rebuild_ticker(symbol: str, *, through: Optional[date] = None) -> ScrapeResu
                 bak.rename(p)
                 if lost is not None:
                     log.warning("Rebuild of %s: %s", symbol, result.error_msg)
+                elif refused:
+                    log.info("Rebuild of %s: %s", symbol, result.error_msg)
                 else:
                     log.warning(
                         "Rebuild of %s did not produce data (status=%s) — restored "

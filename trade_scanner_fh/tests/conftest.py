@@ -187,6 +187,9 @@ def _isolate_main_window(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(_zs, "_firefox_executable", lambda: None)
     monkeypatch.setattr(_zb, "try_cookies", _no_trial)
     monkeypatch.setattr(_zb, "_profile_processes", lambda profile: [])
+    # 9.7.2: every OHLCV run's `_finish` would ask Yahoo about the days before
+    # a late-starting file. Off in tests; its own tests turn it on with a fake.
+    monkeypatch.setattr(_cfg, "OHLCV_HEAD_CHECK_ENABLED", False)
     # 9.2.0: every finished window scan saves an in-app run file beside
     # DATA_DIR (gui/app_runs.py) - for a test that would be the package
     # folder or the shared pytest base folder. Each test gets its own.

@@ -992,3 +992,100 @@ def migrate_v7_bounds(name: str, lo, hi) -> tuple:
     old_lo, old_hi = _V7_KIND_LIMITS[kind]
     return (new_lo if _same(lo, old_lo) else lo,
             new_hi if _same(hi, old_hi) else hi)
+
+
+# ── "not found" entries asked again (9.7.2, BUG-9.7.1-05) ──────────────────
+
+_RECHECK_LABEL = "finviz snapshot skip list"
+
+
+def _skip_file():
+    from pathlib import Path
+    from . import config
+    return Path(config.FINVIZ_SNAPSHOT_BLACKLIST_FILE)
+
+
+def listed_symbols(universe_df) -> list:
+    """The universe's symbols that carry an exchange - the ones finviz can
+    cover (9.7.2). Measured 2026-12-21: finviz has rows for 81-99% of each
+    listed exchange and for 1.4% of the 3,687 tickers without one (foreign and
+    over-the-counter names); 2,452 of 2,817 due re-checks were of those."""
+    if universe_df is None or getattr(universe_df, "empty", True) or "symbol" not in universe_df.columns:
+        return []
+    df = universe_df
+    if "exchange" in df.columns:
+        ex = df["exchange"].astype("string").str.strip()
+        df = df[ex.notna() & (ex != "")]
+    return [str(s).upper().strip() for s in df["symbol"] if isinstance(s, str) and s.strip()]
+
+
+def not_found_rechecks(universe, *, today=None, cap: Optional[int] = None,
+                       days: Optional[int] = None) -> list:
+    """The attribute skip list's "not found" entries a weekly refresh asks
+    again: at least `config.SKIP_RECHECK_DAYS` old, in `universe` (callers pass
+    `listed_symbols`), and of a ticker that still trades (a price in the last
+    few sessions), oldest first, at most `config.FINVIZ_NOT_FOUND_RECHECK_MAX`.
+
+    The list had no re-check at all, so a ticker finviz once lacked kept its
+    attributes frozen for good: DDC (about $4.4M a day, listed 2026-12-04) was
+    back on finviz with a market cap. Tickers that stopped trading are left
+    alone - they don't matter to the scanner."""
+    from datetime import date, timedelta
+    from . import config
+    from .data_engine import still_trading
+    from .skiplists import BlacklistManager
+    entries = BlacklistManager(_skip_file(), label=_RECHECK_LABEL).load_entries()
+    if not entries:
+        return []
+    uni = {str(s).upper().strip() for s in universe if s and str(s).strip()}
+    wait = config.SKIP_RECHECK_DAYS if days is None else days
+    cutoff = (today or date.today()) - timedelta(days=int(wait))
+    old = sorted((added, t) for t, (added, reason) in entries.items()
+                 if reason == "not_found" and added is not None and added <= cutoff
+                 and t in uni)
+    if not old:
+        return []
+    trading = still_trading([t for _a, t in old])
+    out = [t for _a, t in old if t in trading]
+    limit = config.FINVIZ_NOT_FOUND_RECHECK_MAX if cap is None else cap
+    return out[:max(0, int(limit))]
+
+
+def settle_not_found_rechecks(asked, still_missing, *, since, today=None) -> tuple:
+    """After a sweep that asked `asked` again: the ones that got a page
+    (a row fetched at or after `since`, a UTC time) leave the skip list, and
+    those finviz reported missing again (`still_missing`) get today's date, so
+    they wait another round. A ticker the sweep never reached (stopped, a
+    network error) keeps its entry as it was. Returns ``(served, missing)``."""
+    from datetime import date
+    import pandas as pd
+    from .skiplists import BlacklistManager
+    asked = {str(s).upper().strip() for s in (asked or ()) if s}
+    if not asked:
+        return [], []
+    served: set = set()
+    try:
+        df = load_store()
+        if not df.empty and SYMBOL_COL in df.columns and FETCHED_COL in df.columns:
+            when = pd.to_datetime(df[FETCHED_COL], utc=True, errors="coerce")
+            mask = df[SYMBOL_COL].astype(str).str.upper().isin(asked) & (when >= pd.Timestamp(since))
+            served = set(df.loc[mask, SYMBOL_COL].astype(str).str.upper())
+    except Exception as exc:                              # noqa: BLE001
+        log.warning("finviz re-check: the attribute store could not be read: %s", exc)
+    missing = sorted({str(s).upper().strip() for s in (still_missing or ())} & asked - served)
+    mgr = BlacklistManager(_skip_file(), label=_RECHECK_LABEL)
+    entries = mgr.load_entries()
+    changed = False
+    for t in served:
+        if entries.pop(t, None) is not None:
+            changed = True
+    stamp = today or date.today()
+    for t in missing:
+        entries[t] = (stamp, "not_found")
+        changed = True
+    if changed:
+        mgr.save_entries(entries)
+    log.info("finviz re-check: %d asked again, %d back on finviz, %d still missing",
+                len(asked), len(served), len(missing))
+    return sorted(served), missing
+
