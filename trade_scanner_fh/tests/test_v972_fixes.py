@@ -292,13 +292,16 @@ def test_stale_cookies_are_renewed_before_the_first_request(tmp_parquets, monkey
     assert any("min old - getting new ones before the first request" in x for x in run.lines)
 
 
-def test_fresh_cookies_are_used_as_they_are(tmp_parquets, monkeypatch):
+def test_fresh_cookies_are_used_as_they_are(tmp_parquets, monkeypatch, caplog):
+    import logging
+    caplog.set_level(logging.WARNING, logger="scanner")
     called = []
     monkeypatch.setattr(zb, "renew_cookies", lambda **k: called.append(k))
     assert zs.set_zacks_cookies("reese84=r; visid_incap_1=v")
     assert zb.renew_if_stale() is None and not called
     zs.set_zacks_cookies("")
     assert zs.zacks_cookies_age_sec() is None and zb.renew_if_stale() is None and not called
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]   # no cookies: nothing to do
 
 
 def test_a_quiet_renewal_never_brings_the_window_up(monkeypatch):
@@ -611,6 +614,14 @@ def test_the_checks_go_liquid_and_unexplained_first_and_rest_90_days(tmp_parquet
                                     today=date.today() - timedelta(days=config.OHLCV_HEAD_RECHECK_DAYS + 1))
     assert "ASKED" in data_engine.select_head_checks(late, liquidity=liq.get)
     assert not data_engine._gap_attempts_path().exists()      # a ledger of its own
+
+
+def test_only_days_before_the_first_one_count(monkeypatch):
+    """Yahoo can send the end day (and later ones) too."""
+    before = pd.Timestamp("2026-12-01")
+    days = list(pd.bdate_range("2026-11-24", "2026-12-04"))
+    monkeypatch.setattr(data_engine, "_download_raw", lambda s, start, end: _frame(days))
+    assert data_engine.head_days_available("T", before=before, since=pd.Timestamp("2026-01-02")) == 5
 
 
 def test_a_rebuild_is_kept_only_when_no_priced_day_went_missing():
