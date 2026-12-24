@@ -1876,6 +1876,15 @@ PLAUSIBLE_TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}\Z")
 URL_SAFE_TICKER_RE = re.compile(r"^[A-Z0-9][A-Z0-9.\-$^]{0,11}\Z")
 
 
+_SHARE_CLASS_RE = re.compile(r"[A-Z]{1,5}-[A-Z]\Z")
+
+
+def is_share_class(symbol) -> bool:
+    """BRK-B, BF-A: a ticker, a dash and one letter (this app's way to write
+    a share class; a site may have another)."""
+    return isinstance(symbol, str) and bool(_SHARE_CLASS_RE.match(symbol))
+
+
 def url_safe_ticker(symbol) -> Optional[str]:
     """Normalise ``symbol`` and return it only if it is safe to interpolate
     into a URL path. Returns None for anything else — callers must treat that

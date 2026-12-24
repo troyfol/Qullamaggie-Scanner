@@ -239,12 +239,24 @@ def tracking(tracker: Optional[Tracker]):
 
 # ── the readers' side ─────────────────────────────────────────────────────
 
+READ_TRIES = 5
+READ_WAIT_SEC = 0.02
+
+
 def _read(path: Path) -> Optional[dict]:
-    try:
-        d = json.loads(path.read_text(encoding="utf-8"))
-        return d if isinstance(d, dict) and d.get("id") else None
-    except (OSError, ValueError):
-        return None
+    """10.0.1: a file that is being replaced at this moment can't be opened;
+    it can a moment later."""
+    for attempt in range(READ_TRIES):
+        if attempt:
+            time.sleep(READ_WAIT_SEC)
+        try:
+            d = json.loads(path.read_text(encoding="utf-8"))
+            return d if isinstance(d, dict) and d.get("id") else None
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            continue
+    return None
 
 
 def alive(path: Path) -> bool:

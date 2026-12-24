@@ -38,7 +38,9 @@ NASDAQ = "nasdaq"
 FINVIZ_SWEEP = "finviz_sweep"
 REVISIONS_SWEEP = "revisions_sweep"
 SWEEP_BEGUN = "finviz_sweep_begun"        # 10.0.0: a weekly sweep still to be finished
-STAMPS = (OHLCV, NASDAQ, FINVIZ_SWEEP, REVISIONS_SWEEP, SWEEP_BEGUN)
+# 10.0.1: Zacks was asked about BRK-B and its like under its own name for them
+ZACKS_SHARE_CLASSES = "zacks_share_classes"
+STAMPS = (OHLCV, NASDAQ, FINVIZ_SWEEP, REVISIONS_SWEEP, SWEEP_BEGUN, ZACKS_SHARE_CLASSES)
 
 # The app's QSettings keys for the same moments (9.3.0 and earlier).
 LEGACY_KEYS = {

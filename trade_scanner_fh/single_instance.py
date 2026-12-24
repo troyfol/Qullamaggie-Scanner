@@ -114,6 +114,47 @@ def hold(data_dir):
             release(data_dir)
 
 
+@contextmanager
+def turn(name_for, *, timeout_sec: float = 10.0):
+    """Wait for this program's turn at something several of its processes
+    write, `name_for` being a path that names it (10.0.1: the skip-list files,
+    which the finished-jobs window changes while the app is open).
+
+    Unlike the guard above it is held for a moment only, and by a thread: the
+    same thread may take it again inside. Yields whether it was had. Not
+    getting it within `timeout_sec`, or on another platform, is no reason not
+    to go on: the write itself is atomic either way."""
+    handle = k32 = None
+    had = False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateMutexW.restype = wintypes.HANDLE
+            k32.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+            k32.WaitForSingleObject.restype = wintypes.DWORD
+            k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+            k32.ReleaseMutex.argtypes = (wintypes.HANDLE,)
+            k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            handle = k32.CreateMutexW(None, False, mutex_name(name_for) + "-turn")
+            # 0: had it; 0x80: its last holder died with it, so it is ours now.
+            had = bool(handle) and k32.WaitForSingleObject(
+                handle, int(timeout_sec * 1000)) in (0, 0x80)
+        except Exception:
+            had = False
+    try:
+        yield had
+    finally:
+        if handle:
+            try:
+                if had:
+                    k32.ReleaseMutex(handle)
+                k32.CloseHandle(handle)
+            except Exception:
+                pass
+
+
 def release(data_dir) -> None:
     """Close this process's mutex for `data_dir` (tests; the OS does it at exit)."""
     handle = _HANDLES.pop(mutex_name(data_dir), None)

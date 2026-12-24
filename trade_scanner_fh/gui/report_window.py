@@ -9,7 +9,9 @@ first, each with its steps, counts, warnings, failures and time taken
 only brings it forward. Closing it marks the list read. The toasts stay.
 
 Owner, 2026-12-17 (BUG-9.5.0-02). It only READS the run records, so
-nothing in it can touch a job or the store.
+nothing in it can touch a job. 10.0.1 (owner, 2026-12-24): a run whose sources
+had nothing for some tickers has a button per source that puts the ones you
+tick on that source's skip list (`not_covered_dialog`); that is all it writes.
 """
 from __future__ import annotations
 
@@ -28,6 +30,7 @@ from PyQt6.QtWidgets import (
 )
 
 from .. import job_report as jr
+from .. import not_covered as nc
 from .. import single_instance
 from . import theme
 from .progress_window import app_icon
@@ -80,15 +83,36 @@ class RunCard(QFrame):
         self.lbl_details.setVisible(bool(self.lbl_details.text()))
         lay.addWidget(self.lbl_details)
         self.log_path = rec.get("log")
+        row = QHBoxLayout()
+        self.skip_buttons: dict = {}
+        try:
+            self.found = nc.of_run(entry)
+        except Exception as exc:                          # noqa: BLE001
+            log.warning("not-covered tickers of a run not read: %s", exc)
+            self.found = {}
+        for source, tickers in self.found.items():
+            what = "without prices" if source == "ohlcv" else "not covered"
+            btn = QPushButton(f"{nc.NAMES[source]}: {len(tickers):,} {what}…")
+            btn.setToolTip(f"Choose which of them go on the {nc.LIST_NAMES[source]}")
+            btn.clicked.connect(lambda _c=False, s=source: self.open_not_covered(s))
+            self.skip_buttons[source] = btn
+            row.addWidget(btn)
+        row.addStretch()
         if self.log_path and Path(self.log_path).exists():
-            row = QHBoxLayout()
-            row.addStretch()
             self.btn_log = QPushButton("Open log")
             self.btn_log.clicked.connect(self._open_log)
             row.addWidget(self.btn_log)
-            lay.addLayout(row)
         else:
             self.btn_log = None
+        if self.skip_buttons or self.btn_log is not None:
+            lay.addLayout(row)
+
+    def open_not_covered(self, source: str) -> None:
+        """The run's not-covered tickers, one tab per source, this one in front."""
+        from .not_covered_dialog import NotCoveredDialog
+        NotCoveredDialog(self.found, show=source, parent=self.window(),
+                         title=f"Not-Covered Tickers - {self.entry['record'].get('job') or 'job'}, "
+                               f"{self.entry['finished']:%a %d %b}").exec()
 
     def _open_log(self) -> None:
         if self.log_path and Path(self.log_path).exists():

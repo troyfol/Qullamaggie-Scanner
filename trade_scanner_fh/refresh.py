@@ -47,7 +47,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import app_prefs, config, job_progress, net, refresh_state
+from . import app_prefs, config, failure_kinds, job_progress, net, refresh_state, skiplists
 from .awake import keep_awake
 
 log = logging.getLogger("scanner.refresh")
@@ -102,14 +102,7 @@ TARGETS = {t.name: t for t in (
 )}
 
 # What each source's skip list is, where it lives, and how it is combined.
-_SKIP_FILES = {
-    "ohlcv": (lambda: config.data_path("blacklist.txt"), "csv", "blacklist"),
-    "zacks": (lambda: config.data_path("zacks_blacklist.txt"), "lines", "zacks skip list"),
-    "finviz": (lambda: Path(config.FINVIZ_BLACKLIST_FILE), "lines", "finviz skip list"),
-    "finnhub": (lambda: Path(config.FINNHUB_BLACKLIST_FILE), "lines", "finnhub skip list"),
-    "finviz_snapshot": (lambda: Path(config.FINVIZ_SNAPSHOT_BLACKLIST_FILE), "lines",
-                        "finviz snapshot skip list"),
-}
+_SKIP_FILES = skiplists.FILES
 
 
 @dataclass
@@ -378,14 +371,14 @@ class Run:
     def save_skips(self) -> None:
         """Write this run's additions and removals, and nothing else: the
         entries on disk keep their dates and reasons (10.0.0)."""
-        from .skiplists import add_entries, remove_entries
+        from .skiplists import add_entries, manual_entries, remove_entries
         for name in sorted(self._dirty):
             path, _fmt, label = _SKIP_FILES[name]
             reasons = self._reasons.pop(name, {})
             dropped = self._dropped.pop(name, set())
             try:
-                if dropped:
-                    remove_entries(path(), label, dropped)
+                if dropped:               # not what the owner added meanwhile
+                    remove_entries(path(), label, dropped - manual_entries(path(), label))
                 if reasons:
                     self.say(f"{label}: {add_entries(path(), label, reasons):,} ticker(s) added")
             except Exception as exc:
@@ -871,6 +864,12 @@ def _report_failures(run: Run, key: str, out: dict, failed: dict) -> None:
     if by_kind:
         out["failures"] = {k: sorted(v)[:25] for k, v in by_kind.items()}
         out["failure_counts"] = {k: len(v) for k, v in by_kind.items()}
+        # 10.0.1: every ticker the source doesn't cover, for the finished-jobs
+        # window's skip-list button (`failures` names the first 25 of a kind).
+        nothing = {t: d or k for t, (k, d) in sorted(failed.items())
+                   if failure_kinds.classify(k) == failure_kinds.PERMANENT}
+        if nothing:
+            out["not_covered"] = nothing
     if run.opts.tickers or out.get("skipped"):
         return
     try:
@@ -895,6 +894,9 @@ def _zacks_not_covered(run: Run, failed: dict, outcome: dict, doubts: tuple) -> 
             run.redate_skip("zacks", t, "not_found")
         elif outcome.get(t, "not asked") is None:
             run.drop_skip("zacks", t)
+    if any(t in nothing or outcome.get(t, "not asked") is None
+           for t in again if config.is_share_class(t)):
+        refresh_state.set_stamp(refresh_state.ZACKS_SHARE_CLASSES)
     empty = [t for t, d in nothing.items() if d != UNKNOWN_SYMBOL and asks.reporting(t)]
     answered = sum(1 for k in outcome.values() if k is None) + len(nothing)
     if len(empty) >= config.ZACKS_EMPTY_WARN_MIN \

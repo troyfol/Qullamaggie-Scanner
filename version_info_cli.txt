@@ -8,8 +8,8 @@
 # Intentionally no personal/company identifiers.
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(10, 0, 0, 0),
-    prodvers=(10, 0, 0, 0),
+    filevers=(10, 0, 1, 0),
+    prodvers=(10, 0, 1, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -25,12 +25,12 @@ VSVersionInfo(
           [
             StringStruct('CompanyName', ''),
             StringStruct('FileDescription', 'Trading Scanner — command line (run specs)'),
-            StringStruct('FileVersion', '10.0.0'),
+            StringStruct('FileVersion', '10.0.1'),
             StringStruct('InternalName', 'Trade_Scanner_CLI'),
             StringStruct('LegalCopyright', ''),
             StringStruct('OriginalFilename', 'Trade_Scanner_CLI.exe'),
             StringStruct('ProductName', 'Trading Scanner'),
-            StringStruct('ProductVersion', '10.0.0')
+            StringStruct('ProductVersion', '10.0.1')
           ]
         )
       ]

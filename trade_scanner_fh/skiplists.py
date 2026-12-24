@@ -23,7 +23,9 @@ spec / CLI can read the same skip lists; `gui.blacklists` re-exports it.
 from __future__ import annotations
 
 import logging
+import threading
 import time
+from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Optional
@@ -47,6 +49,40 @@ READ_BACKOFF_SEC = 0.4
 # Lists whose last read failed (their paths): saving one must not drop what is
 # on disk (10.0.0).
 _unread: set = set()
+
+
+# What the owner put on a list by hand: no re-check takes it off again.
+MANUAL = "manual"
+
+# Every list by its short name: (path, format, label). `ohlcv` is the ticker
+# blacklist, which every source honours; the others are one source's own.
+FILES = {
+    "ohlcv": (lambda: config.data_path("blacklist.txt"), "csv", "blacklist"),
+    "zacks": (lambda: config.data_path("zacks_blacklist.txt"), "lines", "zacks skip list"),
+    "finviz": (lambda: Path(config.FINVIZ_BLACKLIST_FILE), "lines", "finviz skip list"),
+    "finnhub": (lambda: Path(config.FINNHUB_BLACKLIST_FILE), "lines", "finnhub skip list"),
+    "finviz_snapshot": (lambda: Path(config.FINVIZ_SNAPSHOT_BLACKLIST_FILE), "lines",
+                        "finviz snapshot skip list"),
+}
+
+_turn = threading.RLock()
+
+
+@contextmanager
+def exclusive():
+    """Reading a list, changing it and writing it back, without another thread
+    or another of this program's processes doing the same in between (10.0.1:
+    the finished-jobs window changes the lists while the app is open)."""
+    from . import single_instance
+    with _turn, single_instance.turn(Path(config.DATA_DIR) / "skip_lists") as had:
+        if not had:
+            log.debug("skip lists: no turn at the files, going on without")
+        yield
+
+
+def could_read(path) -> bool:
+    """False while the last read of this list failed."""
+    return str(path) not in _unread
 
 
 class BlacklistManager:
@@ -268,34 +304,63 @@ def add_entries(path, label: str, reasons: dict, *, today: Optional[date] = None
     other entry alone (10.0.0). An entry that is there keeps its reason and
     gets today's date: the source was asked again. Returns how many are new.
     Raises OSError when the list can't be read or written."""
-    mgr = BlacklistManager(path, label=label)
-    entries = mgr.load_entries()
     day = today or date.today()
     new = 0
-    for t, reason in reasons.items():
-        t = (t or "").strip()
-        if t:
-            new += t not in entries
-            entries[t] = (day, reason if t not in entries else (entries[t][1] or reason))
-    mgr.save_entries(entries)
+    with exclusive():
+        mgr = BlacklistManager(path, label=label)
+        entries = mgr.load_entries()
+        for t, reason in reasons.items():
+            t = (t or "").strip()
+            if t:
+                new += t not in entries
+                entries[t] = (day, reason if t not in entries else (entries[t][1] or reason))
+        mgr.save_entries(entries)
     return new
 
 
+def add_manual(name: str, tickers, *, today: Optional[date] = None) -> tuple:
+    """Put `tickers` on the list `name` (a key of `FILES`) as the owner's own
+    choice (10.0.1). One the app had put there becomes the owner's too, so it
+    isn't asked about again. Returns `(new ones, the app's turned over)`, both
+    sorted. Raises OSError when the list can't be read or written; nothing is
+    changed then."""
+    path, fmt, label = FILES[name]
+    day = today or date.today()
+    with exclusive():
+        mgr = BlacklistManager(path(), fmt=fmt, label=label)
+        entries = mgr.load_entries()
+        new, taken = [], []
+        for t in dict.fromkeys(normalize_ticker(t) for t in tickers):
+            if not t:
+                continue
+            if t not in entries:
+                new.append(t)
+            elif fmt == "csv" or entries[t][1] == MANUAL:
+                continue
+            else:
+                taken.append(t)
+            entries[t] = (day, MANUAL)
+        if new or taken:
+            mgr.save_entries(entries)
+    return sorted(new), sorted(taken)
+
+
 def manual_entries(path, label: str) -> set:
-    """The tickers the owner put on a per-source list himself."""
+    """The tickers the owner put on a per-source list."""
     return {t for t, (_day, reason) in BlacklistManager(path, label=label).load_entries().items()
-            if reason == "manual"}
+            if reason == MANUAL}
 
 
 def remove_entries(path, label: str, tickers) -> int:
     """Take `tickers` off a per-source list; returns how many were on it."""
-    mgr = BlacklistManager(path, label=label)
-    entries = mgr.load_entries()
-    gone = [t for t in set(tickers) if t in entries]
-    if gone:
-        for t in gone:
-            entries.pop(t)
-        mgr.save_entries(entries)
+    with exclusive():
+        mgr = BlacklistManager(path, label=label)
+        entries = mgr.load_entries()
+        gone = [t for t in set(tickers) if t in entries]
+        if gone:
+            for t in gone:
+                entries.pop(t)
+            mgr.save_entries(entries)
     return len(gone)
 
 
@@ -307,12 +372,15 @@ def save_with_reasons(path, label: str, tickers, reasons: Optional[dict] = None)
     them from the stale-skip re-check (see the app's
     `_save_skip_list_with_reasons`). 9.4.0: shared by the app and the
     command line's refresh."""
-    mgr = BlacklistManager(path, label=label)
-    prior = mgr.load_entries()
     reasons = reasons or {}
-    entries: dict = {}
-    for t in tickers:
-        if not t or not t.strip():
-            continue
-        entries[t] = prior[t] if t in prior else (None, reasons.get(t, "unknown"))
-    mgr.save_entries(entries)
+    with exclusive():
+        mgr = BlacklistManager(path, label=label)
+        prior = mgr.load_entries()
+        entries: dict = {}
+        for t in tickers:
+            if not t or not t.strip():
+                continue
+            entries[t] = prior[t] if t in prior else (None, reasons.get(t, "unknown"))
+            if reasons.get(t) == MANUAL and entries[t][1] != MANUAL:
+                entries[t] = (None, MANUAL)          # 10.0.1: the owner's own choice now
+        mgr.save_entries(entries)

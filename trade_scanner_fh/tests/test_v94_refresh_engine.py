@@ -111,6 +111,8 @@ def test_daily_follows_the_launch_sequence_then_the_due_sweeps(world):
     assert set(config.REFERENCE_TICKERS) <= set(syms)
     # Each step marked done in THIS data folder.
     for key in RS.STAMPS:
+        if key == RS.ZACKS_SHARE_CLASSES:     # set when Zacks was asked about one
+            continue
         assert bool(RS.get_stamp(key)) is (key != RS.SWEEP_BEGUN), key
     # Tickers a source doesn't cover land on its skip list with a reason.
     assert BlacklistManager(config.FINVIZ_BLACKLIST_FILE).load_entries()["BBB"][1] == "empty"

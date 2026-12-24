@@ -56,10 +56,12 @@ from ..scanner import (
 from ..ticker_universe import load_universe
 from ..tradestation import BridgeConfig
 from .blacklists import BlacklistManager, normalize_ticker
+from . import skip_sync
 from . import source_fills
 from . import revisions_refresh
 from . import earnings_diagnostics
 from .. import earnings_sources
+from .. import skiplists
 from .columns import ColumnManager
 from .dialogs import (
     ColumnsManagerDialog, ExcelExportDialog, SequencedRunDialog,
@@ -698,6 +700,13 @@ class MainWindow(QMainWindow):
         )
         act_blacklist.triggered.connect(self._show_blacklist_editor)
         data_menu.addAction(act_blacklist)
+
+        act_not_covered = QAction("Not-Covered Tickers...", self)
+        act_not_covered.setToolTip(
+            "What Zacks, Finviz, Finnhub and the price update had nothing for, and a "
+            "button to put the ones you tick on that source's own skip list.")
+        act_not_covered.triggered.connect(self._show_not_covered)
+        data_menu.addAction(act_not_covered)
 
         act_greylist = QAction("Ticker Greylist...", self)
         act_greylist.setToolTip(
@@ -2196,6 +2205,7 @@ class MainWindow(QMainWindow):
             "color: #4a90d9; font-size: 11px; padding: 0 8px;"
         )
         # Filter out blacklisted tickers
+        skip_sync.take_over(self, "ohlcv")
         update_syms = [s for s in all_syms if s not in self._blacklist]
         if len(update_syms) < len(all_syms):
             skipped = len(all_syms) - len(update_syms)
@@ -2510,6 +2520,7 @@ class MainWindow(QMainWindow):
             return
 
         set_attr, saver = self._SOURCE_SKIP_ATTRS[source]
+        skip_sync.take_over(self, source)
         live = getattr(self, set_attr, set())
         dlg = SourceFailureDialog(
             source, breakdown, details, run_at=run_at,
@@ -2546,6 +2557,7 @@ class MainWindow(QMainWindow):
             )
             return
         live.update(added)
+        self._by_hand(source, added)
         try:
             getattr(self, saver)()
         except Exception as exc:
@@ -2569,6 +2581,43 @@ class MainWindow(QMainWindow):
             + f"\n\nList size is now {len(live):,}. Review with "
               f"Data → Edit {source.title()} Skip List…",
         )
+
+    def _by_hand(self, source: str, tickers) -> None:
+        """10.0.1: the owner put these on `source`'s list by hand. They used to
+        be filed as "unknown", and a refresh asked about them again."""
+        if not isinstance(self._skip_reasons, dict):      # the shared, read-only default
+            self._skip_reasons = {}
+        self._skip_reasons.setdefault(source, {}).update(
+            dict.fromkeys(tickers, skiplists.MANUAL))
+
+    def _not_by_hand(self, source: str, tickers) -> None:
+        """They were taken off: should the app add one later, it is the app's."""
+        for t in tickers:
+            self._skip_reasons.get(source, {}).pop(t, None)
+
+    def _show_not_covered(self) -> None:
+        """Data → Not-Covered Tickers… (10.0.1): what each source had nothing
+        for, to put on that source's own skip list."""
+        from .. import not_covered
+        from .not_covered_dialog import NotCoveredDialog
+        found = not_covered.latest(price_errors=self._ohlcv_error_tickers)
+        if not found:
+            QMessageBox.information(
+                self, "Not-Covered Tickers",
+                "No source has said it doesn't cover a ticker yet. The list fills with "
+                "the next earnings refresh.")
+            return
+        NotCoveredDialog(found, add=self._add_not_covered, parent=self).exec()
+
+    def _add_not_covered(self, source: str, tickers: list) -> tuple:
+        from .. import not_covered
+        new, taken = not_covered.add(source, tickers)
+        skip_sync.take_over(self, source)
+        self.log_panel.write_line(
+            f"{not_covered.LIST_NAMES[source]}: {len(new):,} ticker(s) added by hand"
+            + (f", {len(taken):,} of the app's own kept there for good" if taken else "")
+            + f" (list size now {len(getattr(self, skip_sync.LISTS[source][1])):,}).")
+        return new, taken
 
     # `_show_last_zacks_failures` lived here until v6.3.2. It was the
     # Zacks-only, all-or-nothing version of the failure report; the Data menu
@@ -3058,6 +3107,7 @@ class MainWindow(QMainWindow):
             return
 
         # Only tickers with NO parquet file at all (EFF-8: one glob)
+        skip_sync.take_over(self, "ohlcv")
         _cached = cached_symbols()
         missing = [
             s for s in all_syms
@@ -3194,9 +3244,7 @@ class MainWindow(QMainWindow):
         locked/corrupt/unreadable file (mirrors the Zacks/Finnhub/Finviz skip-
         list loaders) — this runs in __init__ before the window is shown, so
         an unguarded read error would abort launch with no GUI to report it."""
-        self._blacklist = BlacklistManager(
-            self._BLACKLIST_FILE, fmt="csv", label="blacklist",
-        ).load()
+        skip_sync.load(self, "ohlcv")
 
     def _send_ohlcv_errors_to_blacklist(self):
         """Append OHLCV error tickers to the blacklist."""
@@ -3219,9 +3267,9 @@ class MainWindow(QMainWindow):
 
     def _save_blacklist(self):
         """Persist blacklist to file (atomic write via temp + rename)."""
-        BlacklistManager(
+        skip_sync.save(self, "ohlcv", lambda: BlacklistManager(
             self._BLACKLIST_FILE, fmt="csv", label="blacklist",
-        ).save(self._blacklist)
+        ).save(self._blacklist))
 
     # ── Universe-derived auto-skip (ETFs + ADRs) ───────────────────────
     #
@@ -3371,6 +3419,7 @@ class MainWindow(QMainWindow):
         correctly. Behaviour for a fill is identical; only the persistence
         side effect is gone.
         """
+        skip_sync.take_over_all(self)
         return (set(self._finnhub_blacklist) | self._blacklist
                 | self._etf_adr_auto_skip_set())
 
@@ -3398,11 +3447,13 @@ class MainWindow(QMainWindow):
 
         Centralized so all three ZacksFillWorker spawn sites stay
         consistent."""
+        skip_sync.take_over_all(self)
         return (self._blacklist | self._zacks_blacklist
                 | self._etf_adr_auto_skip_set())
 
     def _show_blacklist_editor(self):
         """Open a dialog to edit the ticker blacklist."""
+        skip_sync.take_over(self, "ohlcv")
         dlg = QDialog(self)
         dlg.setWindowTitle("Ticker Blacklist")
         dlg.setModal(True)
@@ -3521,16 +3572,13 @@ class MainWindow(QMainWindow):
         config_attr="FINVIZ_SNAPSHOT_BLACKLIST_FILE")
 
     def _load_finviz_snapshot_blacklist(self):
-        self._finviz_snapshot_blacklist = BlacklistManager(
-            self._FINVIZ_SNAPSHOT_BLACKLIST_FILE,
-            label="finviz snapshot skip list",
-        ).load()
+        skip_sync.load(self, "finviz_snapshot")
 
     def _save_finviz_snapshot_blacklist(self):
-        self._save_skip_list_with_reasons(
+        skip_sync.save(self, "finviz_snapshot", lambda: self._save_skip_list_with_reasons(
             self._FINVIZ_SNAPSHOT_BLACKLIST_FILE, "finviz snapshot skip list",
             self._finviz_snapshot_blacklist, "finviz_snapshot",
-        )
+        ))
 
     def _combined_finviz_snapshot_skip_set(self) -> set:
         """Snapshot skip list UNION the universe OHLCV blacklist.
@@ -3539,6 +3587,7 @@ class MainWindow(QMainWindow):
         is not worth spending a finviz request on either. Everything else is
         fair game, including ETFs.
         """
+        skip_sync.take_over_all(self)
         out = set(getattr(self, "_finviz_snapshot_blacklist", set()) or set())
         out |= set(getattr(self, "_blacklist", set()) or set())
         return {t.upper() for t in out if t}
@@ -4122,6 +4171,7 @@ class MainWindow(QMainWindow):
         the persisted finviz list — that made the merge irreversible. Combined at
         read time only, matching `_zacks_skip_set`.
         """
+        skip_sync.take_over_all(self)
         return (set(self._finviz_blacklist) | self._blacklist
                 | self._etf_adr_auto_skip_set())
 
@@ -4172,6 +4222,7 @@ class MainWindow(QMainWindow):
         lbl.setWordWrap(True)
         layout.addWidget(lbl)
 
+        skip_sync.take_over(self, "finviz_snapshot")
         current = set(getattr(self, "_finviz_snapshot_blacklist", set()) or ())
         txt = QTextEdit()
         txt.setFont(QFont("Consolas", 9))
@@ -4248,6 +4299,7 @@ class MainWindow(QMainWindow):
         for the three earnings skip lists. One read per list, so the dialog
         can recompute its preview in memory rather than re-reading files on
         every keystroke."""
+        skip_sync.take_over_all(self)
         entries: dict = {}
         live: dict = {}
         for key, _label, path_attr, set_attr, _saver in (
@@ -4549,6 +4601,7 @@ class MainWindow(QMainWindow):
             self.log_panel.write_line("Sector fill already running.")
             return
         syms = self._get_universe_symbols()
+        skip_sync.take_over(self, "ohlcv")
         self._sector_worker = SectorFillWorker(syms, self._blacklist, mode="bulk")
         self._sector_worker.log_msg.connect(self.log_panel.write_line)
         self._sector_worker.progress.connect(
@@ -4564,6 +4617,7 @@ class MainWindow(QMainWindow):
             self.log_panel.write_line("Sector fill already running.")
             return
         syms = self._get_universe_symbols()
+        skip_sync.take_over(self, "ohlcv")
         self._sector_worker = SectorFillWorker(syms, self._blacklist, mode="targeted")
         self._sector_worker.log_msg.connect(self.log_panel.write_line)
         self._sector_worker.progress.connect(
@@ -4586,6 +4640,7 @@ class MainWindow(QMainWindow):
             self.log_panel.write_line("Earnings fill already running.")
             return
         syms = self._get_universe_symbols()
+        skip_sync.take_over(self, "ohlcv")
         self._earnings_worker = EarningsFillWorker(syms, self._blacklist, mode="bulk")
         self._earnings_worker.log_msg.connect(self.log_panel.write_line)
         self._earnings_worker.progress.connect(
@@ -4619,6 +4674,7 @@ class MainWindow(QMainWindow):
             self.log_panel.write_line("Earnings fill already running.")
             return
         syms = self._get_universe_symbols()
+        skip_sync.take_over(self, "ohlcv")
         self._earnings_worker = EarningsFillWorker(syms, self._blacklist, mode="targeted")
         self._earnings_worker.log_msg.connect(self.log_panel.write_line)
         self._earnings_worker.progress.connect(
@@ -4647,6 +4703,7 @@ class MainWindow(QMainWindow):
         norm = self._normalize_ticker(strip_qualifiers(sym)) if ok else ""
         if not norm:
             return
+        skip_sync.take_over(self, "ohlcv")
         if norm in self._blacklist:
             self._info_plain(
                 "Skipped",
@@ -4837,6 +4894,7 @@ class MainWindow(QMainWindow):
         norm = self._normalize_ticker(strip_qualifiers(sym)) if ok else ""
         if not norm:
             return
+        skip_sync.take_over_all(self)
         user_only_skip = self._blacklist | self._zacks_blacklist
         if norm in user_only_skip:
             self._info_plain(

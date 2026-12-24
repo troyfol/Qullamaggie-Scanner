@@ -40,6 +40,10 @@ log = logging.getLogger("scanner.gui")
 
 TITLE = "Trade Scanner FH - background jobs"
 POLL_MS = 1000
+# Looks in a row without a job before the window closes itself. One used to be
+# enough, and a progress file that couldn't be read at that moment closed it in
+# the middle of a job (10.0.1).
+EMPTY_LOOKS = 5
 HOLD_SEC = 20                  # how long an ended job's result stays
 WIDTH = 520
 TIP_CHARS = 127                # a Windows tray tooltip holds no more
@@ -223,6 +227,7 @@ class ProgressWindow(QWidget):
         self._seen_running: set = set()
         self._ended_at: dict = {}
         self._had_jobs = False
+        self._empty_looks = 0
         self._told_tray = False
         self._placed = False
         self.quitting = False
@@ -298,6 +303,9 @@ class ProgressWindow(QWidget):
                     e.get("finished_t") or e.get("updated_t") or 0)
             if now - self._ended_at[eid] < HOLD_SEC:
                 shown.append(e)
+        self._empty_looks = 0 if shown else self._empty_looks + 1
+        if self._had_jobs and 0 < self._empty_looks < EMPTY_LOOKS:
+            return                           # what it shows stays until that is sure
         self._show_cards(shown, now)
         self._update_tray(shown)
         if shown:

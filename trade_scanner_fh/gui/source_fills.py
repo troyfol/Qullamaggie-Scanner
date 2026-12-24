@@ -22,7 +22,7 @@ import importlib
 from PyQt6.QtGui import QAction
 
 from .. import earnings_sources
-from .blacklists import BlacklistManager
+from . import skip_sync
 from .ticker_input import FORMAT_NOTE, parse_ticker_list, strip_qualifiers
 
 
@@ -75,18 +75,15 @@ def build_menu_group(win, menu, src) -> None:
 # ── Skip lists ────────────────────────────────────────────────────────────
 
 def load_skip_list(win, key: str) -> None:
-    src = earnings_sources.get(key)
-    setattr(win, src.skip_attr, BlacklistManager(
-        getattr(win, src.skip_path_attr), label=src.skip_label,
-    ).load())
+    skip_sync.load(win, key)
 
 
 def save_skip_list(win, key: str) -> None:
     src = earnings_sources.get(key)
-    win._save_skip_list_with_reasons(
+    skip_sync.save(win, key, lambda: win._save_skip_list_with_reasons(
         getattr(win, src.skip_path_attr), src.skip_label,
         getattr(win, src.skip_attr), key,
-    )
+    ))
 
 
 def edit_skip_list(win, key: str) -> None:
@@ -101,6 +98,7 @@ def edit_skip_list(win, key: str) -> None:
     src = earnings_sources.get(key)
     mw = _mw()
     QDialog = mw.QDialog
+    skip_sync.take_over(win, key)
     current = getattr(win, src.skip_attr)
 
     dlg = QDialog(win)
@@ -136,6 +134,10 @@ def edit_skip_list(win, key: str) -> None:
         return
     new_set = set(parse_ticker_list(txt.toPlainText()))
     if new_set != getattr(win, src.skip_attr):
+        # 10.0.1: what is typed here is the owner's own choice, which no
+        # re-check takes off again.
+        win._by_hand(key, new_set - current)
+        win._not_by_hand(key, current - new_set)
         setattr(win, src.skip_attr, new_set)
         try:
             getattr(win, src.skip_saver)()
@@ -217,6 +219,7 @@ def spot_fill(win, key: str) -> None:
     norm = win._normalize_ticker(strip_qualifiers(sym)) if ok else ""
     if not norm:
         return
+    skip_sync.take_over_all(win)
     user_only_skip = win._blacklist | getattr(win, src.skip_attr)
     if norm in user_only_skip:
         win._info_plain(

@@ -527,6 +527,9 @@ def test_a_result_stays_a_moment_then_the_window_closes_itself(win):
     w.poll()
     assert w.cards[b.id].lbl_step.text() == "B failed" and w.cards[b.id].bar.value() == 0
     w.clock["t"] += pw.HOLD_SEC + 1
+    for _ in range(pw.EMPTY_LOOKS - 1):                     # 10.0.1: not at the first empty look
+        w.poll()
+        assert not w.ended and list(w.cards) == [b.id]
     w.poll()
     assert w.ended == [1] and w.tray.visible is False
 

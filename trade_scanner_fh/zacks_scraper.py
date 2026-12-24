@@ -111,6 +111,12 @@ log = logging.getLogger("scanner.zacks")
 
 _BASE_URL = "https://www.zacks.com/stock/research/{ticker}/earnings-calendar"
 
+
+def zacks_symbol(symbol: str) -> str:
+    """The way Zacks writes `symbol`: BRK.B, where this app has BRK-B (10.0.1).
+    Asked for BRK-B, Zacks said it didn't know it."""
+    return symbol.replace("-", ".") if config.is_share_class(symbol) else symbol
+
 # Headers added to the profile's own. 9.7.2 (BUG-9.7.1-03): none. This used to
 # set a Chrome 127 on Windows User-Agent and a Firefox-style Accept over a
 # profile whose handshake and client hints say Chrome 131 on macOS - one
@@ -1159,7 +1165,7 @@ class ZacksSession:
             log.warning("[%s] refusing implausible symbol", symbol)
             self._set_failure(FAIL_REJECTED_SYMBOL, "symbol failed allowlist")
             return None
-        url = _BASE_URL.format(ticker=quote(safe_symbol, safe=""))
+        url = _BASE_URL.format(ticker=quote(zacks_symbol(safe_symbol), safe=""))
         cutoff = pd.Timestamp.today().normalize() - pd.DateOffset(years=years)
 
         try:

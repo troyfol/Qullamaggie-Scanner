@@ -34,7 +34,7 @@ from typing import Iterable, Optional
 
 import pandas as pd
 
-from . import config
+from . import config, refresh_state
 
 log = logging.getLogger("scanner.asks")
 
@@ -120,6 +120,12 @@ def answered(source: str, tickers: Iterable[str]) -> None:
             for t in gone:
                 entries.pop(t)
             _save(data)
+
+
+def forget(source: str, tickers: Iterable[str]) -> None:
+    """The owner put these on the source's skip list by hand (10.0.1): they
+    aren't asked again, and nothing is owed. Never raises."""
+    after_fill(source, answered_for=(), filled=list(tickers))
 
 
 def waiting(source: str, *, today: Optional[date] = None) -> set:
@@ -225,13 +231,18 @@ def doubtful(source: str, path, label: str, *, universe: Iterable[str], cap: int
              today: Optional[date] = None) -> list:
     """Entries of a source's skip list to ask it about again: at least
     `config.SKIP_DOUBT_AGE_DAYS` old, not the owner's own, and of a company
-    that has reported lately according to another source. Most traded first."""
+    that has reported lately according to another source. Most traded first.
+
+    10.0.1: Zacks' share classes whatever their age, once: it was asked about
+    BRK-B, which it writes BRK.B, and put them there itself."""
     from .skiplists import BlacklistManager
     day = today or date.today()
     cutoff = day - timedelta(days=config.SKIP_DOUBT_AGE_DAYS)
     uni = set(universe)
+    renamed = source == "zacks" and not refresh_state.get_stamp(refresh_state.ZACKS_SHARE_CLASSES)
     old = [t for t, (added, reason) in BlacklistManager(path, label=label).load_entries().items()
-           if reason != "manual" and (added is None or added <= cutoff)
+           if reason != "manual" and (added is None or added <= cutoff
+                                      or (renamed and config.is_share_class(t)))
            and t in uni and reporting(t, today=day)]
     from .data_engine import still_trading
     trading = still_trading(old) if old else ()
@@ -241,8 +252,10 @@ def doubtful(source: str, path, label: str, *, universe: Iterable[str], cap: int
 # ── Is there a reason to expect something? ─────────────────────────────
 
 def _reported() -> dict:
-    """`{source: tickers it has a reported quarter of}`, and under "" each
-    ticker's newest report date. Read once per version of the history file."""
+    """`{source: tickers it has a reported quarter of}`, under "" each ticker's
+    newest report date, and under "dated" the newest one that is a real date
+    (Finnhub often has only the quarter's end, which can still be to come).
+    Read once per version of the history file."""
     global _history_key, _reporters
     from . import earnings_history as eh
     p = config.EARNINGS_HISTORY_PARQUET
@@ -261,6 +274,9 @@ def _reported() -> dict:
                    for s, g in real["ticker"].groupby(real["source"].astype(str))}
             when = pd.to_datetime(real["report_date"], errors="coerce")
             out[""] = when.groupby(real["ticker"].astype(str)).max().dropna().to_dict()
+            if "report_date_proxy" in real:
+                when = when[~real["report_date_proxy"].eq(True)]
+            out["dated"] = when.groupby(real["ticker"].astype(str)).max().dropna().to_dict()
             _history_key, _reporters = key, out
         return _reporters
 

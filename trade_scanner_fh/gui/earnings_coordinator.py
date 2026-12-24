@@ -41,6 +41,7 @@ from PyQt6.QtWidgets import (
 from .. import config
 from .. import earnings_sources as _earnings_sources
 from .. import refresh_state
+from . import skip_sync
 
 # Same logger channel as main_window so the extracted log lines keep
 # their historical "scanner.gui" tag in the panel / subsystem files.
@@ -431,6 +432,7 @@ class EarningsRefreshCoordinator(QObject):
         # selection so Rule A (no-history) doesn't flood with funds the
         # earnings sources never cover. Per-source skip sets are applied
         # again at the worker level below.
+        skip_sync.take_over_all(win)
         cand_skip = set(win._blacklist) | win._etf_adr_auto_skip_set()
         from ..earnings_history import find_smart_refresh_candidates
         candidates = find_smart_refresh_candidates(universe_syms, cand_skip)
@@ -588,6 +590,7 @@ class EarningsRefreshCoordinator(QObject):
             )
             return
 
+        skip_sync.take_over_all(win)
         cand_skip = set(win._blacklist) | win._etf_adr_auto_skip_set()
         from ..earnings_history import find_smart_refresh_candidates
         candidates = find_smart_refresh_candidates(universe_syms, cand_skip)
@@ -701,6 +704,7 @@ class EarningsRefreshCoordinator(QObject):
         # Worker class resolved through the main_window module namespace —
         # tests patch `trade_scanner_fh.gui.main_window.EarningsFillWorker`.
         from . import main_window as _mw
+        skip_sync.take_over(win, "ohlcv")
         win._earnings_worker = _mw.EarningsFillWorker(
             syms, win._blacklist, mode="bulk",
         )
@@ -786,6 +790,7 @@ class EarningsRefreshCoordinator(QObject):
                 return False
             syms = win._get_universe_symbols()
             from .. import yahoo_fill
+            skip_sync.take_over(win, "ohlcv")
             candidates = yahoo_fill.find_stale_yahoo_dated_tickers(
                 syms, set(win._blacklist), cap=cap)
         except Exception as exc:
