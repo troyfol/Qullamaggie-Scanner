@@ -177,8 +177,10 @@ def test_an_adr_finviz_does_not_cover_is_not_due(night):
 
 
 def test_a_refresh_of_zacks_alone_has_no_adr_due(night):
-    rep = R.run("zacks", R.Options(mode="smart"))
+    lines = []
+    rep = R.run("zacks", R.Options(mode="smart"), on_line=lines.append)
     assert night == {"zacks": ["AAA", "BBB"]}
+    assert not any("no-history" in ln for ln in lines), "nor are they reported as given up on"
     assert _step(rep, rep["steps"][-1]["name"])["counts"]["due"] == 2
 
 
@@ -396,3 +398,9 @@ def test_the_progress_panel_and_the_log_say_what_was_new(_qapp, tmp_parquets):
     w._on_finviz_done(3, 0)                          # it can't be told this time
     assert "Finviz fill done: 3 filled, 0 errors." in w.lines
     assert bar.format() == "done — 3 filled, 0 err" and "New quarters" not in bar.toolTip()
+    FF._newer["finviz"] = ["DDS"]
+    w._earn_prog_begin("finviz", "x")
+    w._on_finviz_done(1, 0)
+    w._earn_prog_begin("finviz", "x")
+    w._earn_prog_finish("finviz", 0, 0)              # ended without a word about it
+    assert bar.format() == "done — 0 filled, 0 err", "not the last run's"
