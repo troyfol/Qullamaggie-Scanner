@@ -532,11 +532,34 @@ def _renew(stop, tell, attended: bool, geometry, saved: str, *,
                    shown=shown)
 
 
+# ── is it a block? (10.0.0) ───────────────────────────────────────────────
+
+def really_blocked(session) -> bool:
+    """Ask the fill's own session about a company Zacks is sure to know. It
+    answers: the refused tickers are the reason, not this PC (BUG-9.7.2-02).
+    One request; no answer at all counts as blocked, as before."""
+    if session is None:
+        return True
+    try:
+        rows = session.fetch(TRIAL_TICKER)
+        kind = session.last_failure_kind
+    except Exception as exc:                             # noqa: BLE001
+        log.debug("Zacks: the check with %s failed: %s", TRIAL_TICKER, exc)
+        return True
+    fine = bool(rows) or kind is None
+    log.info("Zacks: asked for %s to tell a block from refused tickers: %s", TRIAL_TICKER,
+             "answered, so no block" if fine else f"refused too ({kind})")
+    return not fine
+
+
 # ── a fill in a background refresh ────────────────────────────────────────
 
 class BlockHandler:
     """The `on_block_callback` of a Zacks fill in a background refresh: get new
     cookies and carry on, or say why not. One per fill.
+
+    10.0.0: first a well-known company is asked for (`really_blocked`). When it
+    is answered, the fill goes on without the refused tickers ("skip").
 
     It gives up when the fill is blocked again where it was blocked before -
     the new cookies got no ticker past the check - and after `MAX_PER_RUN`
@@ -550,6 +573,7 @@ class BlockHandler:
         self.renewed = 0
         self.gave_up = ""            # why Zacks was stopped, or ""
         self.left = 0                # tickers it never got an answer for
+        self.refused = 0             # tickers refused while others were answered
         self._blocked_at = -1
 
     def progress(self, cb: Callable) -> Callable:
@@ -567,6 +591,11 @@ class BlockHandler:
         if self._stop():
             self.stopped = True
             return "stop"
+        if not really_blocked(session):
+            self.refused += int(count)
+            self._say(f"Zacks: {count} ticker(s) in a row were refused while {TRIAL_TICKER} "
+                      f"was answered - going on without them")
+            return "skip"
         if self.done <= self._blocked_at:
             return self._give_up("new cookies did not help", count)
         if self.renewed >= MAX_PER_RUN:

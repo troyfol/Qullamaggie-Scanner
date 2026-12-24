@@ -275,8 +275,9 @@ def test_m1_interstitial_text_marks_failure_blocked():
             assert s.last_failure_kind == FAIL_BLOCKED
 
 
-def test_m1_no_obj_data_without_interstitial_marks_not_found():
-    """A 200 with neither obj_data nor Imperva markers = FAIL_NOT_FOUND."""
+def test_m1_no_obj_data_without_interstitial_is_not_a_block():
+    """A 200 with neither obj_data nor Imperva markers: a page that can't be
+    read (10.0.0; it was FAIL_NOT_FOUND, which skip-lists)."""
     from trade_scanner_fh import zacks_scraper as zs
 
     plain_html = "<html><body><p>Stock not covered</p></body></html>"
@@ -293,7 +294,7 @@ def test_m1_no_obj_data_without_interstitial_marks_not_found():
         with zs.ZacksSession() as s:
             rows = s.fetch("XYZ")
             assert rows is None
-            assert s.last_failure_kind == FAIL_NOT_FOUND
+            assert s.last_failure_kind == zs.FAIL_PARSE_ERROR
 
 
 def test_m1_not_found_failures_do_not_advance_auto_pause(tmp_parquets):

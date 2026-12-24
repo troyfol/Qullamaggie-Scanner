@@ -64,10 +64,11 @@ def test_weekly_due_returns_true_when_never_run():
 
 def test_refresh_due_false_same_calendar_day():
     # Calendar-day cadence (NASDAQ_REFRESH_DAYS=1): an earlier run on the
-    # SAME calendar day is not due again. (Constructed at 00:05 today so
-    # the assertion is robust to whatever clock time the test runs at.)
+    # SAME calendar day is not due again (within config.DAILY_STEP_HOURS).
     parent, settings = _make_parent()
-    same_day = datetime.now().replace(hour=0, minute=5, second=0, microsecond=0)
+    now = datetime.now()
+    same_day = max(now.replace(hour=0, minute=0, second=0, microsecond=0),
+                   now - timedelta(hours=2))
     settings.setValue(
         parent._NASDAQ_LAST_RUN_KEY, same_day.isoformat(timespec="seconds"),
     )

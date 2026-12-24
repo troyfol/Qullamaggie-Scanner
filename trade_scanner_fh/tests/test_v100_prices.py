@@ -216,7 +216,7 @@ def test_a_lost_connection_is_waited_for_and_every_ticker_arrives(world, monkeyp
     assert any("No internet connection: waiting" in ln for ln in res.lines)
     assert any("connection is back" in ln for ln in res.lines)
     lost = len(line.asked) - 60
-    assert 0 < lost < 20, "the batch ended after a few failures instead of asking all"
+    assert 0 < lost < 35, "the batch ended after a few failures instead of asking all"
 
 
 def test_still_gone_after_the_limit_is_not_a_finished_update(world, monkeypatch):

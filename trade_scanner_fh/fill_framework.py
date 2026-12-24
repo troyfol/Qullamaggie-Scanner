@@ -63,6 +63,13 @@ PARSE_FAILURE_KIND = "parse_error"
 NETWORK_KIND = "network"
 
 
+def no_answer(kind: Optional[str]) -> bool:
+    """Did a request end without the source saying anything about the ticker
+    (a timeout, a server error, a throttle, a block)?"""
+    return kind == "blocked" or (
+        kind is not None and failure_kinds.classify(kind) == failure_kinds.TRANSIENT)
+
+
 def pause(seconds: float, stopped: Callable[[], bool]) -> bool:
     """Wait `seconds`, or until `stopped()`; returns whether it was stopped.
 
@@ -367,7 +374,7 @@ class FillSpec:
     # the list ends in a shorter one (9.5.0: three tickers due with stale
     # cookies, or the last few of a fill whose cookies just ran out, used to
     # fail without a word), call `on_block_callback` straight away ("stop"
-    # ends the run, anything
+    # ends the run, "skip" leaves those tickers and goes on (10.0.0), anything
     # else rewinds and retries the window); with no callback the run simply
     # continues (the Zacks Imperva pause: the callback blocks the worker
     # until the user refreshes the cookies).
@@ -408,6 +415,7 @@ def run_fill_loop(
     consec_error_limit: Optional[int] = None,
     on_silent_callback=None,
     silent_limit: Optional[int] = None,
+    outcome: Optional[dict] = None,
 ) -> tuple[int, int]:
     """Common loop body for the per-source bulk / gap fills.
 
@@ -438,6 +446,8 @@ def run_fill_loop(
             called once ``silent_limit`` tickers in a row failed with one of
             ``spec.silent_failure_kinds``; "stop" ends the run, anything else
             retries those tickers (after a new connection, say).
+        outcome: a dict to fill in as the run goes (10.0.0): how each
+            ticker's last request ended - a failure kind, or None for data.
 
     10.0.0 (BUG-9.7.2-12), for every source:
         * a lost internet connection is waited out (`net.wait_online`) and the
@@ -547,6 +557,10 @@ def run_fill_loop(
     spike_parse_fails = 0
     halted = False                    # ended before the list did (a block, a key ...)
 
+    # 10.0.0: how each ticker's last request ended (None = data), for what the
+    # source still owes when the run is over (`asks.after_fill`).
+    outcome = {} if outcome is None else outcome
+
     # 10.0.0: one-off failures, asked again at the end of the list.
     held: dict[str, tuple] = {}       # {ticker: (kind, result)}, not reported yet
     second_try = False
@@ -638,6 +652,7 @@ def run_fill_loop(
         fetch_now = datetime.now()
         result = mod._fetch_one_ticker(sym, now=fetch_now, **fetch_kwargs)
 
+        outcome[sym] = spec.fail_empty if result.is_empty else result.failure
         spike_attempts += 1
         if result.failure == PARSE_FAILURE_KIND:
             spike_parse_fails += 1
@@ -823,6 +838,15 @@ def run_fill_loop(
                              label, i + 1, total)
                     halted = True
                     break
+                if decision == "skip":
+                    # 10.0.0 (BUG-9.7.2-02): not a block - the source answers
+                    # for others. These stay failed, and the list goes on.
+                    blocks_so_far -= 1
+                    consec_errors, first_fail_idx = 0, None
+                    if delay_sec > 0:
+                        time.sleep(delay_sec)
+                    i += 1
+                    continue
                 # Retry the whole failure window under the fresh cookies:
                 # every ticker in it almost certainly failed for the block,
                 # not for its own sake. `first_fail_idx` is exact even when a
@@ -913,6 +937,18 @@ def run_fill_loop(
             label, len(pending),
         )
     mod._finalize_fill(affected_total)
+    # A bulk run keeps its own place (the checkpoint); a user who stopped a
+    # run did not ask for the rest of it.
+    if keep_place:
+        owing = []
+    else:
+        owing = [s for s, kind in outcome.items() if no_answer(kind)]
+        if halted and not _stopped():
+            owing += [s for s in work if s not in outcome]
+    from . import asks
+    asks.after_fill(
+        spec.config_prefix.lower(), filled=[s for s, k in outcome.items() if k is None],
+        answered_for=[s for s, k in outcome.items() if not no_answer(k)], owing=owing)
     if after_finalize is not None:
         after_finalize(affected_total)
 

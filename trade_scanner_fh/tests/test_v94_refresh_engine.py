@@ -17,6 +17,7 @@ from trade_scanner_fh.skiplists import BlacklistManager
 class FakeUpdate:
     calls: list = []
     stop_next = False
+    work_left, empty_left, empty_day = 0, (), None
 
     def __init__(self, symbols, *, on_log=None, on_progress=None, stop_event=None, **kw):
         self.symbols, self.kw, self.stop_event = list(symbols), kw, stop_event
@@ -48,6 +49,7 @@ def world(tmp_parquets, monkeypatch):
             return ret(*a, **k) if callable(ret) else ret
         return f
     monkeypatch.setattr(ohlcv_update, "OhlcvUpdate", FakeUpdate)
+    monkeypatch.setattr(ohlcv_update, "newest_session_ready", lambda **k: True)
     monkeypatch.setattr(startup_passes, "pre_schema_passes", rec("pre"))
     monkeypatch.setattr(startup_passes, "post_schema_passes", rec("post"))
     monkeypatch.setattr(data_engine, "check_schema_version",

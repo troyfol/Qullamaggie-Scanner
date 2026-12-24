@@ -632,7 +632,7 @@ class EarningsRefreshCoordinator(QObject):
         # launch (gap.days == 0 at ~23h58m), silently reintroducing the
         # stale-calendar miss this daily sweep exists to prevent.
         # 9.4.0: the newer of refresh_state.json and the registry.
-        return refresh_state.calendar_days_due(
+        return refresh_state.daily_due(
             refresh_state.NASDAQ, config.NASDAQ_REFRESH_DAYS, legacy)
 
     def _stamp_nasdaq_run_now(self) -> None:

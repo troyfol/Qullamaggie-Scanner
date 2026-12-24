@@ -9,11 +9,13 @@ is named after, using the same fill functions:
   universe (7-day guard), the OHLCV update (skipped when no close has
   happened since the last one), the split artifacts, the Nasdaq calendar
   sweep (once a day; the Yahoo slice after it), the earnings smart refresh
-  (finviz + zacks). If the newest session came back without prices, another
+  (finviz, then zacks). If the newest session came back without prices, another
   try at those tickers, repeated for a while in a background job (9.7.0).
-  Then, when due, the two long sweeps the app OFFERS at
-  launch: finviz attributes (weekly, ~11 h) and estimate revisions (weekly,
-  ~5 h) — owner decision 2026-12-11; `--no-sweeps` leaves them out.
+  Then, when due, the weekly Finviz sweep the app OFFERS at launch (attributes,
+  estimate revisions and new quarters from one page per ticker, ~11 h) — owner
+  decision 2026-12-11; `--no-sweeps` leaves it out. 10.0.0: when Yahoo has no
+  prices of the newest session yet, the calendar and the earnings go first; a
+  Zacks step that had to stop is tried once more at the end.
 * `universe`, `ohlcv` (`--force`, `--missing-only`, `--deep N`), `splits`,
   `nasdaq`, `yahoo-dates`, `earnings` (the smart refresh), `zacks` /
   `finviz` / `finnhub` (`--mode bulk|gap`, or `--tickers`), `reconcile`,
@@ -45,7 +47,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import app_prefs, config, job_progress, refresh_state
+from . import app_prefs, config, job_progress, net, refresh_state
 
 log = logging.getLogger("scanner.refresh")
 
@@ -206,6 +208,12 @@ class Run:
         self.prices = None
         self.prices_step: Optional[Step] = None
         self.prices_warning: Optional[str] = None
+        self.prices_whole = False        # it covered the launch update's tickers
+        # 10.0.0: when Zacks had to be stopped (time.monotonic()), its warnings
+        # and its step; a later step asks it for the rest.
+        self.zacks_stopped_at: Optional[float] = None
+        self.zacks_warnings: list = []
+        self.zacks_step: Optional[Step] = None
 
     # -- reporting --
     def say(self, msg: str) -> None:
@@ -335,6 +343,12 @@ class Run:
                 self._skips[name].add(t)
                 self._reasons.setdefault(name, {})[t] = reason
                 self._dirty.add(name)
+
+    def redate_skip(self, name: str, ticker: str, reason: str) -> None:
+        """It stays on the list, as asked again today."""
+        with self._lock:
+            self._reasons.setdefault(name, {})[ticker] = reason
+            self._dirty.add(name)
 
     def drop_skip(self, name: str, ticker: str) -> None:
         """The source has something for it after all."""
@@ -499,6 +513,10 @@ def _ohlcv(run: Run, st: Step, *, gate: bool):
         st.counts["last_bar"] = health      # 9.6.0: what the null-bar check judged
     st.summary = f"{res.updated:,} updated, {res.errors:,} errors"
     run.prices, run.prices_step = upd, st
+    # Only a run over the launch update's tickers (or a deep refresh of every
+    # cached one) says "the prices are current": a few tickers, or the missing
+    # ones, must not make the app's next launch skip its update.
+    run.prices_whole = not (o.tickers or o.missing_only)
     left = len(getattr(upd, "empty_left", ()) or ())
     if any(ln.startswith("WARNING - SUSPECT OHLCV REFRESH") for ln in res.lines) \
             or getattr(upd, "waiting_for_prices", False):
@@ -519,46 +537,84 @@ def _ohlcv(run: Run, st: Step, *, gate: bool):
         run.warn("the price update gave up: Yahoo kept refusing (a rate limit). It isn't "
                  "marked done, so the next refresh, or opening the app, carries on with "
                  "the rest")
-    elif not (o.tickers or o.missing_only):
-        # Only a run over the launch update's tickers (or a deep refresh of
-        # every cached one) says "the prices are current": a few tickers, or
-        # the missing ones, must not make the app's next launch skip its update.
-        refresh_state.set_stamp(refresh_state.OHLCV,
-                                datetime.now().astimezone().isoformat(timespec="seconds"))
+    elif getattr(res, "incomplete", ""):
+        # 10.0.0 (BUG-9.7.2-06): Yahoo didn't answer, or had no bar of the
+        # newest session. That used to count as updated, and as done.
+        st.status = "warning"
+        st.counts["incomplete"] = res.incomplete
+        st.summary += f"; NOT complete - {res.incomplete}"
+        run.unwarn(run.prices_warning)
+        run.prices_warning = (f"the price update is not complete: {res.incomplete}. It isn't "
+                              f"marked done, so the next refresh, or opening the app, carries on")
+        run.warn(run.prices_warning)
+    else:
+        _prices_done(run)
     return res
 
 
+def _prices_done(run: Run) -> None:
+    """The prices are current: the app's next launch needs no update."""
+    if run.prices_whole:
+        refresh_state.set_stamp(refresh_state.OHLCV,
+                                datetime.now().astimezone().isoformat(timespec="seconds"))
+
+
+def _prices_can_wait(run: Run) -> bool:
+    """Is it too early for the newest prices (10.0.0)? Some nights Yahoo's daily
+    history gets them hours late; a two-hour download then brought empty bars,
+    and the calendar and the earnings waited behind it. A few well-known tickers
+    are asked first, and when they have no price yet the other steps go first."""
+    from .ohlcv_update import newest_session_ready
+    last_iso = refresh_state.effective_stamp(refresh_state.OHLCV, _legacy(refresh_state.OHLCV))
+    if not run.opts.force and not refresh_state.ohlcv_due(last_iso)[0]:
+        return False                     # nothing to download, or only empty bars
+    try:
+        if newest_session_ready() is not False:
+            return False
+    except Exception as exc:              # noqa: BLE001 - then the update finds out
+        log.warning("the newest session was not tested: %s", exc)
+        return False
+    run.say("Yahoo has no prices of the newest session yet: the calendar and the earnings "
+            "go first, then the prices.")
+    return True
+
+
 def _empty_prices(run: Run, st: Step, *, wait: bool):
-    """9.7.0 (BUG-9.6.0-02): the newest session came back without prices for
-    many tickers, and Yahoo still had none right after the update. Try those
-    tickers again now - the calendar and the earnings have run meanwhile - and
-    with `wait` (a background job) every OHLCV_EMPTY_RETRY_EVERY_MIN for up to
+    """9.7.0 (BUG-9.6.0-02): what the update could not get - the newest session
+    came back without prices for many tickers, and since 10.0.0 also a session
+    Yahoo had no bars of at all, and tickers it didn't answer for. Ask again now
+    - the calendar and the earnings have run meanwhile - and with `wait` (a
+    background job) every OHLCV_EMPTY_RETRY_EVERY_MIN for up to
     OHLCV_EMPTY_RETRY_MAX_HOURS (owner, 2026-12-19). What is left then waits
     for the next update, which fetches it whatever the clock says."""
-    upd, first = run.prices, len(run.prices.empty_left)
+    upd, first = run.prices, run.prices.work_left
     day = upd.empty_day
+    what = f"{day} price" if day else "price"
     every = max(1.0, float(config.OHLCV_EMPTY_RETRY_EVERY_MIN) * 60.0)
     until = time.monotonic() + (float(config.OHLCV_EMPTY_RETRY_MAX_HOURS) * 3600.0 if wait else 0.0)
     tries = 0
+
+    def got():
+        return max(0, first - upd.work_left)
     while True:
         tries += 1
-        upd.try_empty_again()
-        if not upd.waiting_for_prices or run.stopped() or time.monotonic() + every > until:
+        upd.try_again()
+        if not upd.work_left or run.stopped() or time.monotonic() + every > until:
             break
         at = datetime.now() + timedelta(seconds=every)
-        left = len(upd.empty_left)
-        run.say(f"{left:,} ticker(s) still have no {day} price: testing Yahoo again at {at:%H:%M}.")
-        run.progress(first - left, first, detail=f"Yahoo has none yet, next test at {at:%H:%M}")
+        run.say(f"{upd.work_left:,} ticker(s) still have no {what}: testing Yahoo again at "
+                f"{at:%H:%M}.")
+        run.progress(got(), first, detail=f"Yahoo has none yet, next test at {at:%H:%M}")
         run.stop_event.wait(every)
         if run.stopped():
             break
-        run.progress(first - left, first, detail="")      # the note is over
-    left = len(upd.empty_left)
-    st.counts = {"session": str(day), "repaired": first - left, "left": left, "tries": tries}
+        run.progress(got(), first, detail="")            # the note is over
+    left = upd.work_left if upd.work_left else len(upd.empty_left)
+    st.counts = {"session": str(day), "repaired": max(0, first - left), "left": left, "tries": tries}
     health = last_bar_counts(getattr(upd, "health", None))
     if health:
         st.counts["last_bar"] = health
-    st.summary = f"{first - left:,} of {first:,} empty {day} bar(s) now have prices"
+    st.summary = f"{max(0, first - left):,} of {first:,} missing {what}(s) came in"
     if first > left and not run.stopped():
         from .data_engine import rebuild_split_artifacts
         try:                              # they were built from the empty bars
@@ -567,11 +623,11 @@ def _empty_prices(run: Run, st: Step, *, wait: bool):
             log.warning("split artifacts not rebuilt after the retry: %s", exc)
     if run.stopped():
         return
-    if upd.waiting_for_prices:
+    if upd.work_left:
         st.status = "warning"
         run.unwarn(run.prices_warning)
         run.prices_warning = (
-            f"{left:,} ticker(s) have no {day} price: Yahoo still had none after {tries} more "
+            f"{left:,} ticker(s) have no {what}: Yahoo still had none after {tries} more "
             f"tr{'y' if tries == 1 else 'ies'}. Opening the app, or the next refresh, fetches "
             f"them again; until then those tickers drop out of scans")
         run.warn(run.prices_warning)
@@ -579,10 +635,11 @@ def _empty_prices(run: Run, st: Step, *, wait: bool):
     run.unwarn(run.prices_warning)
     if run.prices_step is not None and run.prices_step.status == "warning":
         run.prices_step.status = "ok"
+    _prices_done(run)
 
 
 def _retry_empty_prices(run: Run) -> None:
-    if run.prices is not None and getattr(run.prices, "waiting_for_prices", False):
+    if run.prices is not None and run.prices.work_left:
         run.step("empty-prices", "Empty prices", _empty_prices, wait=bool(run.job))
 
 
@@ -600,8 +657,8 @@ def _nasdaq(run: Run, st: Step, *, scheduled: bool) -> bool:
         if not app_prefs.flag(app_prefs.NASDAQ_AUTO_REFRESH, config.NASDAQ_AUTO_REFRESH_ENABLED):
             st.status, st.summary = "skipped", "the daily Nasdaq refresh is switched off in the app"
             return False
-        if not refresh_state.calendar_days_due(refresh_state.NASDAQ, config.NASDAQ_REFRESH_DAYS,
-                                               _legacy(refresh_state.NASDAQ)):
+        if not refresh_state.daily_due(refresh_state.NASDAQ, config.NASDAQ_REFRESH_DAYS,
+                                       _legacy(refresh_state.NASDAQ)):
             st.status, st.summary = "skipped", "already done today"
             return False
     syms = run.universe_symbols()
@@ -660,16 +717,17 @@ def _yahoo(run: Run, st: Step):
     st.summary = f"{len(cands)} due, {filled} updated, {errors} without data"
 
 
-def _source_fill(run: Run, key: str, symbols: list, skip: set, *, mode: str) -> dict:
-    """One source's fill over `symbols`; returns its counts. Thread-safe the
-    way the app's concurrent workers are (the store's write lock)."""
+def _source_fill(run: Run, key: str, symbols: list, skip: set, *, mode: str,
+                 doubts: tuple = ()) -> dict:
+    """One source's fill over `symbols`; returns its counts. `doubts`: those of
+    them that are on the source's skip list and asked about again."""
     out = {"source": key, "tickers": len(symbols), "filled": 0, "errors": 0}
     failed: dict = {}                     # {ticker: (kind, detail)}, the latest of each
 
     def failed_cb(sym, kind, detail=None):
         failed[str(sym)] = (str(kind), str(detail) if detail else "")
     try:
-        return _run_source(run, key, symbols, skip, mode, out, failed, failed_cb)
+        return _run_source(run, key, symbols, skip, mode, out, failed, failed_cb, doubts)
     finally:
         _report_failures(run, key, out, failed)
 
@@ -708,8 +766,32 @@ def _report_failures(run: Run, key: str, out: dict, failed: dict) -> None:
         log.warning("%s failure report not written: %s", key, exc)
 
 
+def _zacks_not_covered(run: Run, failed: dict, outcome: dict, doubts: tuple) -> None:
+    """What Zacks had nothing for: the skip list, or another day (`asks`), and
+    a word about companies whose tables are only empty for now (10.0.0,
+    BUG-9.7.2-03)."""
+    from . import asks
+    from .zacks_scraper import FAIL_NOT_FOUND, UNKNOWN_SYMBOL
+    nothing = {t: d for t, (k, d) in failed.items() if k == FAIL_NOT_FOUND}
+    again = set(doubts)
+    for t in asks.settle("zacks", [t for t in nothing if t not in again]):
+        run.add_skip("zacks", t, "not_found")
+    for t in again:                       # on the list, and asked about again
+        if t in nothing:
+            run.redate_skip("zacks", t, "not_found")
+        elif outcome.get(t, "not asked") is None:
+            run.drop_skip("zacks", t)
+    empty = [t for t, d in nothing.items() if d != UNKNOWN_SYMBOL and asks.reporting(t)]
+    answered = sum(1 for k in outcome.values() if k is None) + len(nothing)
+    if len(empty) >= config.ZACKS_EMPTY_WARN_MIN \
+            and len(empty) >= config.ZACKS_EMPTY_WARN_SHARE * max(1, answered):
+        run.warn(f"Zacks had empty tables for {len(empty):,} companies that do report "
+                 f"({', '.join(sorted(empty)[:3])}, ...), probably an update of its own; "
+                 f"they are asked again in the next days")
+
+
 def _run_source(run: Run, key: str, symbols: list, skip: set, mode: str, out: dict,
-                failed: dict, failed_cb) -> dict:
+                failed: dict, failed_cb, doubts: tuple = ()) -> dict:
     if key == "zacks":
         from .earnings_history import bulk_fill_zacks, targeted_fill_zacks
         from .zacks_scraper import FAIL_BLOCKED, FAIL_NOT_FOUND, has_zacks_cookies
@@ -743,6 +825,7 @@ def _run_source(run: Run, key: str, symbols: list, skip: set, mode: str, out: di
         if fresh is not None and fresh.ok:
             out["cookies_renewed"] = 1
         fn = bulk_fill_zacks if mode == "bulk" else targeted_fill_zacks
+        outcome: dict = {}
         try:
             filled, errors = fn(symbols, skip, stop_flag=run.stop_flag,
                                 progress_cb=on_silent.progress(
@@ -750,12 +833,11 @@ def _run_source(run: Run, key: str, symbols: list, skip: set, mode: str, out: di
                                 delay_sec=ZACKS_DELAY_SEC,
                                 consec_error_limit=ZACKS_CONSEC_ERROR_LIMIT,
                                 on_block_callback=block_cb, failed_cb=failed_cb,
-                                on_silent_callback=silent_cb)
+                                on_silent_callback=silent_cb, outcome=outcome)
         except Exception:
             _dates_after_a_crash(symbols)
             raise
-        for t in [t for t, (k, _d) in failed.items() if k == FAIL_NOT_FOUND]:
-            run.add_skip("zacks", t, "not_found")
+        _zacks_not_covered(run, failed, outcome, doubts)
         if on_block.renewed:
             out["cookies_renewed"] = out.get("cookies_renewed", 0) + on_block.renewed
         if on_block.gave_up:
@@ -799,8 +881,11 @@ def _run_source(run: Run, key: str, symbols: list, skip: set, mode: str, out: di
     src = earnings_sources.get(key)
     fill = importlib.import_module(f".{src.fill_module}", __package__)
 
-    def empty_cb(sym):
-        run.add_skip(key, sym, "empty")
+    from . import asks
+
+    def empty_cb(sym):                    # 10.0.0: not on the first empty answer
+        if asks.empty_answer(key, sym):
+            run.add_skip(key, sym, "empty")
 
     def block_cb(consec, blocks_so_far):
         run.warn(f"{src.name}: {blocks_so_far} block pause(s) - halted")
@@ -846,6 +931,27 @@ def _smart_candidates(run: Run, sources: tuple) -> list:
     return kept
 
 
+def _ask_list(run: Run, key: str, due: list) -> tuple:
+    """`(tickers, skip set, doubts)` for one source: the due ones, what it owes
+    from an earlier night, those whose wait is over, and for Zacks a few of its
+    skip list that shouldn't be there (`asks`; Finviz's are asked by the weekly
+    sweep)."""
+    from . import asks
+    skip = run.combined(key)
+    syms = asks.ask_list(key, due, skip=skip, universe=run.universe_symbols())
+    doubts: list = []
+    if key == "zacks" and int(config.ZACKS_DOUBT_MAX_PER_RUN) > 0:
+        path, _fmt, label = _SKIP_FILES["zacks"]
+        try:
+            keep = set(run.skip("ohlcv")) | run.etf_adr() | set(syms)
+            doubts = [t for t in asks.doubtful("zacks", path(), label,
+                                               universe=set(run.universe_symbols()) - keep,
+                                               cap=int(config.ZACKS_DOUBT_MAX_PER_RUN))]
+        except Exception as exc:          # noqa: BLE001 - never costs the refresh
+            log.warning("the Zacks skip list was not re-checked: %s", exc)
+    return syms + doubts, skip - set(doubts), tuple(doubts)
+
+
 def _earnings(run: Run, st: Step, *, sources: Optional[tuple] = None):
     if sources is None:
         sources = ("finviz", "zacks") + (
@@ -856,9 +962,6 @@ def _earnings(run: Run, st: Step, *, sources: Optional[tuple] = None):
         st.status, st.summary = "skipped", "no universe"
         return
     candidates = _smart_candidates(run, sources)
-    if not candidates:
-        st.status, st.summary = "ok", "no ticker due"
-        return
     limit = int(config.ZACKS_SMART_REFRESH_BULK_THRESHOLD)
     if len(candidates) > limit and not run.opts.allow_bulk:
         st.status = "warning"
@@ -867,27 +970,33 @@ def _earnings(run: Run, st: Step, *, sources: Optional[tuple] = None):
                  f"bulk-sized run, usually a first fill or a recovery); skipped. Run "
                  f"`refresh earnings --allow-bulk`, or answer the app's prompt")
         return
-    run.say(f"Earnings smart refresh: {len(candidates):,} due - refreshing "
-            f"{' + '.join(sources)} concurrently.")
+    plan = {k: _ask_list(run, k, candidates) for k in sources}
+    if not any(syms for syms, _skip, _d in plan.values()):
+        st.status, st.summary = "ok", "no ticker due"
+        return
+    run.say(f"Earnings smart refresh: {len(candidates):,} due - " + ", then ".join(
+        f"{k} ({len(plan[k][0]):,})" for k in sources) + ".")
     results: dict = {}
-
-    def one(key):
+    run.parts({k: len(plan[k][0]) for k in sources})
+    # 10.0.0 (BUG-9.7.2-01): one after another. They used to run side by side,
+    # and Zacks's browser page took the connections Finviz was using.
+    for key in sources:
+        syms, skip, doubts = plan[key]
+        if not syms or run.stopped():
+            results[key] = {"source": key, "tickers": len(syms), "filled": 0, "errors": 0}
+            run.part_done(key)
+            continue
+        before = len(run.warnings)
         try:
-            skip = run.combined(key) if key != "zacks" else (
-                set(run.skip("ohlcv")) | run.skip("zacks") | run.etf_adr())
-            results[key] = _source_fill(run, key, candidates, skip, mode="targeted")
+            results[key] = _source_fill(run, key, syms, skip, mode="targeted", doubts=doubts)
         except Exception as exc:                         # noqa: BLE001
             results[key] = {"source": key, "error": f"{type(exc).__name__}: {exc}"}
             log.error("smart refresh %s failed:\n%s", key, traceback.format_exc())
         finally:
             run.part_done(key)
-    run.parts({k: len(candidates) for k in sources})
-    threads = [threading.Thread(target=one, args=(k,), name=f"refresh-{k}", daemon=True)
-               for k in sources]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+        if key == "zacks" and (results[key].get("blocked") or results[key].get("silent")):
+            run.zacks_stopped_at, run.zacks_step = time.monotonic(), st
+            run.zacks_warnings = run.warnings[before:]
     run.save_skips()
     st.counts = {"due": len(candidates), "sources": results}
     parts = [f"{k} {r.get('filled', 0)} filled" + (f" ({r['error']})" if r.get("error") else "")
@@ -897,6 +1006,39 @@ def _earnings(run: Run, st: Step, *, sources: Optional[tuple] = None):
         st.status = "failed"
     elif any(r.get("blocked") or r.get("skipped") or r.get("no_answer") for r in results.values()):
         st.status = "warning"
+
+
+def _zacks_again(run: Run, st: Step):
+    """10.0.0: Zacks was stopped earlier in this refresh (a block, or no
+    answers). Ask it once more for what it owes, half an hour later at the
+    earliest; what is missing after that is asked first the next night."""
+    from . import asks
+    wait = float(config.ZACKS_SECOND_TRY_AFTER_SEC) - (time.monotonic() - run.zacks_stopped_at)
+    if wait > 0:
+        at = datetime.now() + timedelta(seconds=wait)
+        run.say(f"Zacks is asked again at {at:%H:%M}.")
+        run.progress(0, 0, detail=f"waiting until {at:%H:%M}")
+        run.stop_event.wait(wait)
+    if run.stopped():
+        return
+    skip = run.combined("zacks")
+    syms = [t for t in asks.owed("zacks") if t not in skip][:int(config.OWED_MAX_PER_RUN)]
+    if not syms:
+        st.status, st.summary = "ok", "nothing left to ask"
+        return
+    r = _source_fill(run, "zacks", syms, skip, mode="targeted")
+    run.save_skips()
+    st.counts = r
+    st.summary = f"{len(syms):,} asked again, {r.get('filled', 0):,} filled"
+    if r.get("blocked") or r.get("silent") or r.get("no_answer") or r.get("skipped"):
+        st.status = "warning"
+        return
+    for msg in run.zacks_warnings:        # it is put right
+        run.unwarn(msg)
+    if run.zacks_step is not None and run.zacks_step.status == "warning" and not any(
+            x.get("blocked") or x.get("skipped") or x.get("no_answer")
+            for k, x in (run.zacks_step.counts.get("sources") or {}).items() if k != "zacks"):
+        run.zacks_step.status = "ok"
 
 
 def _source(run: Run, st: Step, key: str):
@@ -1091,8 +1233,15 @@ def _daily(run: Run):
         run.tracker.plan(DAILY_STEPS + (SWEEP_STEPS if run.opts.sweeps else ()))
     run.step("passes", "Store passes", _passes)
     run.step("universe", "Universe", _universe)
-    res = run.step("ohlcv", "OHLCV update", _ohlcv, gate=True)
-    run.step("splits", "Split artifacts", _splits)
+    later = not run.stopped() and _prices_can_wait(run)
+    res = None
+
+    def prices():
+        out = run.step("ohlcv", "OHLCV update", _ohlcv, gate=True)
+        run.step("splits", "Split artifacts", _splits)
+        return out
+    if not later:
+        res = prices()
     swept = run.step("nasdaq", "Nasdaq calendar", _nasdaq, scheduled=True)
     if swept:
         run.step("yahoo-dates", "Yahoo dates", _yahoo)
@@ -1103,9 +1252,13 @@ def _daily(run: Run):
                               "the OHLCV update was stopped"))
     else:
         run.step("earnings", "Earnings smart refresh", _earnings)
+    if later:
+        prices()
     _retry_empty_prices(run)             # before the sweeps, which take hours
     if run.opts.sweeps:
         run.step("attributes", "Finviz sweep", _finviz_sweep, scheduled=True)
+    if run.zacks_stopped_at is not None:
+        run.step("zacks-again", "Zacks again", _zacks_again)
 
 
 _SINGLE = {
@@ -1143,6 +1296,18 @@ def _open_log() -> Optional[logging.Handler]:
         return None
 
 
+def _say_unsaved(run: Run) -> None:
+    """Rows a store could not take (its file could not be read) are kept for
+    its next write; they are lost when the program ends (10.0.0)."""
+    from . import safe_store
+    try:
+        for name, n in safe_store.held_rows().items():
+            run.warn(f"{n:,} row(s) were not saved: {name} could not be read. They are "
+                     f"fetched again next time")
+    except Exception as exc:              # noqa: BLE001
+        log.debug("held rows not reported: %s", exc)
+
+
 def _watch_stop(run: Run, done: threading.Event) -> None:
     while not done.wait(STOP_POLL_SEC):
         if run.stop_asked():
@@ -1168,6 +1333,7 @@ def run(target: str, opts: Optional[Options] = None, *,
     refresh_state.clear_status()
     handler = _open_log()
     done = threading.Event()
+    net.listen(r.say)                     # a wait for the internet shows (10.0.0)
     watcher = threading.Thread(target=_watch_stop, args=(r, done), name="refresh-stop", daemon=True)
     watcher.start()
     code, refused = EXIT_OK, None
@@ -1185,10 +1351,12 @@ def run(target: str, opts: Optional[Options] = None, *,
         r.say(f"Refused: {exc}")
     finally:
         done.set()
+        net.listen(None)
         try:
             r.save_skips()
         except Exception:
             pass
+        _say_unsaved(r)
     finished = datetime.now()
     failed = [s for s in r.steps if s.status == "failed"]
     if code == EXIT_OK and failed:
@@ -1246,7 +1414,7 @@ def summary_line(report: dict) -> str:
 
 
 _SHORT = {"universe": "universe", "ohlcv": "OHLCV", "empty-prices": "empty prices",
-          "splits": None, "nasdaq": "calendar",
+          "splits": None, "nasdaq": "calendar", "zacks-again": "Zacks again",
           "yahoo-dates": "Yahoo dates", "earnings": "earnings", "zacks": "Zacks",
           "finviz": "Finviz", "finnhub": "Finnhub", "reconcile": "dates reconciled",
           "sector-map": "sector map", "attributes": "attributes", "revisions": "revisions"}
@@ -1264,6 +1432,7 @@ def _short_step(s: dict) -> Optional[str]:
     if name == "ohlcv":
         txt = f"OHLCV {c.get('updated', 0):,} updated"
         return txt + (" (gave up early)" if c.get("gave_up") else
+                      " (not complete)" if c.get("incomplete") else
                       f" ({c['errors']:,} err)" if c.get("errors") else "")
     if name == "empty-prices":
         return f"{c.get('repaired', 0):,} empty prices filled" \

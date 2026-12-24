@@ -1497,6 +1497,19 @@ ASK_AGAIN_MAX_PER_RUN = 150          # of them in one refresh, most traded first
 SKIP_DOUBT_AGE_DAYS = 30
 SKIP_DOUBT_REPORT_DAYS = 200
 ZACKS_DOUBT_MAX_PER_RUN = 40
+# 10.0.0: a Zacks step that was blocked, or got no answers, is tried once more
+# in the same refresh, not before this long after it stopped.
+ZACKS_SECOND_TRY_AFTER_SEC = 30 * 60
+# Say so when this many companies that do report had empty tables at Zacks
+# (63 of 119 on 2026-12-23, in the middle of an update of its own).
+ZACKS_EMPTY_WARN_MIN = 15
+ZACKS_EMPTY_WARN_SHARE = 0.25
+# 10.0.0 (BUG-9.7.2-02), asks.py: tickers a fill got no answer for (blocked,
+# timed out, never reached) are asked first next time, for this long, even when
+# another source had the quarter in the meantime.
+SOURCE_OWED_FILE = "source_owed.json"
+OWED_KEEP_DAYS = 30
+OWED_MAX_PER_RUN = 300
 # Same defense for the other attacker-controllable upstreams (Imperva-fronted
 # Zacks; Finnhub). A legitimate page/response is tens of KB, so a 25 MB ceiling
 # never trips on real data but caps the memory + parse cost of a hostile or
@@ -1544,6 +1557,8 @@ NASDAQ_AUTO_REFRESH_ENABLED = True
 # Manual "Refresh Now" stamps the timestamp so back-to-back manual +
 # auto runs don't double up.
 NASDAQ_REFRESH_DAYS = 1
+# 10.0.0: on the same date, a daily step is due again after this many hours.
+DAILY_STEP_HOURS = 18
 # v9.0.0: a sweep marks the day done only when it failed on no more than this
 # fraction of the calendar days it fetched, and didn't crash. On 2026-10-18 a
 # sweep failed 130 of 130 days (no network) and was still stamped, so the day's

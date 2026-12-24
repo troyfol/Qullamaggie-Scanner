@@ -158,6 +158,21 @@ def calendar_days_due(key: str, every_days: int, legacy_value=None) -> bool:
     return age is None or age >= int(every_days)
 
 
+def daily_due(key: str, every_days: int, legacy_value=None, *,
+              now: Optional[datetime] = None) -> bool:
+    """`calendar_days_due` for a daily step, or due after DAILY_STEP_HOURS on
+    the same date (10.0.0, BUG-9.7.2-14): a weekend night has no prices to
+    fetch, reaches the calendar at 23:58 of the day the last one ran just after
+    midnight, and skipped it - every other night."""
+    if calendar_days_due(key, every_days, legacy_value):
+        return True
+    last = _parse(effective_stamp(key, legacy_value))
+    if last is None:
+        return True
+    hours = ((now or datetime.now()) - last).total_seconds() / 3600.0
+    return int(every_days) <= 1 and hours >= _config().DAILY_STEP_HOURS
+
+
 # ── the weekly finviz sweep (10.0.0) ──────────────────────────────────────
 #
 # Its stamps used to be set when it STARTED, so one that lost its connection

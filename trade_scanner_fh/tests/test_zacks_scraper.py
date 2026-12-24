@@ -441,13 +441,13 @@ def test_fetch_empty_obj_data_via_fallback_classified_not_found():
     assert kind == zs.FAIL_NOT_FOUND
 
 
-def test_fetch_no_obj_data_token_still_not_found():
-    """A non-block page with no obj_data anywhere stays a coverage gap
-    (FAIL_NOT_FOUND) — the fallback must not reclassify it."""
+def test_fetch_no_obj_data_token_is_no_answer_about_the_ticker():
+    """10.0.0 (BUG-9.7.2-03): it used to be "not found" and skip-listed the
+    ticker. Zacks sends an unknown symbol to its search page instead."""
     html = "<html><body>plain page, no earnings tables</body></html>"
     rows, kind = _fetch_with_page(html)
     assert rows is None
-    assert kind == zs.FAIL_NOT_FOUND
+    assert kind == zs.FAIL_PARSE_ERROR
 
 
 def test_fetch_interstitial_classified_blocked_before_fallback():

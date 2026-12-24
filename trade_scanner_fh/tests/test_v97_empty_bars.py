@@ -314,13 +314,17 @@ class WaitingUpdate(FakeUpdate):
         self.health = SimpleNamespace(total=600, session=T17, null_count=300, pct=50.0)
         WaitingUpdate.made.append(self)
 
+    @property
+    def work_left(self):
+        return len(self.empty_left) if self.waiting_for_prices else 0
+
     def run(self):
         res = super().run()
         res.lines.append("WARNING - SUSPECT OHLCV REFRESH: 300/600")
         self.waiting_for_prices = True
         return res
 
-    def try_empty_again(self):
+    def try_again(self):
         self.tries += 1
         if self.tries < self.ready_at:
             return False
@@ -411,14 +415,14 @@ def test_stop_ends_the_waiting(waiting):
 
 
 def test_stop_in_the_middle_of_the_repair_lets_go_at_once(waiting, monkeypatch):
-    real = WaitingUpdate.try_empty_again
+    real = WaitingUpdate.try_again
 
     def partly(self):
         real(self)
         self.empty_left = SYMS[:100]
         self.stop_event.set()
         return True
-    monkeypatch.setattr(WaitingUpdate, "try_empty_again", partly)
+    monkeypatch.setattr(WaitingUpdate, "try_again", partly)
     WaitingUpdate.ready_at = 1
     rep = R.run("daily", job="Daily refresh")
     step = next(s for s in rep["steps"] if s["name"] == "empty-prices")

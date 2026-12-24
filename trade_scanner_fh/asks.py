@@ -9,9 +9,19 @@ So an empty answer is only noted here, and the ticker is asked again after 1,
 3, 7 and 14 days, as long as there is a reason to expect something
 (`hopeful`: a calendar has a report date near today, or its price history
 started in the last months). After `config.ASK_AGAIN_TIMES` empty answers, or
-without such a reason, it goes to the skip list as before.
+without such a reason, it goes to the skip list as before - unless it has
+reported lately according to any source (`reporting`): such a company is never
+skip-listed, only asked less often. On 2026-12-23 zacks.com served empty tables
+for 63 of 119 companies, Nike and Costco among them, in the middle of an update
+of its own.
+
+The other file is about answers that never came: a ticker a source was not
+reached for (blocked, timed out, the run ended before it) is owed one, and is
+asked first the next time (`ask_list`). Without that, a quarter Finviz had in
+the meantime was no longer "due", and Zacks never got asked for it again.
 
     source_asks.json     {source: {ticker: [empty answers, last asked]}}
+    source_owed.json     {source: {ticker: owed since}}
 """
 from __future__ import annotations
 
@@ -31,6 +41,8 @@ log = logging.getLogger("scanner.asks")
 _lock = threading.RLock()
 _dates_key: Optional[tuple] = None
 _dated: frozenset = frozenset()
+_history_key: Optional[tuple] = None
+_reporters: dict = {}
 
 
 def path() -> Path:
@@ -81,7 +93,8 @@ def empty_answer(source: str, ticker: str, *, today: Optional[date] = None) -> b
         n, last = entries.get(ticker, [0, ""])
         if last != day.isoformat():            # asked twice in one day counts once
             n += 1
-        settled = n >= config.ASK_AGAIN_TIMES or not hopeful(ticker, today=day)
+        settled = (n >= config.ASK_AGAIN_TIMES or not hopeful(ticker, today=day)) \
+            and not reporting(ticker, today=day)
         if settled:
             entries.pop(ticker, None)
         else:
@@ -115,7 +128,152 @@ def asked_before(source: str) -> set:
     return set(load().get(source) or {})
 
 
+def settle(source: str, tickers: Iterable[str], *, today: Optional[date] = None) -> set:
+    """`empty_answer` for many: those that now belong on the skip list."""
+    return {t for t in dict.fromkeys(tickers) if empty_answer(source, t, today=today)}
+
+
+# ── Answers that never came ────────────────────────────────────────────
+
+def owed_path() -> Path:
+    return config.DATA_DIR / config.SOURCE_OWED_FILE
+
+
+def _load_owed() -> dict:
+    try:
+        raw = json.loads(owed_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        log.warning("%s unreadable, starting a new one: %s", owed_path().name, exc)
+        return {}
+    out: dict = {}
+    for source, entries in (raw.items() if isinstance(raw, dict) else ()):
+        for sym, day in (entries.items() if isinstance(entries, dict) else ()):
+            try:
+                out.setdefault(source, {})[str(sym)] = date.fromisoformat(day).isoformat()
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def owed(source: str, *, today: Optional[date] = None) -> list:
+    """Tickers `source` still owes an answer for, the longest waiting first."""
+    oldest = ((today or date.today()) - timedelta(days=config.OWED_KEEP_DAYS)).isoformat()
+    entries = _load_owed().get(source) or {}
+    return sorted((t for t, day in entries.items() if day >= oldest),
+                  key=lambda t: (entries[t], t))
+
+
+def after_fill(source: str, *, answered_for: Iterable[str], filled: Iterable[str] = (),
+               owing: Iterable[str] = (), today: Optional[date] = None) -> None:
+    """A fill of `source` ended: `answered_for` got some answer, `filled` got
+    data, `owing` got none. Never raises."""
+    try:
+        answered(source, filled)
+        day = (today or date.today()).isoformat()
+        done, open_ = set(answered_for) | set(filled), list(dict.fromkeys(owing))
+        with _lock:
+            data = _load_owed()
+            was = data.get(source) or {}
+            now = {t: d for t, d in was.items() if t not in done}
+            for t in open_:
+                now.setdefault(t, day)
+            if now != was:
+                data[source] = dict(sorted(now.items()))
+                config.atomic_write_text(owed_path(),
+                                         json.dumps(data, separators=(",", ":")) + "\n")
+    except Exception as exc:                              # noqa: BLE001
+        log.warning("%s: what is still to be asked was not written down: %s", source, exc)
+
+
+# ── What to ask a source ───────────────────────────────────────────────
+
+def ask_list(source: str, due: Iterable[str], *, skip: Iterable[str] = (),
+             universe: Optional[Iterable[str]] = None, today: Optional[date] = None) -> list:
+    """What to ask `source` in this refresh: what it still owes, the `due`
+    tickers it needn't be left alone about, and those it had nothing for whose
+    wait is over. Companies it has quarters of come first, so a run that ends
+    early ends on the least likely ones."""
+    skip = set(skip)
+    entries = load().get(source) or {}
+    wait = waiting(source, today=today)
+    known = set(universe) if universe is not None else None
+
+    def wanted(t):
+        return t not in skip and t not in wait and (known is None or t in known)
+    late = [t for t in owed(source, today=today) if wanted(t)][:config.OWED_MAX_PER_RUN]
+    out = dict.fromkeys(late + [t for t in due if t not in skip and t not in wait])
+    again = [t for t in entries if wanted(t) and t not in out]
+    out.update(dict.fromkeys(most_traded(again, config.ASK_AGAIN_MAX_PER_RUN)))
+    have = _reported().get(source, frozenset())
+    return [t for t in out if t in have] + [t for t in out if t not in have]
+
+
+def most_traded(tickers: Iterable[str], cap: int) -> list:
+    """At most `cap` of `tickers`, by dollar volume."""
+    from .data_engine import median_dollar_volume
+    names = list(tickers)
+    if len(names) > cap:
+        names = sorted(names, key=lambda t: -(median_dollar_volume(t) or 0.0))[:cap]
+    return names
+
+
+def doubtful(source: str, path, label: str, *, universe: Iterable[str], cap: int,
+             today: Optional[date] = None) -> list:
+    """Entries of a source's skip list to ask it about again: at least
+    `config.SKIP_DOUBT_AGE_DAYS` old, not the owner's own, and of a company
+    that has reported lately according to another source. Most traded first."""
+    from .skiplists import BlacklistManager
+    day = today or date.today()
+    cutoff = day - timedelta(days=config.SKIP_DOUBT_AGE_DAYS)
+    uni = set(universe)
+    old = [t for t, (added, reason) in BlacklistManager(path, label=label).load_entries().items()
+           if reason != "manual" and (added is None or added <= cutoff)
+           and t in uni and reporting(t, today=day)]
+    from .data_engine import still_trading
+    trading = still_trading(old) if old else ()
+    return most_traded([t for t in old if t in trading], cap)
+
+
 # ── Is there a reason to expect something? ─────────────────────────────
+
+def _reported() -> dict:
+    """`{source: tickers it has a reported quarter of}`, and under "" each
+    ticker's newest report date. Read once per version of the history file."""
+    global _history_key, _reporters
+    from . import earnings_history as eh
+    p = config.EARNINGS_HISTORY_PARQUET
+    try:
+        key = (str(p), p.stat().st_mtime_ns, p.stat().st_size)
+    except OSError:
+        return {}
+    with _lock:
+        if key != _history_key:
+            df = eh.load_earnings_history()
+            if df is None or df.empty:
+                return {}
+            real = df[pd.to_numeric(df["reported_eps"], errors="coerce").notna()
+                      | pd.to_numeric(df["reported_rev"], errors="coerce").notna()]
+            out = {s: frozenset(g.astype(str))
+                   for s, g in real["ticker"].groupby(real["source"].astype(str))}
+            when = pd.to_datetime(real["report_date"], errors="coerce")
+            out[""] = when.groupby(real["ticker"].astype(str)).max().dropna().to_dict()
+            _history_key, _reporters = key, out
+        return _reporters
+
+
+def reporting(ticker: str, *, today: Optional[date] = None) -> bool:
+    """Has it reported in the last `config.SKIP_DOUBT_REPORT_DAYS` days,
+    according to any source?"""
+    try:
+        last = _reported().get("", {}).get(ticker)
+    except Exception as exc:                              # noqa: BLE001
+        log.debug("reporting(%s): %s", ticker, exc)
+        return False
+    day = pd.Timestamp(today or date.today())
+    return last is not None and last >= day - pd.Timedelta(days=config.SKIP_DOUBT_REPORT_DAYS)
+
 
 def hopeful(ticker: str, *, today: Optional[date] = None) -> bool:
     day = pd.Timestamp(today or date.today())

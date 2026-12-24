@@ -36,7 +36,7 @@ import logging
 import math
 import re
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlsplit
 
 import pandas as pd
 # curl_cffi.requests is API-compatible with `requests` — same Session,
@@ -58,6 +58,20 @@ _INTERSTITIAL_MARKERS = (
     "Pardon Our Interruption",
     "Request unsuccessful. Incapsula incident ID",
 )
+# 10.0.0 (BUG-9.7.2-02): a page this short that carries the bot check's script
+# and no `obj_data` is the check itself (219 characters on 2026-12-23), whatever
+# its wording. Real pages are 140,000 characters and up.
+_CHALLENGE_SCRIPT = "_Incapsula_Resource"
+_CHALLENGE_MAX_CHARS = 20_000
+
+# 10.0.0 (BUG-9.7.2-02): for a symbol Zacks doesn't know, zacks.com sends the
+# request on to its search page, and THAT page is behind the bot check. The
+# scraper followed, got the check, and called it a block; five such symbols in
+# a row (preferreds, foreign shares) ended the whole Zacks run, in the app and
+# in a scheduled refresh alike. The redirect is the answer; it isn't followed.
+_SEARCH_PATH = "/search.php"
+_MAX_REDIRECTS = 4
+UNKNOWN_SYMBOL = "Zacks does not know this symbol"
 
 # Failure-kind sentinels recorded on `ZacksSession.last_failure_kind`
 # after each `fetch()` call. None = success.
@@ -682,6 +696,32 @@ def get_zacks_profile_dir():
     return config.DATA_DIR / _ZACKS_PROFILE_DIRNAME
 
 
+# 10.0.0 (BUG-9.7.2-01): the only hosts this Firefox may reach. One Zacks page
+# pulled in some 300 connections to advertisers within half a minute - about as
+# many as this kind of home router allows a PC - and new connections failed for
+# the next 90 seconds, Zacks's own included. With only Zacks's content it takes
+# 13, and the check passes just the same. The captcha hosts are for its user:
+# they are asked for only when the page shows one.
+_BROWSER_HOSTS = ("zacks.com", "hcaptcha.com", "recaptcha.net", "www.google.com",
+                  "www.gstatic.com")
+
+
+def _only_these_hosts(hosts) -> str:
+    """The proxy rule (PAC) that lets Firefox reach `hosts` and nothing else."""
+    test = "||".join(f"h=='{h}'||dnsDomainIs(h,'.{h}')" for h in hosts)
+    return ("data:text/javascript,function FindProxyForURL(u,h){return (" + test
+            + ")?'DIRECT':'PROXY 127.0.0.1:9';}")
+
+
+_USER_JS_CONTENT += (
+    "// 10.0.0: load Zacks's own content only, not the advertisers'.\n"
+    'user_pref("network.proxy.type", 2);\n'
+    f'user_pref("network.proxy.autoconfig_url", "{_only_these_hosts(_BROWSER_HOSTS)}");\n'
+    'user_pref("network.proxy.failover_direct", false);\n'
+    'user_pref("network.proxy.allow_bypass", false);\n'
+)
+
+
 def ensure_zacks_profile_dir():
     """Create the profile dir + write user.js. Idempotent — safe to
     call every launch. Returns the resolved profile path."""
@@ -927,6 +967,15 @@ def launch_firefox_for_zacks_cookies(*, url: str = _ZACKS_REFRESH_URL):
     return proc.pid
 
 
+def _is_bot_check(text: str) -> bool:
+    """Is this page Imperva's check instead of Zacks's? Only asked about a
+    page without readable `obj_data`: real pages carry its script too."""
+    text = text or ""
+    return any(m in text for m in _INTERSTITIAL_MARKERS) or (
+        len(text) < _CHALLENGE_MAX_CHARS and _CHALLENGE_SCRIPT in text
+        and _OBJ_DATA_TOKEN not in text)
+
+
 def _parse_cookie_string(cookie_string: str) -> dict[str, str]:
     """Parse a 'key=value; key=value; ...' header value into a dict.
     Tolerant of whitespace + missing semicolons + duplicate keys (last wins)."""
@@ -1065,6 +1114,25 @@ class ZacksSession:
         log.info("ZacksSession refreshed with %d cookies", len(jar))
         return len(jar)
 
+    def _get(self, url: str):
+        """`(response, "")`, or `(None, where)` when zacks.com sends the
+        request on to its search page (`_SEARCH_PATH`), off zacks.com, or in
+        circles. Other redirects within zacks.com are followed."""
+        for _ in range(_MAX_REDIRECTS + 1):
+            resp = self._session.get(url, timeout=self._timeout, allow_redirects=False)
+            if resp.status_code not in (301, 302, 303, 307, 308):
+                return resp, ""
+            target = urljoin(url, resp.headers.get("Location") or "")
+            parts = urlsplit(target)
+            host = (parts.hostname or "").lower()
+            if parts.scheme != "https" or not (
+                    host == _ZACKS_DOMAIN_SUFFIX or host.endswith("." + _ZACKS_DOMAIN_SUFFIX)):
+                return None, host or "another address"
+            if parts.path.lower() == _SEARCH_PATH:
+                return None, _SEARCH_PATH
+            url = target
+        return None, "one address after another"
+
     def fetch(self, symbol: str, years: int = 5) -> Optional[list[dict]]:
         """Scrape one ticker's earnings history. Returns a list of quarter
         dicts in newest-first order, or None on any failure (timeout, HTTP
@@ -1074,6 +1142,9 @@ class ZacksSession:
         FAIL_* sentinel (or None on success) so the bulk-fill loop can
         distinguish Imperva blocks (count toward auto-pause) from
         coverage gaps (don't count).
+
+        10.0.0: FAIL_NOT_FOUND means Zacks said so - it sent the symbol on to
+        its search page (`UNKNOWN_SYMBOL`), or served empty tables.
         """
         if self._session is None:
             raise RuntimeError(
@@ -1092,7 +1163,7 @@ class ZacksSession:
         cutoff = pd.Timestamp.today().normalize() - pd.DateOffset(years=years)
 
         try:
-            resp = self._session.get(url, timeout=self._timeout, allow_redirects=True)
+            resp, elsewhere = self._get(url)
         except requests.RequestsError as exc:
             # NOT `requests.RequestException`. This module's `requests` is
             # curl_cffi's drop-in, which exports the base as `RequestsError`
@@ -1111,9 +1182,22 @@ class ZacksSession:
             self._set_failure(FAIL_NETWORK, type(exc).__name__)
             return None
 
+        if elsewhere == _SEARCH_PATH:
+            log.debug("[%s] sent on to the search page: not a Zacks symbol", symbol)
+            self._set_failure(FAIL_NOT_FOUND, UNKNOWN_SYMBOL)
+            return None
+        if elsewhere:
+            log.info("[%s] sent on to %s", symbol, elsewhere)
+            self._set_failure(FAIL_HTTP_ERROR, f"sent on to {elsewhere}")
+            return None
+
         if resp.status_code != 200:
             code = int(resp.status_code)
             self.last_status_code = code
+            if code in (403, 405) and _is_bot_check(resp.text):
+                log.info("[%s] HTTP %d with the bot check", symbol, code)
+                self._set_failure(FAIL_BLOCKED, f"Imperva, HTTP {code}")
+                return None
             if code == 429:
                 kind = FAIL_HTTP_429
             elif 400 <= code < 500:
@@ -1146,7 +1230,7 @@ class ZacksSession:
             # incident markers only appear on the block page; live
             # Zacks pages always have obj_data, so we never reach here
             # for them.
-            if any(marker in text for marker in _INTERSTITIAL_MARKERS):
+            if _is_bot_check(text):
                 log.debug("[%s] Imperva interstitial detected", symbol)
                 self._set_failure(FAIL_BLOCKED, "Imperva interstitial")
                 return None
@@ -1181,8 +1265,15 @@ class ZacksSession:
                 self._set_failure(FAIL_PARSE_ERROR, "obj_data unparseable")
                 return None
             else:
-                log.debug("[%s] obj_data not found in page (Zacks may not cover this ticker)", symbol)
-                self._set_failure(FAIL_NOT_FOUND, "no obj_data on page")
+                # 10.0.0 (BUG-9.7.2-03): a symbol Zacks doesn't know is sent
+                # to the search page, one it has no numbers for gets empty
+                # tables. A page without any is not an answer about the
+                # ticker: it used to be "not found", and skip-listed it.
+                log.info("[%s] a page without obj_data (%d characters)", symbol, len(text))
+                if text.strip():
+                    self._set_failure(FAIL_PARSE_ERROR, "no obj_data on page")
+                else:
+                    self._set_failure(FAIL_NETWORK, "an empty page")
                 return None
 
         eps_raw = obj_data.get(_EPS_KEY) or []

@@ -372,6 +372,7 @@ def _fill_via_zacks(
     resume_from_checkpoint: bool = False,
     keep_place: bool = False,
     on_silent_callback=None,
+    outcome: Optional[dict] = None,
 ) -> tuple[int, int]:
     """Common loop body for both bulk_fill_zacks and targeted_fill_zacks.
     Walks `tickers`, fetches each via a single shared ZacksSession,
@@ -387,8 +388,9 @@ def _fill_via_zacks(
     Imperva auto-pause: when `consec_error_limit` consecutive blocks occur
     with `on_block_callback` configured, invokes the callback — which is
     expected to block the worker thread until the user either refreshes
-    cookies (returns "continue") or aborts (returns "stop"). The callable
-    receives `(consec_count, session)`. When it returns "continue", the loop
+    cookies (returns "continue") or aborts (returns "stop"); "skip" leaves
+    those tickers and goes on (10.0.0: Zacks answered for a well-known company,
+    so it is not a block). The callable receives `(consec_count, session)`. When it returns "continue", the loop
     *rewinds to the first ticker in the failure window* and retries the
     entire window — every ticker that failed during the block almost
     certainly failed for the block, not for its own sake. "stop" exits the
@@ -445,6 +447,7 @@ def _fill_via_zacks(
             consec_error_limit=consec_error_limit,
             on_silent_callback=silent_cb,
             silent_limit=config.ZACKS_SILENT_LIMIT,
+            outcome=outcome,
         )
 
 
@@ -461,6 +464,7 @@ def bulk_fill_zacks(
     failed_cb=None,
     resume_from_checkpoint: bool = True,
     on_silent_callback=None,
+    outcome: Optional[dict] = None,
 ) -> tuple[int, int]:
     """Iterate every ticker in the universe and pull `years` of earnings
     history from Zacks. Returns (filled, errors). Long-running — at the
@@ -489,7 +493,7 @@ def bulk_fill_zacks(
         on_block_callback=on_block_callback,
         failed_cb=failed_cb,
         resume_from_checkpoint=resume_from_checkpoint, keep_place=True,
-        on_silent_callback=on_silent_callback,
+        on_silent_callback=on_silent_callback, outcome=outcome,
     )
 
 
@@ -505,6 +509,7 @@ def targeted_fill_zacks(
     consec_error_limit: int = 5,
     failed_cb=None,
     on_silent_callback=None,
+    outcome: Optional[dict] = None,
 ) -> tuple[int, int]:
     """Iterate only the provided gap_tickers list. The caller computes
     gaps as `universe ∩ (not blacklist)` minus the unique tickers in
@@ -520,7 +525,7 @@ def targeted_fill_zacks(
         consec_error_limit=consec_error_limit,
         on_block_callback=on_block_callback,
         failed_cb=failed_cb,
-        on_silent_callback=on_silent_callback,
+        on_silent_callback=on_silent_callback, outcome=outcome,
     )
 
 
