@@ -36,6 +36,7 @@ APP_RUNS_MAX_RUNS = 300
 APP_RUNS_MAX_BYTES = 5 * 1024 ** 3
 SETTINGS_KEY = "app_runs/enabled"
 _last_thread: Optional[threading.Thread] = None       # tests join it
+_given: set = set()       # the file names given out; a save may not have begun yet
 
 
 def app_runs_dir() -> Path:
@@ -47,8 +48,17 @@ def _slug(name: str) -> str:
 
 
 def run_path(name: str, source: str, when: Optional[datetime] = None) -> Path:
+    """The file for a run. 10.0.0: never one that was given out before - two runs
+    of one name that finished in the same second shared a file, and the first was
+    gone."""
     when = when or datetime.now()
-    return app_runs_dir() / f"{when:%Y%m%d-%H%M%S}_{source}_{_slug(name)}{runfile.SUFFIX}"
+    stem = f"{when:%Y%m%d-%H%M%S}_{source}_{_slug(name)}"
+    n, path = 1, app_runs_dir() / f"{stem}{runfile.SUFFIX}"
+    while path in _given or path.exists():
+        n += 1
+        path = app_runs_dir() / f"{stem}_{n}{runfile.SUFFIX}"
+    _given.add(path)
+    return path
 
 
 def enabled(win) -> bool:

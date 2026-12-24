@@ -33,7 +33,21 @@ def _frames(spec=None):
 
 
 def _finish(win, frames, order, *, lookup=False):
-    """What the scan worker's completion does, without a real worker."""
+    """What the scan worker's completion does, without a real worker. Returns
+    the file the run was saved in (None: it wasn't). Not "the newest file": an
+    earlier test's save may end after this one's."""
+    paths, real = [], AR.run_path
+    AR.run_path = lambda *a, **k: paths.append(real(*a, **k)) or paths[-1]
+    try:
+        _complete(win, frames, order, lookup)
+    finally:
+        AR.run_path = real
+    if paths:
+        AR._last_thread.join(30)
+    return paths[-1] if paths else None
+
+
+def _complete(win, frames, order, lookup):
     win._worker = types.SimpleNamespace(_stop=threading.Event())
     result = types.SimpleNamespace(period_results=frames, period_order=order, lookup=lookup,
                                    errors=[], period_reports={}, period_outcomes={})
@@ -269,10 +283,8 @@ def test_the_watcher_reports_each_record_once(window, monkeypatch, tmp_path):
 def test_a_reopened_run_looks_exactly_like_the_live_one(window, tmp_path_factory):
     _select(window, "gain 1m3m")
     frames, order, out = _frames()
-    _finish(window, frames, order)
+    path = _finish(window, frames, order)
     live = _cells(window)
-    AR._last_thread and AR._last_thread.join(30)
-    path = max(AR.app_runs_dir().glob("*.tsfh.parquet"), key=lambda p: p.stat().st_mtime_ns)
     # Something else on screen first, then open the saved run.
     other, oorder, _ = _frames({"spec_version": 1, "base": {"preset": "custom only"}})
     _finish(window, other, oorder)
@@ -294,9 +306,7 @@ def test_a_reopened_run_looks_exactly_like_the_live_one(window, tmp_path_factory
 def test_load_its_settings_and_a_new_run_ends_the_view(window):
     _select(window, "gain 1m3m")
     frames, order, _o = _frames()
-    _finish(window, frames, order)
-    AR._last_thread and AR._last_thread.join(30)
-    path = max(AR.app_runs_dir().glob("*.tsfh.parquet"), key=lambda p: p.stat().st_mtime_ns)
+    path = _finish(window, frames, order)
     from trade_scanner_fh.gui import run_spec_actions as RSA
     saved_spec = RSA.spec_from_window(window)
     _select(window, "custom only")

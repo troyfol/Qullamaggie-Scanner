@@ -35,10 +35,8 @@ def _saved_run(window, rules):
     _select(window, "gain 1m3m")
     window._apply_color_rules(rules, rerender=False)
     frames, order, _out = _frames()
-    _finish(window, frames, order)
-    cells = _cells(window)
-    AR._last_thread and AR._last_thread.join(30)
-    return sorted(AR.app_runs_dir().glob("*.tsfh.parquet"))[-1], cells, frames, order
+    path = _finish(window, frames, order)
+    return path, _cells(window), frames, order
 
 
 def test_a_saved_run_shows_with_its_own_rules_and_leaves_the_windows_alone(window):

@@ -131,3 +131,14 @@ def test_the_settings_switch(window):
 def test_tests_never_write_beside_the_real_data_folder():
     from trade_scanner_fh import config
     assert AR.app_runs_dir() != config.DATA_DIR.parent / AR.DIR_NAME
+
+
+def test_runs_of_one_name_in_one_second_get_a_file_each(tmp_path, monkeypatch):
+    from datetime import datetime
+    monkeypatch.setattr(AR, "app_runs_dir", lambda: tmp_path)
+    at = datetime(2026, 12, 23, 22, 7, 48)
+    names = [AR.run_path("gain 1m3m", "window", at).name for _ in range(3)]   # none is written yet
+    assert names == [f"20261223-220748_window_gain_1m3m{n}{RF.SUFFIX}" for n in ("", "_2", "_3")]
+    monkeypatch.setattr(AR, "_given", set())
+    (tmp_path / names[0]).write_bytes(b"x")
+    assert AR.run_path("gain 1m3m", "window", at).name == names[1], "an earlier session's file"
