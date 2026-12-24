@@ -350,3 +350,30 @@ def test_refresh_state_is_untouched_by_a_hung_step(tmp_parquets, quick):
     run = _run()
     run.step("nasdaq", "Nasdaq calendar", lambda r, st: r.stop_event.wait(5))
     assert refresh_state.get_stamp(refresh_state.NASDAQ) is None
+
+
+def test_the_prices_are_asked_again_after_another_step_hung(tmp_parquets, quick):
+    """Giving a step up sets the stop signal the price update was started with;
+    its second try, later the same night, has to listen to the new one."""
+    run = _run()
+    seen = []
+
+    class Prices:
+        empty_day, empty_left, work_left = None, [], 3
+        _stop = run.stop_event
+
+        def try_again(self):
+            seen.append(self._stop.is_set())
+            self.work_left = 0
+    run.prices = Prices()
+    run.step("nasdaq", "Nasdaq calendar", lambda r, st: time.sleep(3))
+    assert Prices._stop.is_set() and not run.stop_event.is_set()
+    refresh._retry_empty_prices(run)
+    assert seen == [False] and run.steps[-1].status == "ok"
+
+
+@pytest.mark.parametrize("counts, short", [
+    ({"filled": 3, "errors": 1}, False), ({"silent": True}, True), ({"blocked": True}, True),
+    ({"skipped": "no cookies"}, True), ({"no_answer": True}, True), ({"silent": False}, False)])
+def test_when_a_source_fell_short(counts, short):
+    assert refresh._fell_short(counts) is short

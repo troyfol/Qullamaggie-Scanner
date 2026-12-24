@@ -672,6 +672,7 @@ def _empty_prices(run: Run, st: Step, *, wait: bool):
     OHLCV_EMPTY_RETRY_MAX_HOURS (owner, 2026-12-19). What is left then waits
     for the next update, which fetches it whatever the clock says."""
     upd, first = run.prices, run.prices.work_left
+    upd._stop = run.stop_event            # a step that hung gave the run a new one
     day = upd.empty_day
     what = f"{day} price" if day else "price"
     every = max(1.0, float(config.OHLCV_EMPTY_RETRY_EVERY_MIN) * 60.0)
@@ -998,6 +999,12 @@ def _run_source(run: Run, key: str, symbols: list, skip: set, mode: str, out: di
     return out
 
 
+def _fell_short(counts: dict) -> bool:
+    """Did a source's fill end without asking for everything, or without an
+    answer for much of it? Its step is a warning then."""
+    return any(counts.get(k) for k in ("blocked", "silent", "skipped", "no_answer"))
+
+
 def _dates_after_a_crash(symbols: list) -> None:
     """The app's Zacks worker does this too: a fill that raised had saved rows
     as it went, but never reached the step that takes their report dates."""
@@ -1100,7 +1107,7 @@ def _earnings(run: Run, st: Step, *, sources: Optional[tuple] = None):
     st.summary = f"{len(candidates):,} due; " + ", ".join(parts)
     if any(r.get("error") for r in results.values()):
         st.status = "failed"
-    elif any(r.get("blocked") or r.get("skipped") or r.get("no_answer") for r in results.values()):
+    elif any(_fell_short(r) for r in results.values()):
         st.status = "warning"
 
 
@@ -1126,14 +1133,13 @@ def _zacks_again(run: Run, st: Step):
     run.save_skips()
     st.counts = r
     st.summary = f"{len(syms):,} asked again, {r.get('filled', 0):,} filled"
-    if r.get("blocked") or r.get("silent") or r.get("no_answer") or r.get("skipped"):
+    if _fell_short(r):
         st.status = "warning"
         return
     for msg in run.zacks_warnings:        # it is put right
         run.unwarn(msg)
     if run.zacks_step is not None and run.zacks_step.status == "warning" and not any(
-            x.get("blocked") or x.get("skipped") or x.get("no_answer")
-            for k, x in (run.zacks_step.counts.get("sources") or {}).items() if k != "zacks"):
+            _fell_short(x) for k, x in (run.zacks_step.counts.get("sources") or {}).items() if k != "zacks"):
         run.zacks_step.status = "ok"
 
 
@@ -1167,7 +1173,7 @@ def _source(run: Run, st: Step, key: str):
     st.counts = r
     st.summary = f"{label}: {r.get('tickers', 0):,} ticker(s), {r.get('filled', 0)} filled, " \
                  f"{r.get('errors', 0)} errors"
-    if r.get("blocked") or r.get("skipped") or r.get("no_answer"):
+    if _fell_short(r):
         st.status = "warning"
 
 
