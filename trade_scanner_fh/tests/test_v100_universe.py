@@ -223,6 +223,37 @@ def test_no_sec_address_is_a_choice_not_a_failure(src, monkeypatch):
     assert "SECA" not in _make(src) and tu.incomplete_sources() == {}
 
 
+def test_an_address_that_cannot_be_read_is_not_a_choice(src, monkeypatch):
+    _make(src)
+    monkeypatch.setattr(config, "sec_contact_is_configured", lambda: False)
+    monkeypatch.setattr(config, "sec_contact_unreadable", lambda: True)
+    assert "SECA" in _make(src) and set(tu.incomplete_sources()) == {"sec_edgar"}
+
+
+def test_when_the_address_counts_as_unreadable(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    assert not config.sec_contact_unreadable(), "no file: not set"
+    (tmp_path / "sec_contact.txt").write_text("a@b.c", encoding="utf-8")
+    assert not config.sec_contact_unreadable()
+
+    def held(self, *a, **k):
+        raise PermissionError(13, "in use")
+    monkeypatch.setattr(type(tmp_path), "read_text", held)
+    assert config.sec_contact_unreadable()
+
+
+def test_checking_the_new_tickers_keeps_what_is_known_of_the_sources(src, monkeypatch):
+    """Tickers the check refused are not the sources that are missing."""
+    _make(src)
+    monkeypatch.setattr(tu, "_validate_via_yfinance", lambda syms: (set(), set(syms)))
+    monkeypatch.setattr(config, "FAILED_TICKERS_LOG", src.csv.parent / "failed.log")
+    src.down = {"sec"}
+    src.github.add("NEWHUB")
+    df = tu.refresh_universe(force=True)
+    assert "NEWHUB" not in set(df["symbol"]) and "SECA" in set(df["symbol"])
+    assert set(tu.incomplete_sources()) == {"sec_edgar"}
+
+
 def test_nasdaqs_own_listings_are_in_the_main_list_too(src):
     _make(src)
     src.down = {"nasdaqlisted.txt"}

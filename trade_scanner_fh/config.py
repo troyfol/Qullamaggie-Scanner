@@ -668,6 +668,18 @@ def sec_contact_is_configured() -> bool:
     return bool(email) and "@" in email and email != "your.email@example.com"
 
 
+def sec_contact_unreadable() -> bool:
+    """Is there a contact file that can't be read right now? Then the SEC source
+    is missing, not switched off (10.0.0)."""
+    try:
+        path = _sec_contact_path()
+        if path.exists():
+            path.read_text(encoding="utf-8")
+        return False
+    except (OSError, ValueError):
+        return True
+
+
 def get_sec_user_agent() -> str:
     """Build the User-Agent string for SEC EDGAR requests."""
     return f"{SEC_USER_AGENT_PRODUCT} {get_sec_contact_email()}"

@@ -284,6 +284,9 @@ def _fetch_sec_edgar() -> Optional[set]:
     empty set is returned — the other universe sources still run.
     """
     if not config.sec_contact_is_configured():
+        if config.sec_contact_unreadable():      # 10.0.0: a file in use is no choice
+            log.warning("SEC EDGAR: the contact email could not be read.")
+            return None
         log.warning(
             "SEC EDGAR: skipped — no contact email configured. Set one via "
             "Settings → Set SEC Contact Email… (or the %s environment "
@@ -772,19 +775,19 @@ def refresh_universe(
             combined["validated"] = combined["symbol"].isin(prev_syms)
 
             if new_tickers:
-                valid, failed = _validate_via_yfinance(sorted(new_tickers))
+                valid, refused = _validate_via_yfinance(sorted(new_tickers))
                 combined.loc[combined["symbol"].isin(valid), "validated"] = True
-                combined.loc[combined["symbol"].isin(failed), "validated"] = False
+                combined.loc[combined["symbol"].isin(refused), "validated"] = False
                 log.info("Validation: %d valid, %d failed out of %d new",
-                         len(valid), len(failed), len(new_tickers))
-                _log_failed_tickers(failed)
+                         len(valid), len(refused), len(new_tickers))
+                _log_failed_tickers(refused)
         else:
             # Full validation
             log.info("Full validation pass for %d tickers ...", len(combined))
-            valid, failed = _validate_via_yfinance(combined["symbol"].tolist())
+            valid, refused = _validate_via_yfinance(combined["symbol"].tolist())
             combined["validated"] = combined["symbol"].isin(valid)
-            log.info("Validation complete: %d valid, %d failed", len(valid), len(failed))
-            _log_failed_tickers(failed)
+            log.info("Validation complete: %d valid, %d failed", len(valid), len(refused))
+            _log_failed_tickers(refused)
 
         # Keep only validated
         before_val = len(combined)
