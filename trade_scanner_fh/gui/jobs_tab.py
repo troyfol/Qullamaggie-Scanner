@@ -177,8 +177,8 @@ class JobEntryDialog(QDialog):
         self.combo_mode = QComboBox()
         form.addRow("Mode:", self.combo_mode)
         self.chk_no_sweeps = QCheckBox(
-            "Leave out the weekly Finviz sweeps (attributes ~11 h, revisions ~5 h, run "
-            "when due)")
+            "Leave out the weekly Finviz sweep (attributes, estimate revisions and new "
+            "quarters, ~11 h, run when due)")
         form.addRow("", self.chk_no_sweeps)
         self.chk_bulk = QCheckBox(
             "Run a bulk-sized earnings refresh (over 1,000 tickers) instead of skipping it")

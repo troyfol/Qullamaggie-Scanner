@@ -19,8 +19,8 @@ V9 = ("adx", "range_pct", "range_stair", "base_pos", "bbw_pct", "ud_vol", "rs_li
 EXAMPLES = Path(__file__).resolve().parents[2] / "docs" / "examples"
 
 
-def test_the_version_is_9_7_0():
-    assert __version__ == "9.7.2"
+def test_the_version_is_10_0_0():
+    assert __version__ == "10.0.0"
 
 
 @pytest.mark.parametrize("key", V9)

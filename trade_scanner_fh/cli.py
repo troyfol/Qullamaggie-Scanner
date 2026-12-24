@@ -620,7 +620,7 @@ def build_parser() -> argparse.ArgumentParser:
     rf.add_argument("--with-finnhub", action="store_true",
                     help="include Finnhub in the earnings smart refresh")
     rf.add_argument("--no-sweeps", action="store_true",
-                    help="daily: leave out the weekly finviz attribute / revisions sweeps")
+                    help="daily: leave out the weekly finviz sweep (attributes, estimate revisions, quarters)")
     rf.add_argument("--no-handoff", action="store_true",
                     help="refuse (exit 3) instead of handing the refresh to an open app; "
                          "a scheduled refresh runs without the app")
@@ -668,7 +668,7 @@ def build_parser() -> argparse.ArgumentParser:
     dr.add_argument("--name", default="Daily refresh", help='the job\'s name (default '
                                                             '"Daily refresh")')
     dr.add_argument("--no-sweeps", action="store_true",
-                    help="leave out the weekly finviz attribute / revisions sweeps")
+                    help="leave out the weekly finviz sweep (attributes, estimate revisions, quarters)")
     dr.add_argument("--allow-bulk", action="store_true",
                     help="run a bulk-sized earnings smart refresh instead of skipping it")
     dr.add_argument("--no-prompt", action="store_true",
