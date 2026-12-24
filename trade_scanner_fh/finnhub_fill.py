@@ -446,6 +446,7 @@ def _fill_via_finnhub(
     failed_cb=None,
     delay_sec: float = 0.0,
     resume_from_checkpoint: bool = False,
+    keep_place: bool = False,
 ) -> tuple[int, int]:
     """Common loop body for bulk_fill_finnhub / gap_fill_finnhub /
     spot_fill_finnhub — delegates to ``fill_framework.run_fill_loop``,
@@ -525,7 +526,7 @@ def _fill_via_finnhub(
         on_empty_identified=on_etf_identified,
         failed_cb=failed_cb,
         delay_sec=delay_sec,
-        resume_from_checkpoint=resume_from_checkpoint,
+        resume_from_checkpoint=resume_from_checkpoint, keep_place=keep_place,
         on_block_pause=_probe_key_after_pause,
     )
 
@@ -570,6 +571,7 @@ def bulk_fill_finnhub(
         on_etf_identified=on_etf_identified,
         failed_cb=failed_cb,
         resume_from_checkpoint=resume_from_checkpoint,
+        keep_place=True,
     )
 
 

@@ -240,6 +240,9 @@ class _FetchResult:
     # this fetch's history was merged in; None when the page carried no
     # `earningsRevisionsData` (not a failure) or the write did not happen.
     revisions_rows: Optional[int] = None
+    # 10.0.0: finviz's definitive "no such ticker" page (`is_empty` is then
+    # set too; an ETF's page is empty without this).
+    not_found: bool = False
 
 
 def _fetch_one_ticker(
@@ -302,6 +305,7 @@ def _fetch_one_ticker(
         kind = finviz_client.last_failure_kind()
         if kind == finviz_client.FAIL_EMPTY:
             out.is_empty = True
+            out.not_found = finviz_client.last_not_found()
         out.failure = kind
         return out
     if not data:
@@ -493,6 +497,7 @@ def _fill_via_finviz(
     on_empty_identified=None,
     failed_cb=None,
     resume_from_checkpoint: bool = False,
+    keep_place: bool = False,
 ) -> tuple[int, int]:
     """Common loop body for bulk / gap / spot finviz fills — delegates to
     ``fill_framework.run_fill_loop``, with finviz's next-date pipeline
@@ -555,6 +560,7 @@ def _fill_via_finviz(
         append_raw_rows=lambda rows, rid: earnings_raw.append_finviz_rows(rows, rid),
         raw_label="Finviz",
         warn_on_fetch_failure=True,
+        neutral_failure_kinds=(finviz_client.FAIL_UNCLEAR,),
     )
     return fill_framework.run_fill_loop(
         spec, tickers, blacklist,
@@ -564,7 +570,7 @@ def _fill_via_finviz(
         on_block_callback=on_block_callback,
         on_empty_identified=on_empty_identified,
         failed_cb=failed_cb,
-        resume_from_checkpoint=resume_from_checkpoint,
+        resume_from_checkpoint=resume_from_checkpoint, keep_place=keep_place,
         after_fetch=_capture_next_date,
         persist_extra=_persist_next_dates,
         after_finalize=_reconcile_next_only,
@@ -605,6 +611,7 @@ def bulk_fill_finviz(
         on_empty_identified=on_empty_identified,
         failed_cb=failed_cb,
         resume_from_checkpoint=resume_from_checkpoint,
+        keep_place=True,
     )
 
 

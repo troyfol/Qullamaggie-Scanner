@@ -51,6 +51,7 @@ _PERMANENT = frozenset({
 # A property of the moment: retry later, do not skip-list.
 _TRANSIENT = frozenset({
     "network", "server_error", "rate_limited", "http_5xx", "http_429",
+    "unclear_404",
 })
 
 # A property of the source. Skip-listing these blames the ticker for our
@@ -114,8 +115,10 @@ GROUP_HINT: dict = {
 # Per-kind one-liners. Keys are the shared sentinel strings.
 KIND_HELP: dict = {
     "not_found": "No earnings tables on the page — Zacks does not cover it.",
-    "empty": "200 OK with no earnings payload (ETF / fund / pre-IPO), or a "
-             "404 for a delisted symbol.",
+    "empty": "200 OK with no earnings payload (ETF / fund / pre-IPO), or the "
+             "'not found' page of a delisted symbol.",
+    "unclear_404": "404 without the 'not found' text, so not an answer about "
+                   "the ticker.",
     "forbidden": "403 — outside the account's plan or access denied.",
     "rejected_symbol": "Refused by our own URL allowlist; never requested.",
     "http_4xx": "4xx other than 429 — gone or denied.",

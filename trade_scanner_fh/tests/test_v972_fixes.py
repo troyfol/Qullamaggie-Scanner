@@ -217,7 +217,9 @@ def test_a_new_connection_that_helps_loses_no_ticker(tmp_parquets, monkeypatch):
 def test_answers_or_blocks_break_the_no_answer_streak(tmp_parquets, monkeypatch):
     zk = Zacks(monkeypatch, ["net"] * 4 + ["ok"] + ["net"] * 4 + ["ok"] + ["net"] * 4, then="ok")
     run, out = _fill(TWENTY)
-    assert zk.reconnects == 0 and out["filled"] == 8 and out["errors"] == 12
+    # 10.0.0: the 12 one-off timeouts are asked again at the end of the list.
+    assert zk.reconnects == 0 and out["filled"] == 20 and out["errors"] == 0
+    assert len(zk.fetched) == 32 and not out.get("failures")
     zk = Zacks(monkeypatch, ["net"] * 4 + ["block"] + ["net"] * 4, then="ok")
     _run, out = _fill(TWENTY)
     assert zk.reconnects == 0 and zk.renewals == 0

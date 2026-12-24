@@ -370,6 +370,7 @@ def _fill_via_zacks(
     on_block_callback=None,
     failed_cb=None,
     resume_from_checkpoint: bool = False,
+    keep_place: bool = False,
     on_silent_callback=None,
 ) -> tuple[int, int]:
     """Common loop body for both bulk_fill_zacks and targeted_fill_zacks.
@@ -440,7 +441,7 @@ def _fill_via_zacks(
             flush_every=flush_every, label=label,
             on_block_callback=block_cb, failed_cb=failed_cb,
             delay_sec=delay_sec,
-            resume_from_checkpoint=resume_from_checkpoint,
+            resume_from_checkpoint=resume_from_checkpoint, keep_place=keep_place,
             consec_error_limit=consec_error_limit,
             on_silent_callback=silent_cb,
             silent_limit=config.ZACKS_SILENT_LIMIT,
@@ -487,7 +488,7 @@ def bulk_fill_zacks(
         consec_error_limit=consec_error_limit,
         on_block_callback=on_block_callback,
         failed_cb=failed_cb,
-        resume_from_checkpoint=resume_from_checkpoint,
+        resume_from_checkpoint=resume_from_checkpoint, keep_place=True,
         on_silent_callback=on_silent_callback,
     )
 

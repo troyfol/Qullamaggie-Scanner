@@ -58,6 +58,7 @@ FAIL_SERVER = "server_error"      # 5xx — transient upstream failure
 FAIL_NETWORK = "network"          # connection / timeout / DNS / non-200
 FAIL_PARSE = "parse_error"        # earningsData found but un-parseable JSON
 FAIL_TOO_LARGE = "too_large"      # response exceeded FINVIZ_MAX_RESPONSE_BYTES
+FAIL_UNCLEAR = "unclear_404"      # a 404 without finviz's "not found" text
 
 _LAST_FAILURE_KIND: Optional[str] = None
 
@@ -71,6 +72,16 @@ def last_failure_kind() -> Optional[str]:
 def _set_failure(kind: Optional[str]) -> None:
     global _LAST_FAILURE_KIND
     _LAST_FAILURE_KIND = kind
+
+
+# 10.0.0: did finviz say, in so many words, that it has no such ticker?
+_last_not_found = False
+
+
+def last_not_found() -> bool:
+    """True when the last fetch got finviz's definitive "no such ticker" page
+    (`finviz_snapshot.is_ticker_not_found`). Valid until the next fetch."""
+    return _last_not_found
 
 
 # Snapshot scavenged from the most recent successful fetch. Same
@@ -297,7 +308,8 @@ def fetch_earnings(symbol: str, *, timeout: float = 25.0) -> Optional[list[dict]
     # fill takes a hand-typed symbol that never passed through the universe
     # filter at all. quote() then encodes whatever the allowlist permits
     # (`$` and `^` are legal in a query value but must not be raw).
-    global _last_earnings_date, _last_revisions, _last_annual
+    global _last_earnings_date, _last_revisions, _last_annual, _last_not_found
+    _last_not_found = False
     _set_snapshot(None)
     _set_categories(None)
     _last_earnings_date = None
@@ -337,8 +349,16 @@ def fetch_earnings(symbol: str, *, timeout: float = 25.0) -> Optional[list[dict]
         # failure: this lets the fill loop blacklist the symbol and, more
         # importantly, keeps a cluster of dead tickers from counting toward
         # the consecutive-block streak and tripping the auto-backoff.
-        log.debug("finviz 404 (not covered) on %s", sym)
-        _set_failure(FAIL_EMPTY)
+        #
+        # 10.0.0 (BUG-9.7.2-10): only with the page's own "not found" text. A
+        # bare 404 (a routing blip) says nothing about the ticker, and used to
+        # put it on the skip list for 90 days.
+        from .finviz_snapshot import is_ticker_not_found
+        _last_not_found = is_ticker_not_found(sc, r.text or "")
+        if not _last_not_found:
+            log.warning("finviz: 404 without its 'not found' text for %s - not taken as "
+                        "an answer", sym)
+        _set_failure(FAIL_EMPTY if _last_not_found else FAIL_UNCLEAR)
         return None
     if sc != 200:
         log.debug("finviz returned %d on %s", sc, sym)

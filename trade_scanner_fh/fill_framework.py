@@ -41,6 +41,8 @@ import pandas as pd
 
 from . import config
 from . import earnings_raw
+from . import failure_kinds
+from . import net
 
 # Module-level logger. Most functions here take a caller-supplied `log`
 # (which shadows this inside those functions, deliberately — each fill worker
@@ -55,6 +57,25 @@ log = logging.getLogger("scanner.earnings_history")
 # FAIL_PARSE_ERROR are all this string). The parse-failure spike alarm
 # in `run_fill_loop` keys on it.
 PARSE_FAILURE_KIND = "parse_error"
+
+
+# 10.0.0: the kind every client uses for "no answer at all".
+NETWORK_KIND = "network"
+
+
+def pause(seconds: float, stopped: Callable[[], bool]) -> bool:
+    """Wait `seconds`, or until `stopped()`; returns whether it was stopped.
+
+    10.0.0 (BUG-9.7.2-12): the block pauses were one long sleep, so Cancel
+    during one took up to 30 minutes to do anything."""
+    left = float(seconds)
+    while left > 0:
+        if stopped():
+            return True
+        step = min(config.STOP_CHECK_SEC, left)
+        time.sleep(step)
+        left -= step
+    return stopped()
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -358,6 +379,10 @@ class FillSpec:
     # stopped answering was asked ticker after ticker: 78 x 20 s on 2026-12-20.
     # A streak of these reaching `silent_limit` calls `on_silent_callback`.
     silent_failure_kinds: Optional[tuple[str, ...]] = None
+    # 10.0.0: failure kinds that are an answer, but not a clear one (finviz: a
+    # 404 without its "not found" text). They end a block streak instead of
+    # counting toward it, and never reach a skip list.
+    neutral_failure_kinds: tuple[str, ...] = ()
 
 
 def run_fill_loop(
@@ -375,6 +400,7 @@ def run_fill_loop(
     failed_cb=None,
     delay_sec: float = 0.0,
     resume_from_checkpoint: bool = False,
+    keep_place: bool = False,
     after_fetch=None,
     persist_extra=None,
     after_finalize=None,
@@ -413,6 +439,15 @@ def run_fill_loop(
             ``spec.silent_failure_kinds``; "stop" ends the run, anything else
             retries those tickers (after a new connection, say).
 
+    10.0.0 (BUG-9.7.2-12), for every source:
+        * a lost internet connection is waited out (`net.wait_online`) and the
+          tickers it cost are asked again; it never counts as a block;
+        * a one-off failure (a timeout, a server error) is asked once more at
+          the end of the list before it is reported;
+        * a stop is honoured during a pause;
+        * only a bulk run (``keep_place``) writes the checkpoint, and it is
+          cleared only when the list was finished.
+
     Returns ``(filled_count, error_count)``. ``filled_count`` counts
     every ticker that produced at least one history row written to
     disk; ``error_count`` counts every ticker that failed (including
@@ -420,6 +455,10 @@ def run_fill_loop(
     """
     log = spec.log
     mod = spec.module
+    keep_place = keep_place or resume_from_checkpoint
+
+    def _stopped() -> bool:
+        return bool(stop_flag and stop_flag[0])
 
     def _cfg(suffix: str):
         # Read block constants through config at call time so tests can
@@ -493,6 +532,8 @@ def run_fill_loop(
     silent_on = bool(silent_kinds) and on_silent_callback is not None and bool(silent_limit)
     consec_silent = 0
     first_silent_idx: Optional[int] = None
+    consec_net = 0                    # 10.0.0: failures without any answer
+    first_net_idx: Optional[int] = None
 
     # Parse-failure spike alarm (B2): fetch attempts vs. parse_error
     # classifications across the run. A spiking fraction means the
@@ -501,7 +542,16 @@ def run_fill_loop(
     # being cleared so the run can resume once the parser is fixed.
     spike_attempts = 0
     spike_parse_fails = 0
-    spike_halted = False
+    halted = False                    # ended before the list did (a block, a key ...)
+
+    # 10.0.0: one-off failures, asked again at the end of the list.
+    held: dict[str, tuple] = {}       # {ticker: (kind, result)}, not reported yet
+    second_try = False
+
+    def _may_retry(kind: Optional[str]) -> bool:
+        return (not second_try and kind is not None
+                and (failure_kinds.classify(kind) == failure_kinds.TRANSIENT
+                     or (kind == "blocked" and not callback_mode)))
 
     def _flush_raw():
         if not raw_pending:
@@ -542,16 +592,39 @@ def run_fill_loop(
             return False
         if persist_extra is not None:
             persist_extra()
-        mod._save_checkpoint(Checkpoint(
-            run_id=run_id,
-            started_at=datetime.now().isoformat(timespec="seconds"),
-            completed=sorted(completed),
-        ))
+        # 10.0.0: a gap or smart fill used to write this file too, over the
+        # resume place of a bulk run that had been stopped.
+        if keep_place:
+            mod._save_checkpoint(Checkpoint(
+                run_id=run_id,
+                started_at=datetime.now().isoformat(timespec="seconds"),
+                completed=sorted(completed),
+            ))
         return True
 
     i = 0
-    while i < total:
-        if stop_flag and stop_flag[0]:
+    while True:
+        if i >= total:
+            # 10.0.0: the end of the list. What failed once for a passing
+            # reason is asked again before it is reported as failed.
+            again = [s for s in held if s not in completed]
+            if second_try or not again or _stopped():
+                break
+            second_try = True
+            log.info("%s: asking %d ticker(s) that failed once again", label, len(again))
+            if pause(config.FILL_SECOND_TRY_PAUSE_SEC, _stopped):
+                break
+            if (any(held[s][0] == NETWORK_KIND for s in again)
+                    and not net.wait_online(pause=lambda s: pause(s, _stopped))):
+                halted = True
+                break
+            errors = max(0, errors - len(again))
+            consec_errors, first_fail_idx = 0, None
+            consec_silent, first_silent_idx = 0, None
+            consec_net, first_net_idx = 0, None
+            work.extend(again)
+            total = len(work)
+        if _stopped():
             log.info("%s: stopped at %d/%d", label, i, total)
             break
 
@@ -566,6 +639,13 @@ def run_fill_loop(
         spike_attempts += 1
         if result.failure == PARSE_FAILURE_KIND:
             spike_parse_fails += 1
+
+        if result.failure == NETWORK_KIND:
+            consec_net += 1
+            if first_net_idx is None:
+                first_net_idx = i
+        else:
+            consec_net, first_net_idx = 0, None
 
         if silent_kinds:
             if result.failure in silent_kinds:
@@ -612,6 +692,7 @@ def run_fill_loop(
             log.error(spec.halt_log_message, label)
             _report_failure(sym, result.failure, result)
             errors += 1
+            halted = True
             break
         elif result.failure in spec.skip_failure_kinds:
             # Permanent per-ticker coverage gap the source reports as a hard
@@ -637,7 +718,8 @@ def run_fill_loop(
             # parse / forbidden) — counts toward the block streak, unless the
             # spec names the only kinds that do (Zacks: Imperva blocks).
             errors += 1
-            if (spec.streak_failure_kinds is None
+            if result.failure not in spec.neutral_failure_kinds and (
+                    spec.streak_failure_kinds is None
                     or result.failure in spec.streak_failure_kinds):
                 consec_errors += 1
                 if first_fail_idx is None:
@@ -648,7 +730,11 @@ def run_fill_loop(
             if spec.warn_on_fetch_failure:
                 log.warning("%s: %s → fetch failure (kind=%s, consec=%d)",
                             label, sym, result.failure or "unknown", consec_errors)
-            _report_failure(sym, result.failure or "unknown", result)
+            if _may_retry(result.failure):
+                held[sym] = (result.failure, result)      # asked again at the end
+            else:
+                held.pop(sym, None)
+                _report_failure(sym, result.failure or "unknown", result)
 
         if progress_cb:
             progress_cb(i + 1, total)
@@ -672,7 +758,7 @@ def run_fill_loop(
                 spike_parse_fails * 100.0 / spike_attempts,
                 spec.page_format_label,
             )
-            spike_halted = True
+            halted = True
             break
 
         # Per-N flush. `pending` is cleared only once the flush reached disk:
@@ -689,6 +775,24 @@ def run_fill_loop(
             log.info("%s: %d/%d processed (%d filled, %d errors, %d blocks)",
                      label, i + 1, total, filled, errors, blocks_so_far)
 
+        # 10.0.0 (BUG-9.7.2-12): several requests in a row without an answer.
+        # When this PC has no internet, wait for it and ask those again:
+        # nobody blocked us, and there is nothing to pause or give up for.
+        if (consec_net and consec_net % config.FILL_NET_CHECK_AFTER == 0
+                and not net.online()):
+            if pending and _persist_progress():
+                pending = {}
+            if not net.wait_online(pause=lambda s: pause(s, _stopped)):
+                halted = True
+                break
+            errors = max(0, errors - consec_net)
+            i = first_net_idx
+            consec_net, first_net_idx = 0, None
+            consec_errors, first_fail_idx = 0, None
+            consec_silent, first_silent_idx = 0, None
+            log.info("%s: the connection is back, asking again from ticker %d", label, i + 1)
+            continue
+
         # 9.7.2 (BUG-9.7.1-03): the source stopped answering. The callback
         # tries once more (a new connection) or ends the run; either way it
         # is no longer 20 s of waiting per ticker for the rest of the list.
@@ -697,12 +801,14 @@ def run_fill_loop(
             decision = on_silent_callback(consec_silent)
             if decision == "stop":
                 log.info("%s: stopped at %d/%d - no answer", label, i + 1, total)
+                halted = True
                 break
             rewind = consec_silent
             errors = max(0, errors - rewind)
             i = first_silent_idx if first_silent_idx is not None else i
             consec_silent, first_silent_idx = 0, None
             consec_errors, first_fail_idx = 0, None
+            consec_net, first_net_idx = 0, None
             log.info("%s: asking the %d ticker(s) that got no answer again (i=%d)",
                      label, rewind, i)
             if progress_cb:
@@ -724,6 +830,7 @@ def run_fill_loop(
                 if decision == "stop":
                     log.info("%s: block callback returned 'stop' at %d/%d",
                              label, i + 1, total)
+                    halted = True
                     break
                 # Retry the whole failure window under the fresh cookies:
                 # every ticker in it almost certainly failed for the block,
@@ -756,11 +863,15 @@ def run_fill_loop(
                 "%s: %d consecutive failures (block #%d) — pausing %ds",
                 label, consec_errors, blocks_so_far, pause_sec,
             )
-            time.sleep(pause_sec)
+            if pending and _persist_progress():       # a long wait: save first
+                pending = {}
+            if pause(pause_sec, _stopped):
+                break
 
             # Source-specific post-pause probe (finnhub API-key check) —
             # False means the run can't usefully continue.
             if on_block_pause is not None and not on_block_pause():
+                halted = True
                 break
 
             if blocks_so_far >= _cfg("MAX_BLOCKS_PER_RUN"):
@@ -768,12 +879,14 @@ def run_fill_loop(
                     decision = on_block_callback(consec_errors, blocks_so_far)
                     if decision == "stop":
                         log.info("%s: on_block_callback returned 'stop'", label)
+                        halted = True
                         break
                 else:
                     log.warning(
                         "%s: hit %d blocks with no callback configured — halting",
                         label, blocks_so_far,
                     )
+                    halted = True
                     break
 
             # Rewind to first-in-failure-window. Every ticker in that
@@ -784,6 +897,7 @@ def run_fill_loop(
             errors = max(0, errors - rewind_count)
             consec_errors = 0
             first_fail_idx = None
+            consec_net, first_net_idx = 0, None
             i = rewind_to
             log.info("%s: rewinding %d ticker(s) to retry block window (i=%d)",
                      label, rewind_count, i)
@@ -797,6 +911,10 @@ def run_fill_loop(
             time.sleep(delay_sec)
         i += 1
 
+    for s, (kind, res) in held.items():       # failed once, never asked again
+        if s not in completed:
+            _report_failure(s, kind, res)
+
     # Final flush (history + extras + checkpoint) + reconcile
     if not _persist_progress():
         log.error(
@@ -808,11 +926,10 @@ def run_fill_loop(
     if after_finalize is not None:
         after_finalize(affected_total)
 
-    # Successful end-of-run clears the checkpoint so the next bulk
-    # starts fresh (instead of resuming a completed run). A spike halt
-    # keeps it — the run should resume where it left off after the
-    # parser is fixed.
-    if not (stop_flag and stop_flag[0]) and not spike_halted:
+    # Only a list that was gone through to its end clears the checkpoint. A
+    # stop, a parser break (spike), and since 10.0.0 a block, a rejected key or
+    # a source that stopped answering keep it: the next bulk run goes on there.
+    if keep_place and not _stopped() and not halted:
         mod._clear_checkpoint()
 
     log.info("%s done: %d filled, %d errors, %d blocks",

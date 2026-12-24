@@ -910,6 +910,12 @@ NET_WAIT_EVERY_SEC = 30
 NET_WAIT_MAX_HOURS = 6.0
 # Failed requests in a row before a loop stops to look at the connection.
 NET_FAILS_IN_A_ROW = 8
+# The same for the per-ticker sources, which take seconds per request.
+FILL_NET_CHECK_AFTER = 3
+# How often a pause looks whether it was stopped, and the wait before the
+# tickers that failed once are asked again.
+STOP_CHECK_SEC = 0.5
+FILL_SECOND_TRY_PAUSE_SEC = 20.0
 # The price update tests this many well-known tickers first: when most of them
 # have no price for the newest session, a scheduled refresh does its other steps
 # before the two-hour download.
