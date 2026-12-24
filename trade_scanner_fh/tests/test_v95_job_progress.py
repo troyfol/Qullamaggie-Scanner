@@ -167,7 +167,8 @@ def test_what_a_stop_keeps():
     note = jp.stop_note({"command": "refresh", "step": "OHLCV update"})
     assert "next refresh picks up the rest" in note
     # The weekly sweeps are stamped when they start: the next daily won't resume them.
-    assert "next weekly" in jp.stop_note({"command": "refresh", "step": "Finviz attributes"})
+    # 10.0.0: a weekly sweep goes on the next night too.
+    assert "next refresh" in jp.stop_note({"command": "refresh", "step": "Finviz sweep"})
     assert "no results" in jp.stop_note({"command": "scan"})
     assert "picks up from there" in jp.stop_note({"command": "backtest"})
 
@@ -307,8 +308,8 @@ def test_stop_in_the_window_stops_a_refresh(world, monkeypatch):  # noqa: F811
     with jp.tracking(t):
         rep = R.run("daily")
     assert rep["stopped"] is True
-    assert [s["status"] for s in rep["steps"] if s["name"] in ("earnings", "attributes", "revisions")] \
-        == ["stopped"] * 3
+    assert [s["status"] for s in rep["steps"] if s["name"] in ("earnings", "attributes")] \
+        == ["stopped"] * 2
     t.finish(ok=True, stopped=True)
 
 
@@ -604,7 +605,7 @@ def test_only_stop_ends_a_job_and_it_asks_first(win, monkeypatch):
     monkeypatch.setattr(pw.QMessageBox, "question",
                         staticmethod(lambda *x: asked.append(x) or answer["v"]))
     w.cards[a.id].btn_stop.click()
-    assert not a.stop_requested() and "next weekly" in asked[0][2]
+    assert not a.stop_requested() and "next refresh" in asked[0][2]
     assert asked[0][4] == pw.QMessageBox.StandardButton.No   # Enter keeps it running
     answer["v"] = pw.QMessageBox.StandardButton.Yes
     w.cards[a.id].btn_stop.click()
@@ -728,7 +729,7 @@ def test_the_apps_message_can_show_the_progress(tmp_parquets, monkeypatch, _qapp
     monkeypatch.setattr(jobs, "_LAUNCH_VIEW", lambda show: launched.append(show))
     assert mw._wait_out_data_refresh() is False              # a typed refresh: no window to show
     assert "Show its progress" not in Box.made[-1].buttons and launched == []
-    assert "next weekly" in Box.made[-1].text
+    assert "next refresh" in Box.made[-1].text
     t = jp.start("Daily refresh", ["refresh", "daily"])
     assert mw._wait_out_data_refresh() is False
     assert launched == [True] and not RS.stop_requested()

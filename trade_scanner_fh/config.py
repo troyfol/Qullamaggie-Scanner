@@ -1362,11 +1362,12 @@ FINVIZ_SNAPSHOT_URL = "https://finviz.com/quote.ashx?t={sym}"
 # Own pacing knob rather than reusing FINVIZ_MIN_INTERVAL_SEC: the two jobs
 # hit different pages with very different weights, and the user must be able
 # to slow the sweep without also slowing the earnings fill.
-FINVIZ_SNAPSHOT_MIN_INTERVAL_SEC = 4.0
-FINVIZ_SNAPSHOT_JITTER_SEC = 1.0
 # Days between two sweeps. These are slow-moving fundamentals and the free
 # scavenge keeps actively-reporting names fresher than this on its own.
 FINVIZ_SNAPSHOT_STALE_DAYS = 7
+# 10.0.0: the weekly sweep looks at the page's quarters too, this far back, and
+# stores a ticker's when they say something new.
+FINVIZ_SWEEP_NEWS_YEARS = 2
 # 9.7.1 (BUG-9.7.0-02): which tickers a sweep takes. It must be less than the 7
 # days between two sweeps: a sweep takes most of a day, so one that starts at
 # the same hour as the week before found its own rows a few hours too young,

@@ -281,6 +281,12 @@ def add_entries(path, label: str, reasons: dict, *, today: Optional[date] = None
     return new
 
 
+def manual_entries(path, label: str) -> set:
+    """The tickers the owner put on a per-source list himself."""
+    return {t for t, (_day, reason) in BlacklistManager(path, label=label).load_entries().items()
+            if reason == "manual"}
+
+
 def remove_entries(path, label: str, tickers) -> int:
     """Take `tickers` off a per-source list; returns how many were on it."""
     mgr = BlacklistManager(path, label=label)

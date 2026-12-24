@@ -296,7 +296,7 @@ def test_an_abandoned_sweep_is_not_a_tick(world, monkeypatch):
         "ok": 3, "not_found": 0, "blocked": 12, "stopped": False, "aborted": True})
     rep = R.run("daily")
     st = next(s for s in rep["steps"] if s["name"] == "attributes")
-    assert st["status"] == "warning" and st["summary"].endswith("; ABORTED (finviz throttling)")
+    assert st["status"] == "warning" and st["summary"].endswith("; ABORTED (finviz kept throttling)")
     assert "stopped False" not in st["summary"] and "not found 0" in st["summary"]
     assert "Refresh Finviz Attributes" in rep["warnings"][0] and rep["exit_code"] == 0
 
@@ -305,7 +305,7 @@ def test_one_tickers_error_does_not_fail_the_revisions_sweep(world, monkeypatch)
     from trade_scanner_fh import revisions_sweep
     monkeypatch.setattr(revisions_sweep, "run_refresh", lambda syms, **k: {
         "ok": 4999, "error": 1, "stopped": False, "aborted": False})
-    rep = R.run("daily")
+    rep = R.run("revisions")
     assert dict(_steps(rep))["revisions"] == "ok" and rep["ok"] is True
     monkeypatch.setattr(revisions_sweep, "run_refresh", lambda syms, **k: {"error": "disk full"})
     assert dict(_steps(R.run("revisions")))["revisions"] == "failed"

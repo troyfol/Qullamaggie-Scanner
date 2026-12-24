@@ -158,11 +158,14 @@ def test_the_snapshot_sweep_harvests_the_categories(store, monkeypatch):
 
     class _R:
         status_code = 200
-        text = _page("Energy", "Oil & Gas Midstream")
-    monkeypatch.setattr(FSF.creq, "get", lambda *a, **k: _R())
+        text = (_page("Energy", "Oil & Gas Midstream")
+                + "<script>var x = {\"earningsData\":[]}</script>")
+    from trade_scanner_fh import finviz_client as FC
+    monkeypatch.setattr(FC.creq, "get", lambda *a, **k: _R())
+    monkeypatch.setattr(FC._limiter, "acquire", lambda: None)
     monkeypatch.setattr(FS, "parse_snapshot", lambda body: {"fv_pe": 9.0})
-    status, row = FSF.fetch_one("KMI")
-    assert status == FSF.OK and "sector" not in row and SI.pending_count() == 1
+    assert FSF.fetch_page("KMI").status == FSF.OK
+    assert "sector" not in FS._pending[-1] and SI.pending_count() == 1
     SI.flush()
     assert SI.load_store().set_index("symbol").loc["KMI", "sector"] == "Energy"
 
@@ -594,7 +597,7 @@ def test_the_revisions_sweep_keeps_the_sector_and_industry(store, monkeypatch):
         "NVDA": {"sector": "Technology", "industry": "Semiconductors"},
         "SPY": {}, "DOWN": None})
     summary = RS.run_refresh(["NVDA", "SPY", "DOWN"], sleep=lambda s: None)
-    assert summary[RS.OK] == 2 and summary[RS.ERROR] == 1
+    assert summary[RS.OK] == 2 and summary[RS.ERROR] + summary[RS.NETWORK] == 1
     assert SI.pending_count() == 0                              # flushed at the end
     df = SI.load_store().set_index("symbol")
     assert df.loc["NVDA", "industry"] == "Semiconductors"
@@ -616,8 +619,9 @@ def test_a_stopped_revisions_sweep_still_saves_what_it_harvested(store, monkeypa
 
 
 def _due(universe, skip=frozenset(), *, gap=False):
-    from trade_scanner_fh.gui.main_window import MainWindow
-    return MainWindow._finviz_attribute_due(object(), universe, set(skip), gap=gap)
+    from trade_scanner_fh import finviz_snapshot_fill as FSF
+    d = FSF.due(universe, skip=set(skip), gap=gap)
+    return d.todo, d.sector_only
 
 
 def test_the_attribute_refresh_adds_tickers_without_a_sector_row(store):
@@ -638,8 +642,11 @@ def test_the_attribute_refresh_adds_tickers_without_a_sector_row(store):
 
 def test_the_due_note_wording():
     from trade_scanner_fh.gui.main_window import MainWindow
-    assert MainWindow._si_due_note(0) == ""
-    assert MainWindow._si_due_note(1234) == " (1,234 of them only for their sector / industry)"
+    from trade_scanner_fh.finviz_snapshot_fill import Due
+    note = MainWindow._sweep_due_note
+    assert note(Due([], set())) == ""
+    assert note(Due([], set(), 1234)) == " (1,234 only for their sector / industry)"
+    assert note(Due([], set(), 0, 5)) == " (5 only for their estimate revisions)"
 
 
 class _SweepWindow:
@@ -666,13 +673,16 @@ class _SweepWindow:
     def _combined_finviz_snapshot_skip_set(self):
         return set()
 
-    def _start_finviz_sweep(self, symbols, skip, *, kind="refresh"):
-        self.started = (list(symbols), kind)
+    def _combined_finviz_skip_set(self):
+        return set()
+
+    def _start_finviz_sweep(self, due, skip, *, kind="refresh"):
+        self.started = (list(due.todo), kind)
 
     def _is_finviz_sweep_due(self):
         return True
 
-    def _stamp_finviz_sweep_now(self):
+    def _stamp_finviz_sweep_done(self):
         self.stamped = True
 
 
@@ -706,7 +716,7 @@ def test_every_attribute_run_fetches_the_missing_sector_rows(_qapp, fresh_snapsh
     win = _SweepWindow(["A", "B"])                  # both fresh; B has no sector row
     getattr(win._mw, entry)(win)
     assert win.started == (["B"], kind)
-    assert "1 of them only for their sector / industry" in said[-1]
+    assert "1 only for their sector / industry" in said[-1]
 
 
 def test_the_coverage_report_counts_them(_qapp, fresh_snapshots, monkeypatch):
@@ -714,7 +724,7 @@ def test_the_coverage_report_counts_them(_qapp, fresh_snapshots, monkeypatch):
     _answer(monkeypatch, said)
     win = _SweepWindow(["A", "B"])
     win._mw._finviz_attribute_status(win)
-    assert "Stale or missing: 1 (1 of them only for their sector / industry)" in said[-1]
+    assert "Stale or missing: 1 (1 only for their sector / industry)" in said[-1]
 
 
 def test_nothing_due_means_nothing_offered(_qapp, fresh_snapshots, monkeypatch):

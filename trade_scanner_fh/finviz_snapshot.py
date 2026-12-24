@@ -726,7 +726,9 @@ def flush_queue() -> int:
     try:
         return merge_rows(batch)
     except Exception as exc:
-        log.error("finviz snapshot flush failed (%d rows lost): %s",
+        # 10.0.0: kept for the next flush instead of dropped.
+        _pending = (batch + _pending)[-5000:]
+        log.error("finviz snapshot flush failed, %d row(s) kept for the next one: %s",
                   len(batch), exc)
         return 0
 

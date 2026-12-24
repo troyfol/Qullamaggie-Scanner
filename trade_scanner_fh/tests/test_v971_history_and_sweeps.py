@@ -302,7 +302,8 @@ def test_the_revisions_sweeps_too(monkeypatch, tmp_path):
     for sym, days in (("A", 6.99), ("B", 6.3), ("C", 5.5), ("FRESH", 2)):
         RVS.save(sym, None)
         os.utime(RVS.path_for(sym), (now - days * 86400,) * 2)
-    monkeypatch.setattr(RSW, "covered_symbols", lambda: {"A", "B", "C", "FRESH"})
+    monkeypatch.setattr(RSW, "covered_symbols", lambda: {"A", "B", "C", "FRESH", "GONE"})
+    monkeypatch.setattr(R.Run, "universe_symbols", lambda self: ["A", "B", "C", "FRESH"])
     RST.set_stamp(RST.REVISIONS_SWEEP, (datetime.now() - timedelta(days=7)).isoformat())
     took = []
     monkeypatch.setattr(RSW, "run_refresh", lambda syms, **k: took.extend(syms) or {"ok": len(syms)})
@@ -310,7 +311,8 @@ def test_the_revisions_sweeps_too(monkeypatch, tmp_path):
     assert rep["ok"] and took == ["A", "B", "C"], rep
 
     from trade_scanner_fh.gui import revisions_refresh as RR
-    shell = types.SimpleNamespace(_combined_finviz_skip_set=lambda: set())
+    shell = types.SimpleNamespace(_combined_finviz_skip_set=lambda: set(),
+                                  _finviz_universe_symbols=lambda: ["A", "B", "C", "FRESH"])
     assert RR.sweep_candidates(shell)[0] == ["A", "B", "C"], "the app takes the same ones"
 
 

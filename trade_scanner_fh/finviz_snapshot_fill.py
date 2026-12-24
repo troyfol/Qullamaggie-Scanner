@@ -1,13 +1,21 @@
-"""Paced universe sweep for the finviz snapshot attributes.
+"""The weekly finviz sweep (7.0.0; one sweep for everything since 10.0.0).
 
-The second of the two producers feeding `finviz_snapshot`. The first is the
-free scavenge riding on the earnings fill, which refreshes whatever earnings
-touches; this one covers the rest of the universe on its own cadence.
+One request per ticker, to the `ty=ea` quote page, brings everything finviz has
+on it: the attribute grid, the sector and industry, the estimate revisions, and
+the reported quarters. Up to 9.7.2 two sweeps asked for the same page (and its
+plain twin) one after the other, 13 + 5 hours a week, and neither looked at the
+quarters: a report the calendars had lost was never noticed (RR, SIFY, VERU,
+BUG-9.7.2-08). `run_sweep` now takes all of it, and stores the quarters of a
+ticker only when they say something the store doesn't know (`KnownQuarters`).
 
 **It is deliberately NOT chained into the market-open auto-update.** At the
-default 4.0s pacing a ~9,750-ticker in-scope universe is ~10.8 hours. Blocking
-the Nasdaq calendar step behind that would stall the morning chain every day,
-so the sweep runs weekly-by-staleness or on demand, never as a prerequisite.
+default 4.0s pacing the in-scope universe takes hours, so it runs
+weekly-by-staleness or on demand, never as a prerequisite.
+
+A lost internet connection is waited out (`net.LossWatch`), a throttling finviz
+is paused for and finally left alone, and a page layout that stopped making
+sense ends the run. Whatever was not reached is still stale, so the next run
+takes it first.
 
 Skip-list policy, which differs from every other source here: a ticker is
 auto-added ONLY when finviz answers with its definitive 404 + ``Ticker "X" not
@@ -20,211 +28,382 @@ good tickers during a throttle.
 from __future__ import annotations
 
 import logging
-import random
-import time
-from typing import Callable, Optional
-from urllib.parse import quote
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Callable, Iterable, Optional
 
 import pandas as pd
-from curl_cffi import requests as creq
 
-from . import config, finviz_client, finviz_snapshot
+from . import config, fill_framework, finviz_client, finviz_snapshot, net
 
 log = logging.getLogger("scanner.finviz_snapshot_fill")
 
 # Outcome codes, mirroring finviz_client's vocabulary so the two read alike.
 OK = "ok"
 NOT_FOUND = "not_found"          # definitive: safe to skip-list
-BLOCKED = "blocked"              # 429 / 403 / challenge — never skip-list
+BLOCKED = "blocked"              # 429 / 403 / 5xx / challenge — never skip-list
 NETWORK = "network"
 EMPTY = "empty_grid"             # 200 but no snapshot grid — layout suspect
 
-
-class SweepStopped(Exception):
-    """Raised internally when the caller's cancel callback goes True."""
-
-
-def _pace(last_at: float) -> float:
-    """Sleep out the remainder of this request's interval; return the new mark.
-
-    Its own knob rather than the earnings limiter: the two jobs hit different
-    pages with very different weights, and slowing the sweep must not also
-    slow the earnings fill.
-    """
-    interval = config.FINVIZ_SNAPSHOT_MIN_INTERVAL_SEC
-    jitter = config.FINVIZ_SNAPSHOT_JITTER_SEC
-    if jitter:
-        interval += random.uniform(-jitter, jitter)
-    interval = max(0.5, interval)
-    wait = last_at + interval - time.monotonic()
-    if wait > 0:
-        time.sleep(wait)
-    return time.monotonic()
+_BLOCK_KINDS = frozenset({
+    finviz_client.FAIL_RATE_LIMITED, finviz_client.FAIL_BLOCKED,
+    finviz_client.FAIL_FORBIDDEN, finviz_client.FAIL_SERVER,
+})
 
 
-def fetch_one(symbol: str, *, timeout: float = 25.0) -> tuple:
-    """Fetch and parse one ticker's snapshot.
+# ── What the page's quarters add ──────────────────────────────────────────
 
-    Returns ``(status, row_or_None)``. The row is already stamped with symbol
-    and fetched_at, ready for `finviz_snapshot.queue_row`.
-    """
-    sym = config.url_safe_ticker(symbol)
-    if not sym:
-        log.warning("finviz snapshot: refusing implausible symbol %r", symbol)
-        return NETWORK, None
+@dataclass
+class KnownQuarters:
+    """The recent quarters the earnings store has, to tell a page with news
+    from the thousands that repeat it. Storing every page would rewrite
+    148,000 rows, and the raw layer, each week for nothing."""
 
-    url = config.FINVIZ_SNAPSHOT_URL.format(sym=quote(sym, safe=""))
+    rows: dict = field(default_factory=dict)   # {ticker: {period: (eps, rev, eps source, rev source)}}
+
+    @classmethod
+    def load(cls) -> Optional["KnownQuarters"]:
+        """None when the store is there but can't be read: then nothing can be
+        called new, and nothing could be stored."""
+        from . import earnings_history as eh
+        out = cls()
+        df = eh.load_earnings_history()
+        if df is None or df.empty:
+            return None if df is None and eh.history_read_failed() else out
+        since = pd.Timestamp.today().normalize() - pd.DateOffset(years=config.FINVIZ_SWEEP_NEWS_YEARS)
+        df = df[df["period_ending"] >= since]
+        src = df["source"].astype(str)
+        eps_src = df["eps_source"].fillna(src).astype(str) if "eps_source" in df else src
+        rev_src = df["rev_source"].fillna(src).astype(str) if "rev_source" in df else src
+        for t, p, e, r, es, rs in zip(df["ticker"].astype(str), df["period_ending"],
+                                      df["reported_eps"], df["reported_rev"], eps_src, rev_src):
+            out.rows.setdefault(t, {})[p] = (e, r, es, rs)
+        return out
+
+    def news(self, ticker: str, rows: list) -> str:
+        """What `rows` (a page's quarters, `finviz_fill` rows) add to the
+        store, in a few words; "" when they add nothing."""
+        known = self.rows.get(ticker) or {}
+        since = pd.Timestamp.today().normalize() - pd.DateOffset(years=config.FINVIZ_SWEEP_NEWS_YEARS)
+        for r in sorted(rows, key=lambda r: r["period_ending"], reverse=True):
+            p = r["period_ending"]
+            if p < since:
+                break
+            have = known.get(p)
+            if have is None:
+                if p > r["report_date"]:       # refused by the store: an impossible period
+                    continue
+                return f"new quarter {p:%Y-%m}"
+            for name, value, mine, source in (("EPS", r["reported_eps"], have[0], have[2]),
+                                              ("revenue", r["reported_rev"], have[1], have[3])):
+                if value is None:
+                    continue
+                if pd.isna(mine):
+                    return f"{name} for {p:%Y-%m}"
+                if source == "finviz" and abs(value - mine) > max(0.005, 0.005 * abs(mine)):
+                    return f"restated {name} for {p:%Y-%m}"
+        return ""
+
+
+# ── Who is due ────────────────────────────────────────────────────────────
+
+@dataclass
+class Due:
+    todo: list                       # every ticker to ask, most out of date first
+    revisions: set                   # ... whose estimate revisions are due
+    sector_only: int = 0             # ... asked only for a sector / industry
+    revisions_only: int = 0          # ... asked only for their revisions
+
+
+def due(universe, *, skip: set, revisions_skip: Optional[set] = None,
+        rechecks: Iterable[str] = (), gap: bool = False) -> Due:
+    """The tickers one sweep asks: a stale or missing attribute row, no sector
+    row yet, stale estimate revisions (`revisions_skip` given), and the old
+    "not found" entries in `rechecks`, in that order. `gap`: only what has no
+    row at all."""
+    from . import revisions_sweep, sector_industry
+    uni = [str(s).upper().strip() for s in universe if s and str(s).strip()]
+    base = (finviz_snapshot.missing_symbols(uni, skip=skip) if gap
+            else finviz_snapshot.stale_symbols(uni, skip=skip))
+    have = set(base)
     try:
-        r = creq.get(url, impersonate="chrome",
-                     headers=finviz_client._HEADERS, timeout=timeout)
-    except Exception as exc:
-        log.debug("finviz snapshot network error for %s: %s", sym, exc)
-        return NETWORK, None
+        sector = [s for s in sector_industry.missing_symbols(uni, skip=skip) if s not in have]
+    except Exception as exc:                             # noqa: BLE001
+        log.debug("sector/industry due list failed: %s", exc)
+        sector = []
+    have.update(sector)
+    stale: list = []
+    if revisions_skip is not None and not gap:
+        try:
+            # Only of tickers still in the universe: the history store also
+            # covers names that stopped trading long ago.
+            stale = revisions_sweep.stale_symbols(
+                sorted(revisions_sweep.covered_symbols() & set(uni)),
+                max_age_days=config.ESTIMATE_REVISIONS_REFETCH_DAYS, skip=revisions_skip)
+        except Exception as exc:                         # noqa: BLE001
+            log.warning("estimate revisions due list failed: %s", exc)
+    extra = [s for s in stale if s not in have]
+    have.update(extra)
+    todo = base + sector + extra + [s for s in rechecks if s not in have]
+    return Due(todo, set(stale), len(sector), len(extra))
 
-    body = r.text or ""
-    if r.status_code == 404:
-        # The ONLY response that may skip-list a ticker, and only because the
-        # body confirms it. A bare 404 is treated as a network blip.
-        if finviz_snapshot.is_ticker_not_found(r.status_code, body):
-            return NOT_FOUND, None
-        return NETWORK, None
-    if r.status_code in (403, 429) or 500 <= r.status_code < 600:
-        return BLOCKED, None
-    if r.status_code != 200:
-        return NETWORK, None
-    if len(body.encode("utf-8", "ignore")) > config.FINVIZ_MAX_RESPONSE_BYTES:
-        return NETWORK, None
 
-    data = finviz_snapshot.parse_snapshot(body)
-    if not data:
-        # 200 with no grid. Could be a challenge page that returns 200, or a
-        # finviz redesign. Either way it is NOT evidence of non-coverage, so
-        # it never skip-lists.
-        return EMPTY, None
+# ── The sweep ─────────────────────────────────────────────────────────────
 
-    data[finviz_snapshot.SYMBOL_COL] = sym.upper()
-    data[finviz_snapshot.FETCHED_COL] = pd.Timestamp.now(tz="UTC")
-    # v9.0.0 (Phase 11): the page header's sector and industry, buffered into
-    # their own store (flushed with the snapshot's), never into this row.
-    try:
-        from . import sector_industry as _si
-        _si.queue(sym.upper(), _si.parse_categories(body),
-                  data[finviz_snapshot.FETCHED_COL])
-    except Exception as exc:
-        log.debug("finviz sector/industry parse failed for %s: %s", sym, exc)
-    return OK, data
+@dataclass
+class Page:
+    """One ticker's `ty=ea` page: its outcome and what was on it."""
+    status: str
+    rows: list = field(default_factory=list)          # past quarters, `finviz_fill` rows
+    raw: list = field(default_factory=list)
+    next_date: Optional[pd.Timestamp] = None
+    unreadable: bool = False                          # served, but not understood
+
+
+def fetch_page(symbol: str, *, cutoff: Optional[pd.Timestamp] = None) -> Page:
+    """Fetch one ticker's page. The attributes, the sector and the revisions
+    are buffered for their own stores by the shared fetch
+    (`finviz_fill._fetch_one_ticker`); the quarters come back in the Page."""
+    from . import finviz_fill
+    now = datetime.now()
+    if cutoff is None:
+        cutoff = pd.Timestamp(now).normalize() - pd.DateOffset(years=config.EARNINGS_HISTORY_YEARS)
+    r = finviz_fill._fetch_one_ticker(symbol, cutoff=cutoff, now=now)
+    if r.not_found:
+        return Page(NOT_FOUND)
+    if r.failure in _BLOCK_KINDS:
+        return Page(BLOCKED)
+    if r.failure is None or r.is_empty or r.failure == finviz_client.FAIL_PARSE:
+        bad = r.failure == finviz_client.FAIL_PARSE or not r.snapshot
+        return Page(OK if r.snapshot else EMPTY, r.rows, r.raw_records, r.next_date, bad)
+    return Page(NETWORK)              # no answer, an unclear 404, an oversized page
+
+
+class _Quarters:
+    """Stores the quarters (and next report dates) a sweep comes across."""
+
+    def __init__(self, no_quarters: Optional[set], on_covered: Optional[Callable]):
+        self.off = {s.upper() for s in (no_quarters or ())}
+        self.known = KnownQuarters.load() if no_quarters is not None else None
+        self.on_covered = on_covered
+        self.pending: dict = {}
+        self.raw: list = []
+        self.next_dates: dict = {}
+        self.changed: set = set()
+        self.dated: set = set()
+        self.run_id = None
+
+    def take(self, sym: str, page: Page) -> None:
+        if self.known is None or sym in self.off:
+            return
+        if page.next_date is not None:
+            self.next_dates[sym] = page.next_date
+            self.dated.add(sym)
+        if page.rows:
+            if self.on_covered is not None:
+                self.on_covered(sym)
+            what = self.known.news(sym, page.rows)
+            if what:
+                log.info("finviz sweep: %s has a %s", sym, what)
+                self.pending[sym] = page.rows
+                self.raw.extend(page.raw)
+                self.changed.add(sym)
+        if len(self.pending) >= config.FILL_FLUSH_EVERY:
+            self.save()
+
+    def save(self) -> None:
+        from . import earnings_raw, finviz_fill
+        if self.pending and fill_framework.flush_pending_to_disk(self.pending, source="finviz"):
+            self.pending = {}
+        if self.raw:
+            self.run_id = self.run_id or earnings_raw.new_run_id()
+            try:
+                earnings_raw.append_finviz_rows(self.raw, self.run_id)
+            except Exception as exc:                     # noqa: BLE001
+                log.warning("Finviz raw-layer write failed: %s", exc)
+            self.raw = []
+        if self.next_dates and finviz_fill._flush_next_dates_to_cache(self.next_dates, datetime.now()):
+            self.next_dates = {}
+
+    def finish(self) -> None:
+        if self.known is None:
+            return
+        self.save()
+        if self.pending:
+            log.error("finviz sweep: the quarters of %d ticker(s) could not be stored "
+                      "(earnings_history.parquet can't be read); the next run asks again",
+                      len(self.pending))
+            self.changed -= set(self.pending)
+        fill_framework.finalize_fill(sorted(self.changed))
+        rest = sorted(self.dated - self.changed)
+        if rest:
+            from .earnings_reconcile import reconcile_earnings_dates
+            reconcile_earnings_dates(affected_tickers=rest)
 
 
 def run_sweep(
     symbols: list,
     *,
     skip: Optional[set] = None,
+    revisions_due: Iterable[str] = (),
+    no_quarters: Optional[set] = None,
     on_not_found: Optional[Callable] = None,
+    on_covered: Optional[Callable] = None,
     progress: Optional[Callable] = None,
     should_stop: Optional[Callable] = None,
     max_consecutive_blocks: Optional[int] = None,
 ) -> dict:
-    """Sweep `symbols`, writing snapshots and reporting a summary dict.
+    """Sweep `symbols` and report a summary dict.
 
     `skip` is the combined skip set the caller assembles — the snapshot skip
     list UNION the OHLCV blacklist, per the rule that anything OHLCV gave up
     on is not worth a finviz request either.
 
-    `on_not_found(sym)` is invoked only for the definitive 404, and is how the
-    caller grows the skip list.
+    `no_quarters`: tickers whose quarters are not wanted (funds, foreign
+    shares, blacklisted ones); None leaves the earnings stores alone
+    altogether. `on_covered(sym)` is called for a ticker that has quarters, so
+    the caller can take it off the earnings skip list. `on_not_found(sym)` is
+    called only for the definitive 404, and is how the caller grows the
+    attribute skip list.
 
-    Consecutive BLOCKED responses back off and eventually abort the run: once
-    finviz is throttling, continuing to hammer it makes the block longer and
-    risks the earnings fill too.
+    A ticker that got no usable answer is asked once more at the end. The
+    summary's ``finished`` is True only when the whole list was gone through;
+    ``why`` says why not (``throttled``, ``layout``, ``offline``).
     """
+    from . import revisions_store
     skip = {s.upper() for s in (skip or set())}
-    if max_consecutive_blocks is None:
-        max_consecutive_blocks = config.FINVIZ_CONSEC_BLOCK_LIMIT
-
+    limit = (config.FINVIZ_CONSEC_BLOCK_LIMIT if max_consecutive_blocks is None
+             else max_consecutive_blocks)
+    stopped = should_stop or (lambda: False)
+    revisions_due = {s.upper() for s in revisions_due}
     todo = [s.upper().strip() for s in symbols if s and str(s).strip()]
     todo = [s for s in todo if s not in skip]
 
-    summary = {"requested": len(todo), "ok": 0, "not_found": 0,
-               "blocked": 0, "network": 0, "empty_grid": 0,
-               "written": 0, "stopped": False, "aborted": False}
+    summary = {"requested": len(todo), "ok": 0, "not_found": 0, "blocked": 0, "network": 0,
+               "empty_grid": 0, "written": 0, "quarters": 0, "stopped": False,
+               "aborted": False, "finished": False}
     if not todo:
+        summary["finished"] = True
         return summary
 
-    consecutive_blocks = 0
-    block_events = 0
-    pause = config.FINVIZ_INITIAL_BLOCK_PAUSE_SEC
-    last_at = 0.0
+    def hold(seconds) -> bool:
+        return fill_framework.pause(seconds, stopped)
+
+    def end(why: str) -> None:
+        summary["aborted"], summary["why"] = True, why
+
+    quarters = _Quarters(no_quarters, on_covered)
+
+    def save() -> None:
+        """Before a long wait: a stop during it keeps everything fetched."""
+        finviz_snapshot.flush_queue()
+        quarters.save()
+
+    watch = net.LossWatch(pause=hold, before=save)
+    blocks_in_a_row = block_events = unreadable = 0
+    wait = config.FINVIZ_INITIAL_BLOCK_PAUSE_SEC
+    again: dict = {}                     # {ticker: outcome}, asked once more at the end
+    second_try = False
+    i = 0
     try:
-        for i, sym in enumerate(todo, 1):
-            if should_stop is not None and should_stop():
+        while True:
+            if i >= len(todo):
+                if second_try or not again:
+                    summary["finished"] = True
+                    break
+                second_try = True
+                log.info("finviz sweep: asking %d ticker(s) without a usable answer again",
+                         len(again))
+                for outcome in again.values():
+                    summary[outcome] -= 1
+                todo += list(again)
+                again = {}
+                if hold(config.FILL_SECOND_TRY_PAUSE_SEC):
+                    summary["stopped"] = True
+                    break
+            if stopped():
                 summary["stopped"] = True
                 break
-            last_at = _pace(last_at)
-            status, row = fetch_one(sym)
+            sym = todo[i]
+            page = fetch_page(sym)
+            summary[page.status] += 1
+            unreadable += page.unreadable
 
-            if status == OK:
-                consecutive_blocks = 0
-                summary["ok"] += 1
-                summary["written"] += finviz_snapshot.queue_row(row)
-            elif status == NOT_FOUND:
+            if page.status in (OK, EMPTY):
+                blocks_in_a_row = 0
+                quarters.take(sym, page)
+                if sym in revisions_due and not page.rows:
+                    # Nothing to keep; mark the attempt (staleness order).
+                    revisions_store.save(sym, None)
+            elif page.status == NOT_FOUND:
                 # Definitive non-coverage. Does NOT count toward the block
                 # streak — a cluster of dead tickers must not look like a
                 # throttle and trip the backoff.
-                consecutive_blocks = 0
-                summary["not_found"] += 1
+                blocks_in_a_row = 0
                 if on_not_found is not None:
-                    try:
-                        on_not_found(sym)
-                    except Exception as exc:
-                        log.debug("on_not_found(%s) raised: %s", sym, exc)
-            elif status == BLOCKED:
-                summary["blocked"] += 1
-                consecutive_blocks += 1
-                if consecutive_blocks >= max_consecutive_blocks:
+                    on_not_found(sym)
+            elif not second_try:
+                again[sym] = page.status
+
+            state = watch.note(i, page.status == NETWORK)
+            if state == net.STOP:
+                summary["stopped"] = stopped()
+                if not stopped():
+                    end("offline")
+                break
+            if state == net.BACK:             # the connection was gone, and is back
+                for s in todo[watch.first:i + 1]:
+                    if again.pop(s, None) or second_try:
+                        summary[NETWORK] -= 1
+                i = watch.first
+                continue
+
+            if (i + 1 >= config.PARSE_SPIKE_MIN_SAMPLE
+                    and unreadable * 100.0 >= config.PARSE_SPIKE_FAIL_PCT * (i + 1)):
+                log.error("finviz sweep: %d of %d pages could not be read - finviz has likely "
+                          "changed its page; stopping (nothing was skip-listed for it)",
+                          unreadable, i + 1)
+                end("layout")
+                break
+
+            if page.status == BLOCKED:
+                blocks_in_a_row += 1
+                if blocks_in_a_row >= limit:
                     block_events += 1
                     if block_events > config.FINVIZ_MAX_BLOCKS_PER_RUN:
                         # Finviz is throttling persistently. Continuing makes
                         # the block longer and puts the earnings fill — which
                         # shares the same origin — at risk. Abort and let the
-                        # next scheduled sweep resume from staleness.
-                        log.warning(
-                            "finviz snapshot sweep: %d block events — "
-                            "aborting this run.", block_events)
-                        summary["aborted"] = True
-                        raise SweepStopped
-                    log.warning(
-                        "finviz snapshot sweep: %d consecutive blocks — "
-                        "pausing %ds (block event %d/%d)",
-                        consecutive_blocks, pause, block_events,
-                        config.FINVIZ_MAX_BLOCKS_PER_RUN)
-                    # Flush before sleeping so a stop during the pause keeps
-                    # everything fetched so far.
-                    summary["written"] += finviz_snapshot.flush_queue()
-                    slept = 0
-                    while slept < pause:
-                        if should_stop is not None and should_stop():
-                            summary["stopped"] = True
-                            raise SweepStopped
-                        time.sleep(min(2, pause - slept))
-                        slept += 2
-                    consecutive_blocks = 0
-                    pause = min(pause * 2,
-                                config.FINVIZ_MAX_BLOCK_PAUSE_SEC)
-            elif status == EMPTY:
-                summary["empty_grid"] += 1
-                consecutive_blocks = 0
-            else:
-                summary["network"] += 1
+                        # next sweep resume from staleness.
+                        log.warning("finviz sweep: %d block events — aborting this run.",
+                                    block_events)
+                        end("throttled")
+                        break
+                    log.warning("finviz sweep: %d consecutive blocks — pausing %ds "
+                                "(block event %d/%d)", blocks_in_a_row, wait, block_events,
+                                config.FINVIZ_MAX_BLOCKS_PER_RUN)
+                    save()
+                    if hold(wait):
+                        summary["stopped"] = True
+                        break
+                    blocks_in_a_row = 0
+                    wait = min(wait * 2, config.FINVIZ_MAX_BLOCK_PAUSE_SEC)
 
+            i += 1
             if progress is not None and (i % 25 == 0 or i == len(todo)):
                 try:
-                    progress(i, len(todo), dict(summary))
-                except Exception:
+                    progress(i, len(todo), {**summary, "written": summary["ok"],
+                                            "quarters": len(quarters.changed)})
+                except Exception:                        # noqa: BLE001
                     pass
-    except SweepStopped:
-        pass
     finally:
         # Always flush: a stopped or crashed sweep must keep the requests it
         # already spent.
-        summary["written"] += finviz_snapshot.flush_queue()
+        finviz_snapshot.flush_queue()
+        try:
+            quarters.finish()
+        except Exception as exc:                         # noqa: BLE001
+            log.error("finviz sweep: storing the quarters failed: %s", exc, exc_info=True)
+        summary["written"] = summary["ok"]
+        summary["quarters"] = len(quarters.changed)
     return summary

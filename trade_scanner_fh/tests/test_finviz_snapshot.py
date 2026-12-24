@@ -255,18 +255,16 @@ def test_flush_queue_is_safe_when_empty(store):
 
 @pytest.fixture
 def fast_sweep(store, monkeypatch):
-    monkeypatch.setattr(config, "FINVIZ_SNAPSHOT_MIN_INTERVAL_SEC", 0.0)
-    monkeypatch.setattr(config, "FINVIZ_SNAPSHOT_JITTER_SEC", 0.0)
     monkeypatch.setattr(config, "FINVIZ_INITIAL_BLOCK_PAUSE_SEC", 0)
 
     def scripted(mapping):
-        def fake(sym, timeout=25.0):
+        def fake(sym, **k):
             st = mapping.get(sym, ff.OK)
             if st == ff.OK:
-                return ff.OK, {fs.SYMBOL_COL: sym, "pe": 1.0,
-                               fs.FETCHED_COL: pd.Timestamp.now(tz="UTC")}
-            return st, None
-        monkeypatch.setattr(ff, "fetch_one", fake)
+                fs.queue_row({fs.SYMBOL_COL: sym, "pe": 1.0,
+                              fs.FETCHED_COL: pd.Timestamp.now(tz="UTC")})
+            return ff.Page(st)
+        monkeypatch.setattr(ff, "fetch_page", fake)
     return scripted
 
 
@@ -523,12 +521,9 @@ def win(qapp, store, monkeypatch):
     w._finviz_universe_symbols = lambda: ["AAA", "BBB", "CCC"]
     w.status = type("S", (), {"showMessage": lambda self, *a, **k: None})()
     # No network: the sweep worker would otherwise hit finviz for real.
-    monkeypatch.setattr(ff, "fetch_one",
-                        lambda sym, timeout=25.0: (ff.OK, {
-                            fs.SYMBOL_COL: sym, "pe": 1.0,
-                            fs.FETCHED_COL: pd.Timestamp.now(tz="UTC")}))
-    monkeypatch.setattr(config, "FINVIZ_SNAPSHOT_MIN_INTERVAL_SEC", 0.0)
-    monkeypatch.setattr(config, "FINVIZ_SNAPSHOT_JITTER_SEC", 0.0)
+    monkeypatch.setattr(ff, "fetch_page", lambda sym, **k: ff.Page(ff.OK))
+    w._finviz_blacklist = set()
+    w._universe_df = None
     return w
 
 
@@ -609,22 +604,8 @@ def test_not_due_is_silent(win, monkeypatch):
 
 def test_stamping_clears_the_due_flag(win):
     assert win._is_finviz_sweep_due() is True
-    win._stamp_finviz_sweep_now()
+    win._stamp_finviz_sweep_done()
     assert win._is_finviz_sweep_due() is False
-
-
-def test_start_stamps_before_launching_the_worker():
-    """Stamped on START, not completion: a run the user stops still spent
-    hours of requests, and re-offering it next launch would nag.
-
-    Asserted on source order rather than by running a sweep - the worker is
-    parented to the window, which a bypass-init shell cannot satisfy, and
-    spawning a real QThread to check an ordering is not worth the flakiness.
-    """
-    import inspect
-    from trade_scanner_fh.gui.main_window import MainWindow
-    src = inspect.getsource(MainWindow._start_finviz_sweep)
-    assert src.index("_stamp_finviz_sweep_now") < src.index("worker.start()")
 
 
 def test_scavenge_is_wired_to_the_earnings_path_not_the_sweep():
@@ -973,9 +954,9 @@ class _FakeSignal:
 class _FakeWorker:
     started = []
 
-    def __init__(self, symbols, skip=None, parent=None):
+    def __init__(self, symbols, skip=None, *, revisions_due=(), no_quarters=None, parent=None):
         self.symbols, self.skip = list(symbols), skip
-        self.progress = self.finished_sweep = self.not_found = _FakeSignal()
+        self.progress = self.finished_sweep = self.not_found = self.covered = _FakeSignal()
 
     def start(self):
         _FakeWorker.started.append(self.symbols)
@@ -1011,16 +992,39 @@ def gapwin(win, monkeypatch):
 
 
 def test_gap_fill_does_not_reset_the_weekly_clock(gapwin):
-    gapwin._start_finviz_sweep(["AAA"], set(), kind="gap")
+    gapwin._start_finviz_sweep(ff.Due(["AAA"], set()), set(), kind="gap")
     assert _FakeWorker.started == [["AAA"]]
-    assert gapwin._is_finviz_sweep_due() is True       # never stamped
     assert "gap fill started" in gapwin._log[0]
+    gapwin._save_finviz_snapshot_blacklist = lambda: None
+    gapwin._on_fv_sweep_done({"finished": True})
+    assert gapwin._is_finviz_sweep_due() is True       # never stamped
 
 
-def test_refresh_still_resets_the_weekly_clock(gapwin):
-    gapwin._start_finviz_sweep(["AAA"], set())
-    assert gapwin._is_finviz_sweep_due() is False
+@pytest.mark.parametrize("summary, due", [
+    ({"finished": True}, False), ({"stopped": True}, True), ({"error": "disk full"}, True),
+    ({"aborted": True, "why": "offline"}, True)])
+def test_only_a_finished_refresh_resets_the_weekly_clock(gapwin, summary, due):
+    """10.0.0 (BUG-9.7.2-09): it was stamped at the start, so a sweep that
+    never got through counted as done for a week."""
+    gapwin._save_finviz_snapshot_blacklist = lambda: None
+    gapwin._start_finviz_sweep(ff.Due(["AAA"], set()), set())
+    assert gapwin._is_finviz_sweep_due() is True
     assert gapwin._log[0].startswith("Finviz attribute refresh started")
+    gapwin._on_fv_sweep_done(summary)
+    assert gapwin._is_finviz_sweep_due() is due
+
+
+def test_a_ticker_with_quarters_leaves_the_earnings_skip_list(gapwin):
+    from trade_scanner_fh.skiplists import BlacklistManager
+    lst = BlacklistManager(config.FINVIZ_BLACKLIST_FILE)
+    lst.save_entries({"VYLR": (None, "empty"), "SHELL": (None, "empty")})
+    gapwin._finviz_blacklist = {"VYLR", "SHELL"}
+    gapwin._save_finviz_snapshot_blacklist = lambda: None
+    gapwin._start_finviz_sweep(ff.Due(["AAA"], set()), set())
+    gapwin._on_fv_sweep_covered("VYLR")
+    gapwin._on_fv_sweep_covered("AAA")
+    gapwin._on_fv_sweep_done({"finished": True})
+    assert gapwin._finviz_blacklist == {"SHELL"} and set(lst.load()) == {"SHELL"}
 
 
 def test_gap_fill_targets_only_rows_that_do_not_exist(gapwin, store):

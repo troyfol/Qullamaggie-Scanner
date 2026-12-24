@@ -35,7 +35,8 @@ OHLCV = "ohlcv"
 NASDAQ = "nasdaq"
 FINVIZ_SWEEP = "finviz_sweep"
 REVISIONS_SWEEP = "revisions_sweep"
-STAMPS = (OHLCV, NASDAQ, FINVIZ_SWEEP, REVISIONS_SWEEP)
+SWEEP_BEGUN = "finviz_sweep_begun"        # 10.0.0: a weekly sweep still to be finished
+STAMPS = (OHLCV, NASDAQ, FINVIZ_SWEEP, REVISIONS_SWEEP, SWEEP_BEGUN)
 
 # The app's QSettings keys for the same moments (9.3.0 and earlier).
 LEGACY_KEYS = {
@@ -155,6 +156,35 @@ def calendar_days_due(key: str, every_days: int, legacy_value=None) -> bool:
     `every_days` calendar days ago."""
     age = stamp_age_days(key, legacy_value)
     return age is None or age >= int(every_days)
+
+
+# ── the weekly finviz sweep (10.0.0) ──────────────────────────────────────
+#
+# Its stamps used to be set when it STARTED, so one that lost its connection
+# after an hour, or that finviz threw out, was done for another week
+# (BUG-9.7.2-09). They are set when it has gone through its list now, to the
+# moment it was first begun: a sweep that takes two nights stays on its weekday.
+
+def sweep_begin() -> str:
+    """When the current weekly sweep was begun: now, or on an earlier night
+    that didn't finish it."""
+    begun = get_stamp(SWEEP_BEGUN)
+    age = stamp_age_days(SWEEP_BEGUN)
+    if begun and age is not None and 0 <= age < _config().FINVIZ_SNAPSHOT_STALE_DAYS:
+        return begun
+    return set_stamp(SWEEP_BEGUN)
+
+
+def sweep_done() -> str:
+    """The sweep went through its whole list. Returns the stamp's value."""
+    begun = sweep_begin()
+    set_stamp(FINVIZ_SWEEP, begun)
+    set_stamp(REVISIONS_SWEEP, begun)
+    path = data_dir() / STATE_FILE
+    data = _read_json(path)
+    data.get("stamps", {}).pop(SWEEP_BEGUN, None)
+    _write_json(path, data)
+    return begun
 
 
 # ── status of a running refresh ───────────────────────────────────────────

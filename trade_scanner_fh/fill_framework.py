@@ -532,8 +532,11 @@ def run_fill_loop(
     silent_on = bool(silent_kinds) and on_silent_callback is not None and bool(silent_limit)
     consec_silent = 0
     first_silent_idx: Optional[int] = None
-    consec_net = 0                    # 10.0.0: failures without any answer
-    first_net_idx: Optional[int] = None
+    def _save_now() -> None:
+        if pending and _persist_progress():
+            pending.clear()
+
+    watch = net.LossWatch(pause=lambda s: pause(s, _stopped), before=_save_now)   # 10.0.0
 
     # Parse-failure spike alarm (B2): fetch attempts vs. parse_error
     # classifications across the run. A spiking fraction means the
@@ -621,7 +624,6 @@ def run_fill_loop(
             errors = max(0, errors - len(again))
             consec_errors, first_fail_idx = 0, None
             consec_silent, first_silent_idx = 0, None
-            consec_net, first_net_idx = 0, None
             work.extend(again)
             total = len(work)
         if _stopped():
@@ -639,13 +641,6 @@ def run_fill_loop(
         spike_attempts += 1
         if result.failure == PARSE_FAILURE_KIND:
             spike_parse_fails += 1
-
-        if result.failure == NETWORK_KIND:
-            consec_net += 1
-            if first_net_idx is None:
-                first_net_idx = i
-        else:
-            consec_net, first_net_idx = 0, None
 
         if silent_kinds:
             if result.failure in silent_kinds:
@@ -778,16 +773,13 @@ def run_fill_loop(
         # 10.0.0 (BUG-9.7.2-12): several requests in a row without an answer.
         # When this PC has no internet, wait for it and ask those again:
         # nobody blocked us, and there is nothing to pause or give up for.
-        if (consec_net and consec_net % config.FILL_NET_CHECK_AFTER == 0
-                and not net.online()):
-            if pending and _persist_progress():
-                pending = {}
-            if not net.wait_online(pause=lambda s: pause(s, _stopped)):
-                halted = True
-                break
-            errors = max(0, errors - consec_net)
-            i = first_net_idx
-            consec_net, first_net_idx = 0, None
+        state = watch.note(i, result.failure == NETWORK_KIND)
+        if state == net.STOP:
+            halted = True
+            break
+        if state == net.BACK:
+            errors = max(0, errors - (i + 1 - watch.first))
+            i = watch.first
             consec_errors, first_fail_idx = 0, None
             consec_silent, first_silent_idx = 0, None
             log.info("%s: the connection is back, asking again from ticker %d", label, i + 1)
@@ -808,7 +800,6 @@ def run_fill_loop(
             i = first_silent_idx if first_silent_idx is not None else i
             consec_silent, first_silent_idx = 0, None
             consec_errors, first_fail_idx = 0, None
-            consec_net, first_net_idx = 0, None
             log.info("%s: asking the %d ticker(s) that got no answer again (i=%d)",
                      label, rewind, i)
             if progress_cb:
@@ -897,7 +888,6 @@ def run_fill_loop(
             errors = max(0, errors - rewind_count)
             consec_errors = 0
             first_fail_idx = None
-            consec_net, first_net_idx = 0, None
             i = rewind_to
             log.info("%s: rewinding %d ticker(s) to retry block window (i=%d)",
                      label, rewind_count, i)

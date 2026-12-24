@@ -1,13 +1,15 @@
 """Estimate revisions in the GUI (v9.0.0, Phase 5).
 
+* The weekly finviz sweep brings the revisions along (10.0.0).
 * `Data -> Refresh Estimate Revisions...` — the paced, staleness-ordered sweep
   over the finviz-covered tickers (`revisions_sweep`), with Stop and a status
   report. It shares the finviz limiter (every request is the `ty=ea` earnings
   page) and refuses to start while any other finviz job runs. Not part of the
   market-open update.
-* A weekly offer at launch: never starts a run on its own, follows the
-  attribute sweep's rules — deferred check, stamped when a run STARTS, and a
-  due-but-nothing-stale check just re-stamps.
+* An offer at launch when only the revisions are due (the finviz sweep's own
+  offer covers them otherwise): never starts a run on its own, stamped when a
+  run has gone through its list, and a due-but-nothing-stale check just
+  re-stamps.
 * "Refresh revisions for passers" (session bar): when a revision family is
   live and the End is the latest data date, a scan first runs its funnel
   WITHOUT the revision families, refreshes the passers whose revisions are
@@ -82,7 +84,7 @@ def finviz_job_running(win) -> Optional[str]:
 # ─────────────────────────────────────────────────────────────────────────
 
 def is_sweep_due(win) -> bool:
-    """True iff the last sweep STARTED at least ESTIMATE_REVISIONS_STALE_DAYS
+    """True iff the last sweep was at least ESTIMATE_REVISIONS_STALE_DAYS
     calendar days ago (or never). Same calendar-day rule as the attribute
     sweep's `_is_finviz_sweep_due`."""
     try:
@@ -110,7 +112,7 @@ def stamp_sweep_now(win) -> None:
 def sweep_candidates(win) -> tuple:
     """`(stale, covered, skip)`: the covered tickers whose revisions are
     older than ESTIMATE_REVISIONS_REFETCH_DAYS (stalest first)."""
-    covered = rsw.covered_symbols()
+    covered = rsw.covered_symbols() & set(win._finviz_universe_symbols())
     skip = set(win._combined_finviz_skip_set())
     stale = rsw.stale_symbols(sorted(covered),
                               max_age_days=config.ESTIMATE_REVISIONS_REFETCH_DAYS,
@@ -121,8 +123,8 @@ def sweep_candidates(win) -> tuple:
 def maybe_prompt_sweep(win) -> None:
     """Launch-time offer. Never starts a run by itself."""
     try:
-        if not is_sweep_due(win):
-            return
+        if not is_sweep_due(win) or win._is_finviz_sweep_due():
+            return              # that sweep's offer includes the revisions
         if finviz_job_running(win):
             return              # ask next launch rather than queue behind it
         stale, covered, _skip = sweep_candidates(win)
@@ -196,7 +198,8 @@ def refresh_menu(win) -> None:
 
 def start(win, symbols, *, kind: str, on_done: Optional[Callable] = None):
     """Launch the refresh worker, or return None (with a log line) when
-    another finviz job is running. Only a SWEEP stamps the weekly clock."""
+    another finviz job is running. Only a SWEEP stamps the weekly clock, and
+    only once it has gone through its list (`_on_done`)."""
     busy = finviz_job_running(win)
     if busy:
         _say(win, f"{_KIND_LABEL[kind]} not started: {busy} is running.")
@@ -206,8 +209,6 @@ def start(win, symbols, *, kind: str, on_done: Optional[Callable] = None):
     worker.progress.connect(lambda d, t, s: _on_progress(win, worker, d, t, s))
     worker.finished_refresh.connect(lambda s: _on_done(win, worker, s, on_done))
     win._rev_worker = worker
-    if kind == "sweep":
-        stamp_sweep_now(win)
     worker.start()
     _say(win, "%s started: %s ticker(s) at %gs pacing (~%.1f %s)%s"
          % (_KIND_LABEL[kind], format(len(symbols), ","),
@@ -237,8 +238,10 @@ def stop_menu(win) -> None:
 
 def _counts(summary: dict) -> str:
     return ("%s fetched, %s without history, %s not covered, %s blocked, %s errors"
-            % tuple(format(summary.get(k, 0), ",") for k in
-                    (rsw.OK, rsw.NO_HISTORY, rsw.NOT_COVERED, rsw.BLOCKED, rsw.ERROR)))
+            % tuple(format(n, ",") for n in
+                    (*(summary.get(k, 0) for k in (rsw.OK, rsw.NO_HISTORY, rsw.NOT_COVERED,
+                                                   rsw.BLOCKED)),
+                     summary.get(rsw.ERROR, 0) + summary.get(rsw.NETWORK, 0))))
 
 
 def _on_progress(win, worker, done: int, total: int, summary: dict) -> None:
@@ -259,13 +262,16 @@ def _on_done(win, worker, summary: dict, on_done) -> None:
     if getattr(win, "_rev_worker", None) is worker:
         win._rev_worker = None
     label = _KIND_LABEL.get(worker.kind, "Revisions refresh")
+    if worker.kind == "sweep" and summary.get("finished"):
+        stamp_sweep_now(win)
     # A crash is reported as text under "error"; the sweep counts the tickers
     # that failed under the same key (9.7.0: one of those is not a crash).
     if isinstance(summary.get("error"), str):
         _say(win, f"{label} failed: {summary['error']}")
     else:
-        tail = (" (ABORTED - finviz throttling; the next run resumes from "
-                "staleness)" if summary.get("aborted")
+        tail = (" (ABORTED - %s; the next run resumes from staleness)"
+                % ("no internet connection" if summary.get("why") == "offline"
+                   else "finviz throttling") if summary.get("aborted")
                 else " (stopped)" if summary.get("stopped") else "")
         _say(win, "%s done%s: %s of %s ticker(s) - %s."
              % (label, tail, format(summary.get("done", 0), ","),

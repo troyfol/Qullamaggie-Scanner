@@ -994,7 +994,8 @@ class FirefoxCookieWaitWorker(QThread):
 
 
 class FinvizSnapshotSweepWorker(QThread):
-    """Background paced sweep of the finviz attribute grid (v7.0.0).
+    """Background paced finviz sweep (v7.0.0; since 10.0.0 also the estimate
+    revisions and new quarters of the same page).
 
     Deliberately NOT chained into the market-open auto-update: at 4.0s pacing
     the ~16,000-ticker universe (ETFs included) is ~18 hours, and blocking the Nasdaq calendar
@@ -1005,11 +1006,14 @@ class FinvizSnapshotSweepWorker(QThread):
     progress = pyqtSignal(int, int, dict)     # done, total, running summary
     finished_sweep = pyqtSignal(dict)         # final summary
     not_found = pyqtSignal(str)               # ticker finviz definitively lacks
+    covered = pyqtSignal(str)                 # ticker with reported quarters
 
-    def __init__(self, symbols, skip=None, parent=None):
+    def __init__(self, symbols, skip=None, *, revisions_due=(), no_quarters=None, parent=None):
         super().__init__(parent)
         self._symbols = list(symbols or [])
         self._skip = set(skip or set())
+        self._revisions_due = set(revisions_due)
+        self._no_quarters = no_quarters
         self._stop = False
 
     def stop(self):
@@ -1023,7 +1027,10 @@ class FinvizSnapshotSweepWorker(QThread):
             summary = ff.run_sweep(
                 self._symbols,
                 skip=self._skip,
+                revisions_due=self._revisions_due,
+                no_quarters=self._no_quarters,
                 on_not_found=self.not_found.emit,
+                on_covered=self.covered.emit,
                 progress=lambda d, t, s: self.progress.emit(d, t, s),
                 should_stop=lambda: self._stop,
             )

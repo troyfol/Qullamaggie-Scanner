@@ -45,9 +45,8 @@ STOPPABLE = ("refresh", "scan", "backtest")
 
 RUNNING, FINISHED, LOST = "running", "finished", "lost"
 
-# Steps of a daily refresh that are stamped when they START: after a stop the
-# rest waits for the next weekly sweep, not for the next daily refresh.
-WEEKLY_STEPS = ("Finviz attributes", "Estimate revisions")
+# The daily refresh's weekly step, last because it takes hours.
+WEEKLY_STEPS = ("Finviz sweep",)
 
 _CURRENT: Optional["Tracker"] = None
 
@@ -381,9 +380,8 @@ def stop_note(e: dict) -> str:
     """What stopping this run keeps and loses."""
     cmd = e.get("command")
     if cmd == "refresh":
-        rest = ("the rest of this sweep waits for the next weekly one"
-                if e.get("step") in WEEKLY_STEPS else "the next refresh picks up the rest")
-        return f"It stops at the next ticker. Everything already fetched is kept, and {rest}."
+        return ("It stops at the next ticker. Everything already fetched is kept, and the "
+                "next refresh picks up the rest.")
     if cmd == "scan":
         return "A stopped scan writes no results; the last results file stays as it is."
     if cmd == "backtest":

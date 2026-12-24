@@ -42,6 +42,7 @@ from .. import __version__, config, finnhub_client, scan_history
 from .. import hotkey as hotkey_mod
 from .. import periods, scoring
 from .. import refresh_state
+from .. import revisions_sweep as rsw
 from ..ohlcv_update import empty_bars_waiting
 from ..data_engine import (
     cached_symbols, check_schema_version, describe_suspect_session,
@@ -3520,20 +3521,24 @@ class MainWindow(QMainWindow):
         return refresh_state.calendar_days_due(
             refresh_state.FINVIZ_SWEEP, config.FINVIZ_SNAPSHOT_STALE_DAYS, legacy)
 
-    def _stamp_finviz_sweep_now(self) -> None:
-        """Record a sweep run. Stamped when a sweep is STARTED, not when it
-        finishes: a run that is stopped or aborted still spent hours of
-        requests, and re-offering it at the next launch would be nagging.
-        """
-        now = datetime.now().isoformat(timespec="seconds")
+    def _stamp_finviz_sweep_done(self) -> None:
+        """Record a finished sweep, for the attributes and for the estimate
+        revisions it brings along.
+
+        10.0.0 (BUG-9.7.2-09): only one that went through its whole list. It
+        used to be stamped at the start, so a sweep that lost the internet, or
+        that finviz threw out, was done for a week. The value is the moment it
+        was begun (`refresh_state.sweep_done`)."""
         try:
-            refresh_state.set_stamp(refresh_state.FINVIZ_SWEEP, now)
+            begun = refresh_state.sweep_done()
         except Exception as exc:
             log.debug("Could not write the finviz sweep stamp: %s", exc)
-        try:
-            self._qsettings().setValue(self._FINVIZ_SWEEP_LAST_RUN_KEY, now)
-        except Exception as exc:
-            log.debug("Could not stamp the finviz sweep run: %s", exc)
+            return
+        for key in (self._FINVIZ_SWEEP_LAST_RUN_KEY, revisions_refresh.LAST_RUN_KEY):
+            try:
+                self._qsettings().setValue(key, begun)
+            except Exception as exc:
+                log.debug("Could not stamp the finviz sweep run: %s", exc)
 
     def _maybe_prompt_finviz_sweep(self) -> None:
         """Offer an overdue sweep at launch. Never starts one on its own.
@@ -3557,31 +3562,31 @@ class MainWindow(QMainWindow):
             if not universe:
                 return
             skip = self._combined_finviz_snapshot_skip_set()
-            stale, n_si = self._finviz_attribute_due(universe, skip)
-            if not stale:
+            due = self._finviz_sweep_due(universe, skip)
+            if not due.todo:
                 # Due by the clock but nothing actually needs fetching - the
                 # earnings scavenge kept up. Stamp it so we stop asking.
-                self._stamp_finviz_sweep_now()
+                self._stamp_finviz_sweep_done()
                 return
-            hours = (len(stale) * config.FINVIZ_SNAPSHOT_MIN_INTERVAL_SEC) / 3600.0
+            hours = rsw.eta_hours(len(due.todo))
             answer = QMessageBox.question(
-                self, "Finviz Attributes Are Overdue",
+                self, "Finviz Data Is Overdue",
                 "<b>Last attribute refresh:</b> %s<br><br>"
-                "%s tickers are stale or have never been fetched%s - roughly "
+                "Attributes, estimate revisions and new quarters: %s tickers are "
+                "stale or have never been fetched%s - roughly "
                 "<b>%.1f hours</b> of requests at %gs pacing.<br><br>"
                 "This runs in the background, does not block scanning, and "
                 "can be stopped at any time; everything already fetched is "
                 "kept.<br><br>"
                 "Run it now?"
-                % (self._describe_age(last), format(len(stale), ","),
-                   self._si_due_note(n_si), hours,
-                   config.FINVIZ_SNAPSHOT_MIN_INTERVAL_SEC),
+                % (self._describe_age(last), format(len(due.todo), ","),
+                   self._sweep_due_note(due), hours, config.FINVIZ_MIN_INTERVAL_SEC),
                 QMessageBox.StandardButton.Yes
                 | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
             if answer == QMessageBox.StandardButton.Yes:
-                self._start_finviz_sweep(stale, skip)
+                self._start_finviz_sweep(due, skip)
             else:
                 self.status.showMessage(
                     "Finviz attributes are overdue - run "
@@ -3612,15 +3617,16 @@ class MainWindow(QMainWindow):
         return self._FV_SWEEP_LABELS.get(
             kind, self._FV_SWEEP_LABELS["refresh"])[which]
 
-    def _start_finviz_sweep(self, symbols, skip, *, kind="refresh") -> None:
+    def _start_finviz_sweep(self, due, skip, *, kind="refresh") -> None:
         """Launch the sweep worker. Shared by the refresh menu action, the
         overdue prompt and the gap fill so all three wire the same signals
         and feed the same skip list.
 
-        Only a REFRESH stamps the weekly cadence clock. A gap fill that
-        fetches a handful of new listings must not push the full refresh's
-        reminder back a week.
+        Only a REFRESH stamps the weekly cadence clock, once it has finished
+        (`_on_fv_sweep_done`). A gap fill that fetches a handful of new
+        listings must not push the full refresh's reminder back a week.
         """
+        symbols = due.todo
         # 9.7.2 (BUG-9.7.1-05): a refresh also asks old "not found" entries of
         # tickers that still trade again (finviz_snapshot.not_found_rechecks).
         self._fv_rechecks = None
@@ -3639,21 +3645,32 @@ class MainWindow(QMainWindow):
                 symbols = list(symbols) + [t for t in rechecks if t not in have]
                 skip = set(skip) - set(rechecks)
                 self._fv_rechecks = (set(rechecks), set(), pd.Timestamp.now(tz="UTC"))
-        worker = FinvizSnapshotSweepWorker(symbols, skip=skip, parent=self)
+        # 10.0.0: the page's quarters too, but not of funds, foreign shares,
+        # blacklisted tickers or the ones put on the finviz list by hand.
+        from ..skiplists import manual_entries
+        no_quarters = (set(self._blacklist) | set(self._etf_adr_auto_skip_set())
+                       | manual_entries(config.FINVIZ_BLACKLIST_FILE, "finviz skip list"))
+        self._fv_covered = set()
+        worker = FinvizSnapshotSweepWorker(symbols, skip=skip, revisions_due=due.revisions,
+                                           no_quarters=no_quarters, parent=self)
+        worker.covered.connect(self._on_fv_sweep_covered)
         worker.progress.connect(self._on_fv_sweep_progress)
         worker.finished_sweep.connect(self._on_fv_sweep_done)
         worker.not_found.connect(self._on_fv_sweep_not_found)
         self._fv_sweep_worker = worker
         self._fv_sweep_kind = kind
         if kind == "refresh":
-            self._stamp_finviz_sweep_now()
+            try:
+                refresh_state.sweep_begin()
+            except Exception as exc:
+                log.debug("Could not note the start of the finviz sweep: %s", exc)
         worker.start()
-        hours = (len(symbols) * config.FINVIZ_SNAPSHOT_MIN_INTERVAL_SEC) / 3600.0
+        hours = rsw.eta_hours(len(symbols))
         msg = ("%s started: %s ticker(s) at %gs pacing "
                "(~%.1f hours). Runs in the background; Data > Stop Finviz "
                "Attribute Refresh to cancel."
                % (self._fv_sweep_label(0), format(len(symbols), ","),
-                  config.FINVIZ_SNAPSHOT_MIN_INTERVAL_SEC, hours))
+                  config.FINVIZ_MIN_INTERVAL_SEC, hours))
         self.status.showMessage(msg)
         try:
             self.log_panel.write_line(msg)
@@ -3701,34 +3718,18 @@ class MainWindow(QMainWindow):
                         "sweep: %s", exc)
             return []
 
-    def _finviz_attribute_due(self, universe, skip, *, gap: bool = False):
-        """``(symbols, n_sector_only)`` for a finviz attribute run.
-
-        The refresh takes what `finviz_snapshot.stale_symbols` returns (the
-        gap fill, `missing_symbols`), plus every ticker with no row in the
-        sector / industry store yet (v9.0.0, Phase 11 follow-up). Those come
-        from the same page, and without this they would only arrive as each
-        ticker's snapshot aged past the weekly window, so after an upgrade
-        industry would take a week to fill. `n_sector_only` counts the
-        tickers added only for that reason; they go last.
-        """
-        from .. import finviz_snapshot as fvs
-        from .. import sector_industry as _si
-        base = (fvs.missing_symbols(universe, skip=skip) if gap
-                else fvs.stale_symbols(universe, skip=skip))
-        have = set(base)
-        try:
-            extra = [s for s in _si.missing_symbols(universe, skip=skip)
-                     if s not in have]
-        except Exception as exc:                        # noqa: BLE001
-            log.debug("sector/industry due list failed: %s", exc)
-            extra = []
-        return base + extra, len(extra)
+    def _finviz_sweep_due(self, universe, skip, *, gap: bool = False):
+        """What a finviz sweep would ask (`finviz_snapshot_fill.Due`)."""
+        from .. import finviz_snapshot_fill as ff
+        return ff.due(universe, skip=skip, gap=gap,
+                      revisions_skip=self._combined_finviz_skip_set())
 
     @staticmethod
-    def _si_due_note(n: int) -> str:
-        return (" (%s of them only for their sector / industry)"
-                % format(n, ",") if n else "")
+    def _sweep_due_note(due) -> str:
+        bits = ["%s only for their %s" % (format(n, ","), what)
+                for n, what in ((due.sector_only, "sector / industry"),
+                                (due.revisions_only, "estimate revisions")) if n]
+        return " (%s)" % ", ".join(bits) if bits else ""
 
     def _refresh_finviz_attributes(self):
         """Menu: start the paced attribute sweep, after confirming."""
@@ -3750,10 +3751,11 @@ class MainWindow(QMainWindow):
             return
 
         skip = self._combined_finviz_snapshot_skip_set()
-        stale, n_si = self._finviz_attribute_due(universe, skip)
+        due = self._finviz_sweep_due(universe, skip)
+        stale = due.todo
         last = fvs.last_updated()
-        pace = config.FINVIZ_SNAPSHOT_MIN_INTERVAL_SEC
-        hours = (len(stale) * pace) / 3600.0
+        pace = config.FINVIZ_MIN_INTERVAL_SEC
+        hours = rsw.eta_hours(len(stale))
 
         if not stale:
             QMessageBox.information(
@@ -3767,6 +3769,8 @@ class MainWindow(QMainWindow):
             "Universe: %s tickers<br>"
             "Skip-listed: %s (finviz-not-found + OHLCV blacklist)<br>"
             "Stale or never fetched: <b>%s</b>%s<br><br>"
+            "The same page brings the sector, the industry, the estimate "
+            "revisions and any quarter the store doesn't have yet.<br><br>"
             "At %gs pacing this is roughly <b>%.1f hours</b> of requests."
             "<br><br>"
             "This does not block scanning and can be stopped at any time; "
@@ -3774,7 +3778,7 @@ class MainWindow(QMainWindow):
             "Start the refresh?"
             % (self._describe_age(last), format(len(universe), ","),
                format(len(skip), ","), format(len(stale), ","),
-               self._si_due_note(n_si), pace, hours)
+               self._sweep_due_note(due), pace, hours)
         )
         if QMessageBox.question(
             self, "Refresh Finviz Attributes", msg,
@@ -3783,7 +3787,7 @@ class MainWindow(QMainWindow):
         ) != QMessageBox.StandardButton.Yes:
             return
 
-        self._start_finviz_sweep(stale, skip)
+        self._start_finviz_sweep(due, skip)
 
     def _gap_fill_finviz_attributes(self):
         """Menu: fetch attributes only for tickers that have none at all."""
@@ -3805,7 +3809,8 @@ class MainWindow(QMainWindow):
             return
 
         skip = self._combined_finviz_snapshot_skip_set()
-        missing, n_si = self._finviz_attribute_due(universe, skip, gap=True)
+        due = self._finviz_sweep_due(universe, skip, gap=True)
+        missing = due.todo
         if not missing:
             QMessageBox.information(
                 self, "Gap Fill Finviz Attributes",
@@ -3815,8 +3820,8 @@ class MainWindow(QMainWindow):
                 % format(len(skip), ","))
             return
 
-        pace = config.FINVIZ_SNAPSHOT_MIN_INTERVAL_SEC
-        hours = (len(missing) * pace) / 3600.0
+        pace = config.FINVIZ_MIN_INTERVAL_SEC
+        hours = rsw.eta_hours(len(missing))
         preview = ", ".join(missing[:12]) + (" ..." if len(missing) > 12
                                              else "")
         msg = (
@@ -3829,7 +3834,7 @@ class MainWindow(QMainWindow):
             "refresh's job, and its reminder is not reset by this.<br><br>"
             "Start the gap fill?"
             % (format(len(universe), ","), format(len(skip), ","),
-               format(len(missing), ","), self._si_due_note(n_si), preview,
+               format(len(missing), ","), self._sweep_due_note(due), preview,
                pace, hours)
         )
         if QMessageBox.question(
@@ -3839,7 +3844,7 @@ class MainWindow(QMainWindow):
         ) != QMessageBox.StandardButton.Yes:
             return
 
-        self._start_finviz_sweep(missing, skip, kind="gap")
+        self._start_finviz_sweep(due, skip, kind="gap")
 
     def _stop_finviz_attributes(self):
         worker = getattr(self, "_fv_sweep_worker", None)
@@ -3869,7 +3874,7 @@ class MainWindow(QMainWindow):
         # Status bar: fine-grained, transient, overwritten freely.
         pct = (done / total * 100.0) if total else 0.0
         remaining = max(0, total - done)
-        eta_h = (remaining * config.FINVIZ_SNAPSHOT_MIN_INTERVAL_SEC) / 3600.0
+        eta_h = rsw.eta_hours(remaining)
         label = self._fv_sweep_label(1)
         self.status.showMessage(
             "%s: %s/%s (%.1f%%) - %s fetched, %s not covered, "
@@ -3912,8 +3917,37 @@ class MainWindow(QMainWindow):
         # as "unknown" (7.0.2 fix). No guard: a miss here should be loud.
         self._skip_reasons.setdefault("finviz_snapshot", {})[sym] = "not_found"
 
+    #: 10.0.0: tickers of the earnings skip list the sweep saw quarters for.
+    #: A class default for the same bypass-init reason as `_fv_sweep_kind`.
+    _fv_covered = frozenset()
+
+    @pyqtSlot(str)
+    def _on_fv_sweep_covered(self, symbol: str):
+        if symbol in self._finviz_blacklist:
+            self._fv_covered.add(symbol)
+
+    def _settle_fv_covered(self) -> None:
+        """Finviz has quarters for these now, so they leave its skip list."""
+        back, self._fv_covered = sorted(self._fv_covered), set()
+        if not back:
+            return
+        try:
+            from .. import asks
+            from ..skiplists import remove_entries
+            remove_entries(config.FINVIZ_BLACKLIST_FILE, "finviz skip list", back)
+            asks.answered("finviz", back)
+            self._finviz_blacklist.difference_update(back)
+            self.log_panel.write_line(
+                "Finviz sweep: %d ticker(s) of the finviz skip list have quarters now and "
+                "left it (%s%s)" % (len(back), ", ".join(back[:8]), ", ..." if len(back) > 8 else ""))
+        except Exception as exc:                        # noqa: BLE001
+            log.warning("finviz skip list not updated after the sweep: %s", exc)
+
     @pyqtSlot(dict)
     def _on_fv_sweep_done(self, summary: dict):
+        self._settle_fv_covered()
+        if summary.get("finished") and self._fv_sweep_kind == "refresh":
+            self._stamp_finviz_sweep_done()
         try:
             self._save_finviz_snapshot_blacklist()
         except Exception as exc:
@@ -3939,13 +3973,17 @@ class MainWindow(QMainWindow):
             return
         tail = ""
         if summary.get("aborted"):
-            tail = " (ABORTED - finviz throttling)"
+            tail = " (ABORTED - %s)" % {
+                "offline": "no internet connection",
+                "layout": "finviz has likely changed its page",
+            }.get(summary.get("why"), "finviz throttling")
         elif summary.get("stopped"):
             tail = " (stopped by user)"
-        msg = ("%s done%s: %s saved, %s not covered, "
+        msg = ("%s done%s: %s saved, %s with new quarters, %s not covered, "
                "%s blocked, %s network errors, %s empty pages."
                % (self._fv_sweep_label(1), tail,
                   format(summary.get("written", 0), ","),
+                  format(summary.get("quarters", 0), ","),
                   format(summary.get("not_found", 0), ","),
                   format(summary.get("blocked", 0), ","),
                   format(summary.get("network", 0), ","),
@@ -3961,10 +3999,10 @@ class MainWindow(QMainWindow):
                     % format(summary.get("not_found", 0), ","))
             if summary.get("aborted"):
                 self.log_panel.write_line(
-                    "  \u21b3 Run aborted after repeated blocks. Progress is "
+                    "  \u21b3 Run aborted. Progress is "
                     "saved; the next run resumes from staleness."
                     if self._fv_sweep_kind != "gap"
-                    else "  \u21b3 Run aborted after repeated blocks. "
+                    else "  \u21b3 Run aborted. "
                     "Progress is saved; the next gap fill picks up only what "
                     "is still missing.")
         except Exception as exc:
@@ -3993,7 +4031,7 @@ class MainWindow(QMainWindow):
         covered = set()
         if not store.empty:
             covered = set(store[fvs.SYMBOL_COL].astype(str).str.upper())
-        stale, n_si = self._finviz_attribute_due(sorted(universe), skip)
+        due = self._finviz_sweep_due(sorted(universe), skip)
         # Say whether a sweep is in flight. Without this the dialog reads like
         # a static report and gives no way to check in on a running job.
         worker = getattr(self, "_fv_sweep_worker", None)
@@ -4015,7 +4053,7 @@ class MainWindow(QMainWindow):
             % (self._describe_age(fvs.last_updated()),
                format(len(universe), ","),
                format(len(covered & universe), ","),
-               format(len(stale), ","), self._si_due_note(n_si),
+               format(len(due.todo), ","), self._sweep_due_note(due),
                format(len(skip), ","),
                format(len(store), ","), format(fvs.pending_count(), ","))
         )

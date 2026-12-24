@@ -1,9 +1,11 @@
 """Estimate-revisions refresh (v9.0.0, Phase 5) — Qt-free engine.
 
-One loop serves both producers that exist only for this store:
+Since 10.0.0 the weekly finviz sweep (`finviz_snapshot_fill`) brings the
+revisions along with everything else on the page. This loop serves what asks
+for them alone:
 
-* the paced SWEEP (`Data -> Refresh Estimate Revisions...`), staleness-ordered
-  over the finviz-covered tickers, offered weekly at launch;
+* the paced refresh (`Data -> Refresh Estimate Revisions...`,
+  `refresh revisions`), staleness-ordered over the finviz-covered tickers;
 * the per-run PASSER REFRESH, which refetches the tickers a scan's
   non-revision funnel kept, when their revisions are older than the row's
   Max fetch age.
@@ -26,11 +28,12 @@ import logging
 import time
 from typing import Callable, Iterable, Optional
 
-from . import config, finviz_client, revisions_store as rs
+from . import config, finviz_client, net, revisions_store as rs
 
 log = logging.getLogger("scanner.revisions_sweep")
 
 OK = "ok"
+NETWORK = "network"              # no answer at all
 NO_HISTORY = "no_history"        # page fine, no earningsRevisionsData
 NOT_COVERED = "not_covered"      # finviz has no earnings page for it
 BLOCKED = "blocked"
@@ -107,7 +110,8 @@ def fetch_one(symbol: str) -> str:
         if kind == finviz_client.FAIL_EMPTY:
             rs.save(sym, None)          # mark the attempt (staleness order)
             return NOT_COVERED
-        return BLOCKED if kind in _BLOCK_KINDS else ERROR
+        return (BLOCKED if kind in _BLOCK_KINDS
+                else NETWORK if kind == finviz_client.FAIL_NETWORK else ERROR)
     n = finviz_fill.store_page_revisions(sym, data)
     if n is None:
         if finviz_client.last_revisions() is None:
@@ -142,7 +146,9 @@ def run_refresh(
 ) -> dict:
     """Refresh `symbols` in order. `progress(done, total, summary)` every 25
     tickers and at the end; `should_stop()` is polled before every fetch and
-    during a block pause. Returns the summary dict."""
+    during a pause. Returns the summary dict; ``finished`` says whether the
+    whole list was gone through, ``why`` why not. 10.0.0: a lost internet
+    connection is waited out and its tickers are asked again."""
     if max_consecutive_blocks is None:
         max_consecutive_blocks = config.FINVIZ_CONSEC_BLOCK_LIMIT
     todo = []
@@ -153,21 +159,49 @@ def run_refresh(
             seen.add(s)
             todo.append(s)
     summary = {"requested": len(todo), "done": 0, OK: 0, NO_HISTORY: 0,
-               NOT_COVERED: 0, BLOCKED: 0, ERROR: 0, "stopped": False,
-               "aborted": False}
+               NOT_COVERED: 0, BLOCKED: 0, NETWORK: 0, ERROR: 0, "stopped": False,
+               "aborted": False, "finished": not todo}
     if not todo:
         return summary
+
+    def stopped() -> bool:
+        return should_stop is not None and should_stop()
+
+    def hold(seconds: float) -> bool:
+        slept = 0.0
+        while slept < seconds:
+            if stopped():
+                return True
+            step = min(2.0, seconds - slept)
+            sleep(step)
+            slept += step
+        return stopped()
+
+    watch = net.LossWatch(pause=hold)
     consecutive = 0
     block_events = 0
     pause = config.FINVIZ_INITIAL_BLOCK_PAUSE_SEC
     try:
-        for i, sym in enumerate(todo, 1):
-            if should_stop is not None and should_stop():
+        i = 0
+        while i < len(todo):
+            if stopped():
                 summary["stopped"] = True
                 break
+            sym = todo[i]
             outcome = fetch_one(sym)
             summary[outcome] += 1
+            i += 1
             summary["done"] = i
+            state = watch.note(i - 1, outcome == NETWORK)
+            if state == net.STOP:
+                summary["stopped"] = stopped()
+                if not summary["stopped"]:
+                    summary.update(aborted=True, why="offline")
+                raise _Stopped
+            if state == net.BACK:
+                summary[NETWORK] -= i - watch.first
+                i = summary["done"] = watch.first
+                continue
             if outcome == BLOCKED:
                 consecutive += 1
                 if consecutive >= max_consecutive_blocks:
@@ -175,19 +209,14 @@ def run_refresh(
                     if block_events > config.FINVIZ_MAX_BLOCKS_PER_RUN:
                         log.warning("revisions refresh: %d block events — aborting",
                                     block_events)
-                        summary["aborted"] = True
+                        summary.update(aborted=True, why="throttled")
                         raise _Stopped
                     log.warning("revisions refresh: %d consecutive blocks — pausing "
                                 "%ds (block event %d/%d)", consecutive, pause,
                                 block_events, config.FINVIZ_MAX_BLOCKS_PER_RUN)
-                    slept = 0.0
-                    while slept < pause:
-                        if should_stop is not None and should_stop():
-                            summary["stopped"] = True
-                            raise _Stopped
-                        step = min(2.0, pause - slept)
-                        sleep(step)
-                        slept += step
+                    if hold(pause):
+                        summary["stopped"] = True
+                        raise _Stopped
                     consecutive = 0
                     pause = min(pause * 2, config.FINVIZ_MAX_BLOCK_PAUSE_SEC)
             else:
@@ -197,6 +226,8 @@ def run_refresh(
                     progress(i, len(todo), dict(summary))
                 except Exception:
                     pass
+        else:
+            summary["finished"] = True
     except _Stopped:
         pass
     finally:

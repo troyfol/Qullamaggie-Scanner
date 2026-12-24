@@ -129,7 +129,7 @@ def test_fetch_earnings_404_is_empty_not_network(monkeypatch):
     # otherwise a cluster of dead tickers spuriously trips the fill loop's
     # consecutive-block backoff. Regression guard for that bug.
     monkeypatch.setattr(finviz_client.creq, "get",
-                        lambda *a, **k: _Resp(404, "Not Found"))
+                        lambda *a, **k: _Resp(404, '<b>Ticker "ADAMG" not found.</b>'))
     assert finviz_client.fetch_earnings("ADAMG") is None
     assert finviz_client.last_failure_kind() == finviz_client.FAIL_EMPTY
 

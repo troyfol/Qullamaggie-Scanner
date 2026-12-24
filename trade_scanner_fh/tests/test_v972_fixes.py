@@ -504,20 +504,22 @@ def test_the_app_asks_them_again_too(monkeypatch):
     win.status, win.log_panel = MagicMock(), MagicMock()
     win._universe_df = pd.DataFrame({"symbol": ["A", "DDC"], "exchange": ["Q", "A"]})
     win._finviz_snapshot_blacklist = {"DDC", "SITC", "X"}
-    win._stamp_finviz_sweep_now = lambda: None
+    win._stamp_finviz_sweep_done = lambda: None
     win._save_finviz_snapshot_blacklist = lambda: None
+    win._blacklist = win._finviz_blacklist = set()
+    from trade_scanner_fh.finviz_snapshot_fill import Due
     started = {}
 
     class Worker:
-        def __init__(self, symbols, skip=None, parent=None):
+        def __init__(self, symbols, skip=None, **k):
             started.update(symbols=list(symbols), skip=set(skip))
-            self.progress = self.finished_sweep = self.not_found = MagicMock()
+            self.progress = self.finished_sweep = self.not_found = self.covered = MagicMock()
 
         def start(self):
             pass
     monkeypatch.setattr(mw, "FinvizSnapshotSweepWorker", Worker)
     monkeypatch.setattr(FS, "not_found_rechecks", lambda universe, **k: ["DDC", "SITC"])
-    win._start_finviz_sweep(["A"], {"DDC", "SITC", "X"})
+    win._start_finviz_sweep(Due(["A"], set()), {"DDC", "SITC", "X"})
     assert started["symbols"] == ["A", "DDC", "SITC"] and started["skip"] == {"X"}
     win._on_fv_sweep_not_found("SITC")
     settled = {}
@@ -530,7 +532,7 @@ def test_the_app_asks_them_again_too(monkeypatch):
     assert settled == {"asked": {"DDC", "SITC"}, "missing": {"SITC"}}
     assert win._finviz_snapshot_blacklist == {"SITC", "X"} and win._fv_rechecks is None
     # A gap fill asks nobody again.
-    win._start_finviz_sweep(["A"], {"DDC", "X"}, kind="gap")
+    win._start_finviz_sweep(Due(["A"], set()), {"DDC", "X"}, kind="gap")
     assert started["symbols"] == ["A"] and win._fv_rechecks is None
 
 

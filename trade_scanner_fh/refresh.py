@@ -91,9 +91,9 @@ TARGETS = {t.name: t for t in (
            ("bulk", "gap", "smart")),
     Target("reconcile", "Reconcile dates", "rebuild earnings_dates.parquet from every source"),
     Target("sector-map", "Sector map", "the sector map (--mode bulk|gap)", ("bulk", "gap")),
-    Target("attributes", "Finviz attributes",
-           "finviz attributes, sector and industry (--mode stale|gap; ~4 s a ticker)",
-           ("stale", "gap")),
+    Target("attributes", "Finviz sweep",
+           "finviz attributes, sector, industry, estimate revisions and new quarters "
+           "(--mode stale|gap; ~4 s a ticker)", ("stale", "gap")),
     Target("revisions", "Estimate revisions", "the estimate-revisions sweep (~4 s a ticker)"),
 )}
 
@@ -194,7 +194,8 @@ class Run:
         self.started = datetime.now()
         self._universe = None
         self._skips: dict = {}
-        self._reasons: dict = {}
+        self._reasons: dict = {}         # {list: {ticker: reason}} added by this run
+        self._dropped: dict = {}         # {list: {tickers}} taken off it
         self._dirty: set = set()
         self._status_at = 0.0
         self._step: Optional[Step] = None
@@ -335,13 +336,27 @@ class Run:
                 self._reasons.setdefault(name, {})[t] = reason
                 self._dirty.add(name)
 
+    def drop_skip(self, name: str, ticker: str) -> None:
+        """The source has something for it after all."""
+        with self._lock:
+            self.skip(name).discard(ticker)
+            self._reasons.get(name, {}).pop(ticker, None)
+            self._dropped.setdefault(name, set()).add(ticker)
+            self._dirty.add(name)
+
     def save_skips(self) -> None:
-        from .skiplists import save_with_reasons
+        """Write this run's additions and removals, and nothing else: the
+        entries on disk keep their dates and reasons (10.0.0)."""
+        from .skiplists import add_entries, remove_entries
         for name in sorted(self._dirty):
             path, _fmt, label = _SKIP_FILES[name]
+            reasons = self._reasons.pop(name, {})
+            dropped = self._dropped.pop(name, set())
             try:
-                save_with_reasons(path(), label, self._skips[name], self._reasons.get(name, {}))
-                self.say(f"{label}: {len(self._reasons.get(name, {}))} ticker(s) added")
+                if dropped:
+                    remove_entries(path(), label, dropped)
+                if reasons:
+                    self.say(f"{label}: {add_entries(path(), label, reasons):,} ticker(s) added")
             except Exception as exc:
                 self.warn(f"could not save the {label}: {exc}")
         self._dirty.clear()
@@ -948,17 +963,19 @@ def _sector_map(run: Run, st: Step):
     st.summary = f"{filled} filled, {errors} errors / no data"
 
 
-def _attributes(run: Run, st: Step, *, scheduled: bool):
+def _finviz_sweep(run: Run, st: Step, *, scheduled: bool):
+    """One page per ticker for everything finviz has (`finviz_snapshot_fill`).
+    10.0.0: attributes and revisions were two sweeps of the same page."""
+    from . import asks
     from . import finviz_snapshot as fvs
     from . import finviz_snapshot_fill as ff
-    from . import sector_industry as si
+    from .skiplists import manual_entries
     gap = (run.opts.mode or "stale") == "gap" and not scheduled
-    if scheduled and not run.opts.force and not refresh_state.calendar_days_due(
-            refresh_state.FINVIZ_SWEEP, config.FINVIZ_SNAPSHOT_STALE_DAYS,
-            _legacy(refresh_state.FINVIZ_SWEEP)):
+    if scheduled and not run.opts.force and not any(
+            refresh_state.calendar_days_due(key, config.FINVIZ_SNAPSHOT_STALE_DAYS, _legacy(key))
+            for key in (refresh_state.FINVIZ_SWEEP, refresh_state.REVISIONS_SWEEP)):
         st.status, st.summary = "skipped", "not due (weekly)"
         return
-    universe = [str(x).upper().strip() for x in run.universe_symbols() if str(x).strip()]
     skip = run.combined("finviz_snapshot")
     # 9.7.2 (BUG-9.7.1-05): a refresh asks old "not found" entries of tickers
     # that still trade again.
@@ -969,92 +986,104 @@ def _attributes(run: Run, st: Step, *, scheduled: bool):
         except Exception as exc:                         # noqa: BLE001
             log.warning("finviz 'not found' re-check skipped: %s", exc)
         skip = skip - set(rechecks)
-    base = fvs.missing_symbols(universe, skip=skip) if gap else fvs.stale_symbols(universe, skip=skip)
-    have = set(base)
-    try:
-        extra = [s for s in si.missing_symbols(universe, skip=skip) if s not in have]
-    except Exception as exc:                             # noqa: BLE001
-        log.debug("sector/industry due list failed: %s", exc)
-        extra = []
-    todo = base + extra
-    have = set(todo)
-    todo += [s for s in rechecks if s not in have]
-    if not gap:
-        refresh_state.set_stamp(refresh_state.FINVIZ_SWEEP)   # stamped when a sweep STARTS
-    if not todo:
+        refresh_state.sweep_begin()
+    due = ff.due(run.universe_symbols(), skip=skip, revisions_skip=run.combined("finviz"),
+                 rechecks=rechecks, gap=gap)
+    if not due.todo:
         st.status, st.summary = "ok", "nothing stale"
+        if not gap:
+            refresh_state.sweep_done()
         return
-    hours = len(todo) * config.FINVIZ_SNAPSHOT_MIN_INTERVAL_SEC / 3600.0
-    run.say(f"Finviz attributes: {len(todo):,} ticker(s) (~{hours:.1f} h)"
-            + (f", {len(rechecks):,} of them 'not found' before and asked again"
-               if rechecks else ""))
+    from .revisions_sweep import eta_hours
+    run.say(f"Finviz sweep: {len(due.todo):,} ticker(s) (~{eta_hours(len(due.todo)):.1f} h)"
+            + (f", {len(due.revisions):,} with estimate revisions due" if due.revisions else "")
+            + (f", {len(rechecks):,} 'not found' before and asked again" if rechecks else ""))
     missing_again: set = set()
+    # The quarters of funds, foreign shares and blacklisted tickers aren't
+    # wanted, nor of the ones the owner put on the finviz list himself.
+    path, _fmt, label = _SKIP_FILES["finviz"]
+    no_quarters = (set(run.skip("ohlcv")) | run.etf_adr() | manual_entries(path(), label))
 
     def not_found(sym):
         missing_again.add(str(sym).upper())
         run.add_skip("finviz_snapshot", sym, "not_found")
+    covered: set = set()
     import pandas as pd
     since = pd.Timestamp.now(tz="UTC")
-    summary = ff.run_sweep(todo, skip=skip, on_not_found=not_found,
+    summary = ff.run_sweep(due.todo, skip=skip, revisions_due=due.revisions,
+                           no_quarters=no_quarters, on_not_found=not_found,
+                           on_covered=covered.add,
                            progress=lambda d, t, _s: run.progress(d, t), should_stop=run.stopped)
+    back = covered & run.skip("finviz")
+    for sym in back:
+        run.drop_skip("finviz", sym)
+    asks.answered("finviz", covered)
     run.save_skips()
-    _sweep_result(run, st, summary, len(todo), "Data > Refresh Finviz Attributes")
+    _sweep_result(run, st, summary, len(due.todo), "Data > Refresh Finviz Attributes")
+    if back:
+        st.counts["back_on_earnings_list"] = len(back)
+        run.say(f"Finviz sweep: {len(back):,} ticker(s) of the finviz skip list have quarters "
+                f"now and left it ({', '.join(sorted(back)[:8])}{', ...' if len(back) > 8 else ''})")
+    if not gap and (summary or {}).get("finished"):
+        refresh_state.sweep_done()
     if rechecks:
         served, missing = fvs.settle_not_found_rechecks(rechecks, missing_again, since=since)
         run.skip("finviz_snapshot").difference_update(served)
         st.counts.update(rechecked=len(rechecks), back_on_finviz=len(served),
                          still_not_found=len(missing))
-        run.say(f"Finviz attributes: of {len(rechecks):,} 'not found' ticker(s) asked again, "
+        run.say(f"Finviz sweep: of {len(rechecks):,} 'not found' ticker(s) asked again, "
                 f"{len(served):,} are back on finviz"
                 + (f" ({', '.join(served[:8])}{', ...' if len(served) > 8 else ''})" if served else "")
                 + f", {len(missing):,} still missing")
 
 
-def _revisions(run: Run, st: Step, *, scheduled: bool):
+def _revisions(run: Run, st: Step):
     from . import revisions_sweep as rsw
-    if scheduled and not run.opts.force and not refresh_state.calendar_days_due(
-            refresh_state.REVISIONS_SWEEP, config.ESTIMATE_REVISIONS_STALE_DAYS,
-            _legacy(refresh_state.REVISIONS_SWEEP)):
-        st.status, st.summary = "skipped", "not due (weekly)"
-        return
-    covered = rsw.covered_symbols()
+    covered = rsw.covered_symbols() & {s.upper() for s in run.universe_symbols()}
     if not covered:
         st.status, st.summary = "skipped", "no finviz-covered ticker"
         return
     skip = run.combined("finviz")
     stale = rsw.stale_symbols(sorted(covered), max_age_days=config.ESTIMATE_REVISIONS_REFETCH_DAYS,
                               skip=skip)
-    refresh_state.set_stamp(refresh_state.REVISIONS_SWEEP)    # stamped when a sweep STARTS
     if not stale:
         st.status, st.summary = "ok", "nothing stale"
+        refresh_state.set_stamp(refresh_state.REVISIONS_SWEEP)
         return
-    hours = len(stale) * config.FINVIZ_SNAPSHOT_MIN_INTERVAL_SEC / 3600.0
-    run.say(f"Estimate revisions: {len(stale):,} of {len(covered):,} covered ticker(s) (~{hours:.1f} h)")
+    run.say(f"Estimate revisions: {len(stale):,} of {len(covered):,} covered ticker(s) "
+            f"(~{rsw.eta_hours(len(stale)):.1f} h)")
     summary = rsw.run_refresh(stale, progress=lambda d, t, _s: run.progress(d, t),
                               should_stop=run.stopped)
+    if (summary or {}).get("finished"):
+        refresh_state.set_stamp(refresh_state.REVISIONS_SWEEP)
     _sweep_result(run, st, summary, len(stale), "Data > Refresh Estimate Revisions")
 
 
+_SWEEP_WHY = {"throttled": "finviz kept throttling", "offline": "the internet connection was gone",
+              "layout": "finviz has likely changed its page"}
+
+
 def _sweep_result(run: Run, st: Step, summary, due: int, menu: str) -> None:
-    """A weekly sweep's counts, and whether it got through. 9.7.0: one that
-    finviz throttled and the sweep abandoned used to read as done."""
+    """A sweep's counts, and whether it got through. 9.7.0: one that finviz
+    throttled and the sweep abandoned used to read as done."""
     summary = summary or {}
     st.counts = {k: v for k, v in summary.items() if isinstance(v, (int, float, str))}
     st.summary = f"{due:,} due; " + ", ".join(
         f"{k.replace('_', ' ')} {v:,}" if isinstance(v, int) else f"{k.replace('_', ' ')} {v}"
-        for k, v in st.counts.items() if not isinstance(v, bool))
+        for k, v in st.counts.items() if not isinstance(v, bool) and k != "why")
     if isinstance(summary.get("error"), str):
         st.status = "failed"
     elif summary.get("aborted"):
+        why = _SWEEP_WHY.get(summary.get("why") or "throttled", str(summary.get("why")))
         st.status = "warning"
-        st.summary += "; ABORTED (finviz throttling)"
-        run.warn(f"{st.title}: abandoned, finviz kept throttling. What it fetched is saved; "
-                 f"{menu} carries on with the rest, or the next weekly sweep does")
+        st.summary += f"; ABORTED ({why})"
+        run.warn(f"{st.title}: abandoned, {why}. What it fetched is saved; the next refresh "
+                 f"goes on with the rest, or {menu} does")
 
 
 DAILY_STEPS = ("Store passes", "Universe", "OHLCV update", "Split artifacts",
                "Nasdaq calendar", "Yahoo dates", "Earnings smart refresh")
-SWEEP_STEPS = job_progress.WEEKLY_STEPS         # "Finviz attributes", "Estimate revisions"
+SWEEP_STEPS = job_progress.WEEKLY_STEPS         # "Finviz sweep"
 
 
 def _daily(run: Run):
@@ -1076,8 +1105,7 @@ def _daily(run: Run):
         run.step("earnings", "Earnings smart refresh", _earnings)
     _retry_empty_prices(run)             # before the sweeps, which take hours
     if run.opts.sweeps:
-        run.step("attributes", "Finviz attributes", _attributes, scheduled=True)
-        run.step("revisions", "Estimate revisions", _revisions, scheduled=True)
+        run.step("attributes", "Finviz sweep", _finviz_sweep, scheduled=True)
 
 
 _SINGLE = {
@@ -1092,8 +1120,8 @@ _SINGLE = {
     "finnhub": ("Finnhub earnings", _source, {"key": "finnhub"}),
     "reconcile": ("Reconcile dates", _reconcile, {}),
     "sector-map": ("Sector map", _sector_map, {}),
-    "attributes": ("Finviz attributes", _attributes, {"scheduled": False}),
-    "revisions": ("Estimate revisions", _revisions, {"scheduled": False}),
+    "attributes": ("Finviz sweep", _finviz_sweep, {"scheduled": False}),
+    "revisions": ("Estimate revisions", _revisions, {}),
 }
 
 

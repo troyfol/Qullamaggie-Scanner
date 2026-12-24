@@ -28,6 +28,16 @@ _CONNECTION_ERRORS = frozenset({
 _ANSWERED = frozenset({"HTTPError"})          # the server answered, with an error
 
 
+# What a refresh shows while a loop deep inside a source waits (`listen`).
+_listener: Optional[Callable[[str], None]] = None
+
+
+def listen(say: Optional[Callable[[str], None]]) -> None:
+    """Where `wait_online` reports when its caller gave it no `say`; None ends it."""
+    global _listener
+    _listener = say
+
+
 def is_connection_error(exc: BaseException) -> bool:
     """Did the request fail before the server answered (no connection, a
     timeout, a reset)? An HTTP error status is an answer."""
@@ -58,6 +68,7 @@ def wait_online(*, pause: Callable[[float], bool],
     `pause(seconds)` waits and returns True to stop (`threading.Event.wait`)."""
     if online():
         return True
+    say = say or _listener
     limit = float(config.NET_WAIT_MAX_HOURS if max_hours is None else max_hours) * 3600.0
     started = time.monotonic()
     every = float(config.NET_WAIT_EVERY_SEC)
@@ -81,3 +92,39 @@ def wait_online(*, pause: Callable[[float], bool],
     if say:
         say(msg)
     return False
+
+
+GO_ON, BACK, STOP = "", "back", "stop"
+
+
+class LossWatch:
+    """Notices a lost connection in a loop over tickers, and waits it out.
+
+        state = watch.note(i, failed)     # after ticker i; failed = no answer
+        GO_ON   carry on
+        BACK    the connection was gone and is back: ask again from `watch.first`
+        STOP    stopped while waiting, or it stayed away
+    """
+
+    def __init__(self, *, pause: Callable[[float], bool], after: Optional[int] = None,
+                 say: Optional[Callable[[str], None]] = None,
+                 before: Optional[Callable[[], None]] = None):
+        self._pause, self._say = pause, say
+        self._before = before                 # called before a wait: save what there is
+        self._after = int(after or config.FILL_NET_CHECK_AFTER)
+        self._row = 0
+        self.first = 0
+
+    def note(self, i: int, failed: bool) -> str:
+        if not failed:
+            self._row = 0
+            return GO_ON
+        if not self._row:
+            self.first = i
+        self._row += 1
+        if self._row % self._after or online():
+            return GO_ON
+        self._row = 0
+        if self._before is not None:
+            self._before()
+        return BACK if wait_online(pause=self._pause, say=self._say) else STOP

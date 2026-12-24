@@ -898,7 +898,7 @@ def test_not_covered_and_no_history_mark_the_attempt(fake_finviz):
     script, calls = fake_finviz
     script.update({"NC": FC.FAIL_EMPTY, "NH": "nohist", "NET": FC.FAIL_NETWORK})
     s = RSW.run_refresh(["NC", "NH", "NET"])
-    assert (s[RSW.NOT_COVERED], s[RSW.NO_HISTORY], s[RSW.ERROR]) == (1, 1, 1)
+    assert (s[RSW.NOT_COVERED], s[RSW.NO_HISTORY], s[RSW.NETWORK]) == (1, 1, 1)
     assert set(RS.last_fetch_times()) == {"NC", "NH"}   # a network error is retried
     assert RS.load("NC").empty and RS.load("NH").empty
 
@@ -990,6 +990,8 @@ def win(_qapp, store, monkeypatch):
     w._rev_worker = None
     w._rev_passers = None
     w._combined_finviz_skip_set = lambda: set()
+    w._finviz_universe_symbols = lambda: ["AAA", "BBB", "CCC", "DDD"]
+    w._is_finviz_sweep_due = lambda: False
     lines = []
     w.log_panel = type("L", (), {"write_line": lambda self, s: lines.append(s)})()
     w.status = type("S", (), {"showMessage": lambda self, *a, **k: None})()
@@ -1050,6 +1052,10 @@ def test_the_weekly_offer_follows_the_attribute_sweeps_rules(win, monkeypatch):
     RR.maybe_prompt_sweep(win)                      # not due: silent
     assert not asked
     _stamp(win, 7)
+    win._is_finviz_sweep_due = lambda: True
+    RR.maybe_prompt_sweep(win)                      # 10.0.0: that offer includes them
+    assert not asked
+    win._is_finviz_sweep_due = lambda: False
     win._fv_sweep_worker = _Busy()
     RR.maybe_prompt_sweep(win)                      # due, but finviz is busy
     assert not asked and RR.is_sweep_due(win)
@@ -1076,12 +1082,19 @@ def test_accepting_the_offer_starts_the_stalest_first(win, monkeypatch):
     assert win._started == [(["AAA", "BBB", "CCC"], "sweep")]
 
 
-def test_the_start_stamps_before_the_worker_starts():
-    import inspect
+@pytest.mark.parametrize("kind, summary, stamped", [
+    ("sweep", {"finished": True}, True), ("sweep", {"stopped": True}, False),
+    ("sweep", {"aborted": True}, False), ("passers", {"finished": True}, False)])
+def test_only_a_finished_sweep_is_stamped(monkeypatch, kind, summary, stamped):
+    """10.0.0 (BUG-9.7.2-09): it used to be stamped when it started."""
+    from types import SimpleNamespace
     from trade_scanner_fh.gui import revisions_refresh as RR
-    src = inspect.getsource(RR.start)
-    assert src.index("stamp_sweep_now") < src.index("worker.start()")
-    assert 'if kind == "sweep"' in src
+    seen = []
+    monkeypatch.setattr(RR, "stamp_sweep_now", seen.append)
+    monkeypatch.setattr(RR, "_say", lambda win, msg: None)
+    worker = SimpleNamespace(kind=kind)
+    RR._on_done(SimpleNamespace(_rev_worker=worker), worker, summary, None)
+    assert bool(seen) is stamped
 
 
 def _run_params(*keys, **kw):

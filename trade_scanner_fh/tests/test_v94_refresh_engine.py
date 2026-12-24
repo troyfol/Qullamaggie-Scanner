@@ -81,7 +81,7 @@ def world(tmp_parquets, monkeypatch):
 
     def sweep(syms, skip=None, on_not_found=None, progress=None, should_stop=None, **k):
         on_not_found("ZZZ")
-        return {"fetched": len(syms)}
+        return {"fetched": len(syms), "finished": True}
     monkeypatch.setattr(finviz_snapshot_fill, "run_sweep", rec("attrs", sweep))
     monkeypatch.setattr(revisions_sweep, "covered_symbols", lambda: {"AAA", "BBB"})
     monkeypatch.setattr(revisions_sweep, "stale_symbols", lambda s, **k: ["AAA"])
@@ -97,7 +97,11 @@ def test_daily_follows_the_launch_sequence_then_the_due_sweeps(world):
     rep = R.run("daily")
     assert rep["ok"] and rep["exit_code"] == 0, rep
     assert [n for n, _ in _steps(rep)] == ["passes", "universe", "ohlcv", "splits", "nasdaq",
-                                            "yahoo-dates", "earnings", "attributes", "revisions"]
+                                            "yahoo-dates", "earnings", "attributes"]
+    # One finviz sweep brings the revisions along (10.0.0).
+    sweep = world["attrs"][0]
+    assert sweep[0][0] == ["AAA"] and sweep[1]["revisions_due"] == {"AAA"}
+    assert "ETF1" in sweep[1]["no_quarters"] and "revs" not in world
     assert all(s in ("ok",) for _, s in _steps(rep)), _steps(rep)
     # The launch update: the universe minus the blacklist, plus the benchmarks.
     syms = FakeUpdate.calls[0].symbols
@@ -105,7 +109,7 @@ def test_daily_follows_the_launch_sequence_then_the_due_sweeps(world):
     assert set(config.REFERENCE_TICKERS) <= set(syms)
     # Each step marked done in THIS data folder.
     for key in RS.STAMPS:
-        assert RS.get_stamp(key), key
+        assert bool(RS.get_stamp(key)) is (key != RS.SWEEP_BEGUN), key
     # Tickers a source doesn't cover land on its skip list with a reason.
     assert BlacklistManager(config.FINVIZ_BLACKLIST_FILE).load_entries()["BBB"][1] == "empty"
     zk = BlacklistManager(config.DATA_DIR / "zacks_blacklist.txt").load_entries()
@@ -125,14 +129,14 @@ def test_a_second_run_the_same_day_skips_what_is_done(world):
     d = dict(_steps(rep))
     assert d["ohlcv"] == "skipped" and d["nasdaq"] == "skipped"
     assert "yahoo-dates" not in d                      # the slice rides on the sweep
-    assert d["attributes"] == "skipped" and d["revisions"] == "skipped"
+    assert d["attributes"] == "skipped"
     assert d["earnings"] == "ok"                       # the smart refresh still runs
     assert len(FakeUpdate.calls) == 1
 
 
 def test_no_sweeps_leaves_the_long_sweeps_out(world):
     rep = R.run("daily", R.Options(sweeps=False))
-    assert "attributes" not in dict(_steps(rep)) and "revisions" not in dict(_steps(rep))
+    assert "attributes" not in dict(_steps(rep))
 
 
 def test_a_stopped_ohlcv_update_suppresses_the_earnings_refresh(world):
