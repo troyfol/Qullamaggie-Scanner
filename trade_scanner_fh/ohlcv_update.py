@@ -12,6 +12,12 @@ any later update fetches it again; and an update that ends with many of them
 tries once more right away (`_second_try`). A scheduled refresh keeps trying
 for a while (`try_empty_again`, refresh.py).
 
+10.0.0: a request Yahoo didn't answer is a failure, not an update; a lost
+connection is waited for; what failed is asked a second time; and bars without
+a price are filled from Yahoo's quote service (the newest session) or its
+hourly bars (older days, `price_fill.py`) until the daily bar arrives.
+`incomplete` says why an update isn't finished; only a finished one is stamped.
+
 The app's `gui.workers.UpdateWorker` is `QThread` + this class and turns the
 four `_emit_*` hooks into its signals, so the app behaves exactly as before.
 The command line's `refresh` (and a scheduled refresh job) uses
@@ -29,7 +35,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from . import config
+from . import config, net, price_fill
 from .data_engine import (
     _last_cached_date, cached_spans, clear_ohlcv_cache, download_many,
     download_one, empty_newest_bars, find_interior_gaps, find_late_starts,
@@ -38,7 +44,7 @@ from .data_engine import (
     rebuild_ticker, record_gap_attempts, reference_sessions, select_head_checks,
     save_suspect_sessions, select_gap_rebuilds, summarize_last_bar_health,
     trading_days_back, update_suspect_sessions, watched_session_days,
-    write_anomaly_report,
+    write_anomaly_report, ScrapeResult,
 )
 
 # The app's session logs have always carried these lines as "scanner.gui";
@@ -96,6 +102,28 @@ def empty_bars_waiting() -> int:
     except Exception as exc:              # a reminder list never stops a launch
         log.debug("flagged bars not read: %s", exc)
         return 0
+
+
+def newest_session_ready(*, count: Optional[int] = None) -> Optional[bool]:
+    """Does Yahoo's daily history have prices for the newest session yet?
+    Asked of a few well-known tickers before a two-hour download (10.0.0).
+    None: they couldn't be asked."""
+    from .data_engine import _download_raw, _on_days
+    day = target_session()
+    have = none = 0
+    for sym in config.REFERENCE_TICKERS[:count or config.OHLCV_PRETEST_TICKERS]:
+        try:
+            df = _download_raw(sym, (day - timedelta(days=5)).isoformat(),
+                               (day + timedelta(days=1)).isoformat())
+        except Exception as exc:                          # noqa: BLE001
+            log.info("test of the newest session: %s not answered - %s", sym, exc)
+            continue
+        row = df.loc[_on_days(df.index, [day])] if len(df) else df
+        if len(row) and row["Close"].notna().any():
+            have += 1
+        else:
+            none += 1
+    return None if not (have or none) else have >= none
 
 
 class OhlcvUpdater:
@@ -160,6 +188,19 @@ class OhlcvUpdater:
         self._empty_day = None
         self._tried_again = 0
         self._now_priced = 0
+        # 10.0.0. `unanswered`: tickers Yahoo didn't answer for, or that were
+        # not asked before the run gave up; `behind`: tickers it answered for
+        # when it had no bar of the newest session at all; `incomplete`: why
+        # this update isn't finished ("" = it is).
+        self.unanswered: list[str] = []
+        self.behind: list[str] = []
+        self.incomplete = ""
+        self._asked = 0
+        self._ask_again: dict = {}       # {ticker: its earlier days to ask again}
+        self._filled_days: dict = {}     # ...of which filled from another source
+        self._from_quotes = 0
+        self._from_hourly = 0
+        self._settled = 0
 
     @property
     def empty_day(self):
@@ -241,8 +282,12 @@ class OhlcvUpdater:
         # 2026-12-17 bars that came back empty looked current until the next
         # session (BUG-9.6.0-02).
         empty = empty_newest_bars(self.symbols, target, self._spans, holed)
-        if empty and not (stale or missing):
-            return self._fetch_only_empty(empty)
+        self._find_earlier_days(holed, target)
+        # 10.0.0: many empty bars get their own test-then-fetch even when some
+        # tickers are missing - a few always are, so this path never ran.
+        many = len(empty) > config.OHLCV_NAN_MIN_SAMPLE
+        if empty and not (stale or (missing and not many)):
+            return self._fetch_only_empty(empty, missing)
 
         to_update = stale + missing + empty
         if not to_update:
@@ -315,25 +360,31 @@ class OhlcvUpdater:
 
     # ── Newest bars without a price (9.7.0, BUG-9.6.0-02) ─────────────
 
-    def _fetch_only_empty(self, empty: list[str]) -> None:
-        """Every ticker has a bar for the newest session, but these have no
-        price on it: fetch them again. A few are simply fetched; for many, a
-        test of the most-traded ones first says whether Yahoo has them yet."""
+    def _fetch_only_empty(self, empty: list[str], missing: list[str] = ()) -> None:
+        """No ticker is behind the newest session, but these have no price on
+        it: fetch them again. A few are simply fetched; for many, a test of the
+        most-traded ones first says whether Yahoo has them yet. ``missing``
+        (never cached) are downloaded along the way."""
         day = self._through
         msg = (f"OHLCV update: every ticker is at {day}, but {len(empty):,} have no "
-               f"price on it -> fetching those again...")
+               f"price on it -> fetching those again..."
+               + (f" ({len(missing):,} missing one(s) too)" if missing else ""))
         self._emit_log(msg)
         log.info(msg)
         if len(empty) <= config.OHLCV_NAN_MIN_SAMPLE:
             self._finish(*self._download_pass(empty), try_again=False)
             return
+        updated, errors = self._download_pass(list(missing)) if missing else (0, 0)
+        if self._stop.is_set() or self.gave_up:
+            self._finish(updated, errors, try_again=False)
+            return
         self._empty_day = pd.Timestamp(day)
         self.empty_left = self._most_traded_first(empty)
         if self._fetch_empty():
-            self._finish(self._now_priced, 0, try_again=False)
+            self._finish(updated + self._now_priced, errors, try_again=False)
         else:
             self.waiting_for_prices = not self._stop.is_set()
-            self._emit_finished(0, 0)
+            self._emit_finished(updated, errors)
 
     def _most_traded_first(self, symbols: list[str]) -> list[str]:
         volume = {}
@@ -364,12 +415,14 @@ class OhlcvUpdater:
 
     def _fetch_empty(self) -> bool:
         """Test a few of `empty_left`; when Yahoo has prices, fetch them all.
-        Returns whether it had. Never writes a bar after the judged session,
-        never overwrites a priced one, and leaves the run's own error list and
-        verdict alone."""
+        What still has none is then filled from Yahoo's quote service (10.0.0).
+        Returns whether prices came in. Never writes a bar after the judged
+        session, never overwrites a priced one, and leaves the run's own error
+        list and verdict alone."""
         day, todo = self._empty_day, list(self.empty_left)
         sample = todo[:max(1, int(config.OHLCV_EMPTY_RETRY_PROBE))]
-        keep = (self._through, self.overwrite, list(self._failed_tickers), self.gave_up)
+        keep = (self._through, self.overwrite, list(self._failed_tickers), self.gave_up,
+                list(self.unanswered), self._asked)
         self._through, self.overwrite = self._judge_through, False
         try:
             before = len(self._results)
@@ -386,17 +439,120 @@ class OhlcvUpdater:
                 self._emit_log(f"Yahoo still has no {day.date()} prices "
                                f"({priced} of {len(sample)} tested).")
         finally:
-            self._through, self.overwrite, self._failed_tickers, self.gave_up = keep
+            (self._through, self.overwrite, self._failed_tickers, self.gave_up,
+             self.unanswered, self._asked) = keep
         self._keep_latest_results()
         have = {r.symbol for r in self._results if _priced_on(r, day)}
         self.empty_left = [s for s in todo if s not in have]
+        filled = self._fill_from_quotes()
+        ready = ready or filled * 2 >= len(todo)
         self._tried_again = max(self._tried_again, len(todo))
         self._now_priced += len(todo) - len(self.empty_left)
         return ready
 
+    def _fill_from_quotes(self) -> int:
+        """`empty_left` from the quote service; returns how many got a price."""
+        if not self.empty_left or self._stop.is_set():
+            return 0
+        day, todo = self._empty_day, list(self.empty_left)
+        self._emit_log(f"Filling {len(todo):,} empty {day.date()} bar(s) from Yahoo's quote "
+                       f"service...")
+        try:
+            done = price_fill.fill_from_quotes(
+                todo, day, pause=self._stop.wait,
+                progress=lambda d, t: self._emit_progress(d, t))
+        except Exception as exc:                          # noqa: BLE001
+            log.warning("quote fill failed: %s", exc, exc_info=True)
+            return 0
+        at = {r.symbol: r for r in self._results}
+        for sym in done:
+            r = at.get(sym)
+            if r is None:                    # not fetched by this run: still judged
+                r = ScrapeResult(symbol=sym, last_bar_date=day)
+                self._results.append(r)
+            if r.last_bar_date == day:
+                r.last_bar_nan = False
+            if day in self._watch_days or day in r.watched_bars:
+                r.watched_bars[day] = False
+        self.empty_left = [s for s in todo if s not in done]
+        self._from_quotes += len(done)
+        msg = (f"Quote service: {len(done):,} of {len(todo):,} empty {day.date()} bar(s) now have "
+               f"prices (Yahoo's daily bars replace them when they arrive)")
+        self._emit_log(msg)
+        log.info(msg)
+        if done:
+            clear_ohlcv_cache()
+        return len(done)
+
+    # ── Earlier days without a price (10.0.0) ──────────────────────────
+
+    def _find_earlier_days(self, holed: set, target) -> None:
+        """Which tickers have to be asked for days before the refetch overlap:
+        those with a bar without a price, or one filled from another source."""
+        try:
+            led = price_fill.load_ledger()
+            filled = price_fill.filled_days(led)
+            since = pd.Timestamp(target) - timedelta(days=config.PRICE_EMPTY_LOOKBACK_DAYS)
+            here = set(self.symbols)
+            self._filled_days = {s: d for s, d in filled.items() if s in here}
+            self._ask_again = {s: list(d) for s, d in self._filled_days.items()}
+            for sym in holed & here:
+                days = [d for d in price_fill.empty_days(sym, since=since)
+                        if d < pd.Timestamp(target)
+                        and int(led["tried"].get(d.date().isoformat(), {}).get(sym, 0) or 0)
+                        < config.PRICE_FILL_MAX_TRIES]
+                if days:
+                    self._ask_again.setdefault(sym, []).extend(days)
+        except Exception as exc:                          # noqa: BLE001
+            log.warning("earlier days without a price not looked up: %s", exc, exc_info=True)
+            self._ask_again, self._filled_days = {}, {}
+
+    def _fill_earlier_days(self) -> None:
+        """The earlier days that are still empty after Yahoo was asked for them
+        again: fill them from its hourly bars, the most-traded tickers first."""
+        asked = {r.symbol for r in self._results if getattr(r, "status", None) == "ok"}
+        since = pd.Timestamp(self._judge_through) - timedelta(
+            days=config.PRICE_EMPTY_LOOKBACK_DAYS)
+        todo: dict = {}
+        for sym in asked & set(self._ask_again):
+            wanted = set(self._ask_again[sym])
+            days = [d for d in price_fill.empty_days(sym, since=since) if d in wanted]
+            if days:
+                todo[sym] = days
+        if not todo:
+            return
+        order = self._most_traded_first(sorted(todo))[:config.PRICE_FILL_MAX_PER_RUN]
+        self._emit_log(f"{len(todo):,} ticker(s) have earlier days without a price: filling "
+                       f"{len(order):,} from Yahoo's hourly bars...")
+        bars = tickers = fails = 0
+        for i, sym in enumerate(order, 1):
+            if self._stop.is_set():
+                break
+            try:
+                n = len(price_fill.fill_from_hourly(sym, todo[sym]))
+                fails = 0
+                bars, tickers = bars + n, tickers + (n > 0)
+            except Exception as exc:                      # noqa: BLE001
+                fails += 1
+                log.info("%s: hourly bars not answered - %s", sym, exc)
+                if fails >= config.NET_FAILS_IN_A_ROW:
+                    self._emit_log("Hourly bars: Yahoo stopped answering, the rest waits for "
+                                   "the next update.")
+                    break
+            self._emit_progress(i, len(order))
+            if self._stop.wait(config.YFINANCE_PAUSE_SEC):
+                break
+        self._from_hourly = bars
+        msg = f"Hourly bars: {bars:,} earlier empty day(s) of {tickers:,} ticker(s) filled"
+        self._emit_log(msg)
+        log.info(msg)
+        if bars:
+            clear_ohlcv_cache()
+
     def _keep_latest_results(self) -> None:
-        """One result a ticker: a second fetch that worked replaces the first in
-        place, so the checks judge what is on disk, in the order of the run."""
+        """One result a ticker: a second fetch that was answered replaces the
+        first in place, so the checks judge what is on disk, in the order of
+        the run."""
         at: dict = {}
         out: list = []
         for r in self._results:
@@ -404,7 +560,9 @@ class OhlcvUpdater:
             if sym not in at:
                 at[sym] = len(out)
                 out.append(r)
-            elif getattr(r, "status", None) == "ok":
+            elif getattr(r, "status", None) == "ok" or (
+                    getattr(r, "status", None) == "no_data"
+                    and getattr(out[at[sym]], "status", None) == "error"):
                 out[at[sym]] = r
         self._results = out
 
@@ -423,6 +581,61 @@ class OhlcvUpdater:
                 health is not None and health.is_suspect() and self.empty_left)
         return self._now_priced > before
 
+    def try_again(self) -> bool:
+        """A later try at everything this update still misses (10.0.0): the
+        tickers Yahoo didn't answer for, the ones behind the newest session,
+        and the bars without a price. Returns whether anything came in;
+        `work_left` says whether another try is worth it."""
+        before = self.work_left
+        if (self.unanswered or self.behind) and not self._stop.is_set():
+            if self.behind and not self.unanswered:
+                ready = newest_session_ready()
+                if not ready:
+                    self._emit_log(f"Yahoo still has no {self._judge_through} bars.")
+                    return False
+            todo = list(dict.fromkeys(self.unanswered + self.behind))
+            self.gave_up = False
+            self.unanswered = []
+            self._download_pass(todo, label="Second try")
+            self._keep_latest_results()
+            self._second_try()
+            self._judge_arrival()
+            health = self._report_last_bar_health()
+            self._update_suspect_sessions(health)
+            self.waiting_for_prices = bool(
+                self.empty_left and not self._stop.is_set()
+                and health is not None and health.is_suspect())
+        elif self.waiting_for_prices:
+            self.try_empty_again()
+        return self.work_left < before
+
+    @property
+    def work_left(self) -> int:
+        """How many tickers a later try could still bring (0: finished)."""
+        if self.incomplete:
+            return len(set(self.unanswered) | set(self.behind)) or 1
+        return len(self.empty_left) if self.waiting_for_prices else 0
+
+    def _judge_arrival(self) -> None:
+        """Did the data really arrive? Sets `incomplete` and `behind`."""
+        self.incomplete, self.behind = "", []
+        n = len(self.unanswered)
+        if self.gave_up:
+            self.incomplete = f"stopped early with {n:,} ticker(s) left"
+        elif n > max(config.OHLCV_FAILED_MAX, self._asked * config.OHLCV_FAILED_MAX_PCT / 100.0):
+            self.incomplete = f"{n:,} of {self._asked:,} ticker(s) got no answer"
+        if self._through is None or self.incomplete:
+            return
+        # Yahoo may answer for every ticker and have no bar of the session yet.
+        day = pd.Timestamp(self._through)
+        near = [r for r in self._results if getattr(r, "status", None) == "ok"
+                and r.last_bar_date is not None and r.last_bar_date >= day - timedelta(days=10)]
+        late = [r.symbol for r in near if r.last_bar_date < day]
+        if len(near) >= config.OHLCV_NAN_MIN_SAMPLE and len(late) * 2 > len(near):
+            self.behind = late
+            self.incomplete = (f"Yahoo had no {self._through} bar for {len(late):,} of "
+                               f"{len(near):,} ticker(s)")
+
     def _download_pass(self, to_update: list[str], *, force_start=None,
                        label: str = "OHLCV update") -> tuple[int, int]:
         """Run the batched, rate-limited download loop over ``to_update``.
@@ -430,6 +643,12 @@ class OhlcvUpdater:
         Shared by the ordinary incremental update and the deep refresh so both
         get the same batching, rate-limit backoff, progress reporting and
         failed-ticker capture. ``force_start`` is forwarded to download_one.
+
+        10.0.0: several requests in a row without an answer end the batch at
+        once. With the connection gone the pass waits for it and asks those
+        tickers again; otherwise it backs off as before. Tickers Yahoo didn't
+        answer for are asked a second time at the end; what is left after that
+        (or was never asked, when the pass gave up) is in `unanswered`.
         """
         # Phase 3 I1: parallel download with shared rate limiter. Tickers
         # are processed in BATCH_SIZE chunks so rate-limit backoff can fire
@@ -437,13 +656,12 @@ class OhlcvUpdater:
         BATCH_SIZE = 200
         WORKERS = 6
         total = len(to_update)
-        updated = 0
-        errors = 0
-        completed = 0
+        final: dict = {}                     # {ticker: its latest result}
         counted_at = time.monotonic()
-        max_retries = self.max_retries
-        backoff_threshold = self.backoff_threshold
-        backoff_wait_base = self.backoff_wait
+        noted = 0
+        in_a_row = 0
+        trip = threading.Event()             # ends a batch that gets no answers
+        trip_at = max(int(config.NET_FAILS_IN_A_ROW), WORKERS + 1)
 
         # v8.0.1: every ticker reports the state of its bar on each session a
         # previous run flagged, so `_finish` can confirm the repair (or not).
@@ -453,119 +671,181 @@ class OhlcvUpdater:
             log.warning("suspect-session list not loaded: %s", exc)
             self._watch_days = ()
         watch = self._watch_days
+        earlier = {}
+        if force_start is None:
+            earlier = {k: v for k, v in (("ask_again", self._ask_again),
+                                         ("filled_days", self._filled_days)) if v}
+
+        def _tally() -> tuple[int, int]:
+            ok = sum(1 for r in final.values() if r.status == "ok")
+            bad = sum(1 for r in final.values() if r.status not in ("ok", "stopped")
+                      and not getattr(r, "history_kept", False))   # 9.7.1: kept on purpose
+            return ok, bad
 
         def _on_result(res):
             """Invoked from the as_completed loop for each finished ticker.
             Runs in the UpdateWorker thread (not a pool worker), so list
             mutation and signal emission are safe."""
-            nonlocal updated, errors, completed, counted_at
-            completed += 1
+            nonlocal counted_at, in_a_row, noted
+            if res.status == "stopped":      # cancelled: not asked
+                return
+            final[res.symbol] = res
             self._results.append(res)
-            if res.status == "ok":
-                updated += 1
-            elif res.status == "stopped":
-                pass  # cancelled via stop_flag — don't count as error
-            elif getattr(res, "history_kept", False):
-                pass  # 9.7.1: cache kept on purpose, counted in `_finish`
+            if getattr(res, "no_answer", False):
+                in_a_row += 1
+                if in_a_row >= trip_at:
+                    trip.set()
             else:
-                errors += 1
-                self._failed_tickers.append(res.symbol)
-
+                in_a_row = 0
             # 9.5.0: the count moves every second or so (it was every 200
             # tickers, ~100 s); the log line keeps its 200.
-            now = time.monotonic()
+            now, completed = time.monotonic(), len(final)
             if completed % 200 == 0 or completed == total \
                     or now - counted_at >= PROGRESS_EVERY_SEC:
                 counted_at = now
                 self._emit_progress(completed, total)
-            if completed % 200 == 0 or completed == total:
-                self._emit_log(
-                    f"{label}: {completed}/{total} "
-                    f"({updated} ok, {errors} err)"
-                )
-                log.info("%s: %d/%d (%d ok, %d err)", label,
-                         completed, total, updated, errors)
+            if completed != noted and (completed % 200 == 0 or completed == total):
+                noted = completed
+                ok, bad = _tally()
+                self._emit_log(f"{label}: {completed}/{total} ({ok} ok, {bad} err)")
+                log.info("%s: %d/%d (%d ok, %d err)", label, completed, total, ok, bad)
 
-        batch_start = 0
-        while batch_start < total:
-            if self._stop.is_set():
-                self._emit_log(f"{label} stopped at {completed}/{total}")
-                break
-
-            batch = to_update[batch_start:batch_start + BATCH_SIZE]
-            batch_results = download_many(
-                batch,
+        def _fetch(symbols):
+            return download_many(
+                symbols,
                 max_workers=WORKERS,
                 min_interval_sec=config.YFINANCE_PAUSE_SEC,
                 progress_cb=_on_result,
-                stop_flag=self._stop.is_set,
+                stop_flag=lambda: self._stop.is_set() or trip.is_set(),
                 force_start=force_start,
                 overwrite=self.overwrite,
                 watch_dates=watch,
                 through=self._through,
+                **earlier,
             )
-            batch_start += len(batch)
+
+        def _wait_for_connection() -> bool:
+            if net.wait_online(pause=self._stop.wait, say=self._emit_log):
+                return True
+            if not self._stop.is_set():
+                self.gave_up = True
+            return False
+
+        queue = list(to_update)
+        while queue:
+            if self._stop.is_set():
+                self._emit_log(f"{label} stopped at {len(final)}/{total}")
+                break
+            batch, queue = queue[:BATCH_SIZE], queue[BATCH_SIZE:]
+            trip.clear()
+            in_a_row = 0
+            results = _fetch(batch)
+            if self._stop.is_set():
+                queue = [s for s in batch if s not in final] + queue
+                continue
+            left = [s for s in batch if s not in final]
+            errors = [r for r in results if r.status == "error"]
+            lost = [r.symbol for r in errors if getattr(r, "no_connection", False)]
+            if (trip.is_set() or len(lost) >= trip_at) and lost and not net.online():
+                if not _wait_for_connection():
+                    queue = lost + left + queue
+                    break
+                for s in lost:
+                    final.pop(s, None)
+                queue = lost + left + queue
+                continue
+            queue = left + queue
 
             # Rate-limit detection — if a batch had many failures, back off
             # before starting the next one.
-            batch_errors = sum(1 for r in batch_results if r.status == "error")
-            if (self._backoff_enabled_ref[0]
-                    and batch_errors >= backoff_threshold
-                    and batch_start < total
-                    and not self._stop.is_set()):
-                backoff_cleared = False
-                for retry in range(1, max_retries + 1):
-                    if self._stop.is_set():
-                        break
-                    wait = backoff_wait_base * retry
-                    self._emit_log(
-                        f"Rate limited ({batch_errors}/{len(batch)} errors "
-                        f"in batch). Backing off {wait}s "
-                        f"(retry {retry}/{max_retries})..."
-                    )
-                    log.warning("Rate limit detected, backing off %ds", wait)
-
-                    # Event.wait() returns early if stop is set — more
-                    # responsive than chunked time.sleep().
-                    if self._stop.wait(timeout=wait):
-                        break
-
-                    # Probe with a single serial download to check if unblocked
-                    probe_sym = to_update[batch_start]
-                    try:
-                        probe = download_one(
-                            probe_sym,
-                            force_start=force_start,
-                            overwrite=self.overwrite,
-                            watch_dates=watch,
-                            through=self._through,
-                        )
-                        if probe.status == "ok":
-                            # Kept with the rest so the probe ticker counts in
-                            # the health checks and the anomaly report too.
-                            self._results.append(probe)
-                            updated += 1
-                            completed += 1
-                            batch_start += 1
-                            self._emit_log("Rate limit cleared, resuming...")
-                            log.info("Rate limit cleared after %ds backoff", wait)
-                            backoff_cleared = True
-                            break
-                    except Exception:
-                        pass
-
-                if not backoff_cleared and not self._stop.is_set():
-                    self._emit_log(
-                        f"Rate limit persists after {max_retries} retries. "
-                        f"Stopping update. Will retry remaining on next launch."
-                    )
-                    log.warning("Rate limit persists, stopping update")
-                    # 9.7.0: not a finished update (see `gave_up`). It used to be
-                    # stamped as one, so the next launch skipped what was left.
-                    self.gave_up = True
+            if (self._backoff_enabled_ref[0] and queue
+                    and (trip.is_set() or len(errors) >= self.backoff_threshold)):
+                if not self._back_off(queue, len(errors), len(batch), _on_result,
+                                      force_start, watch, earlier):
                     break
+                queue = [s for s in queue if s not in final]
 
-        return updated, errors
+        # What got no answer is asked once more, a little later.
+        again = [s for s, r in final.items() if getattr(r, "no_answer", False)]
+        if again and not queue and not (self._stop.is_set() or self.gave_up):
+            if not self._stop.wait(config.OHLCV_SECOND_TRY_PAUSE_SEC):
+                if net.online() or _wait_for_connection():
+                    self._emit_log(f"{label}: asking {len(again):,} ticker(s) without an "
+                                   f"answer once more...")
+                    trip.clear()
+                    in_a_row = 0
+                    _fetch(again)
+                    self._keep_latest_results()
+
+        settled = [(s, d) for s, r in final.items() for d in getattr(r, "settled_days", ())]
+        if settled:
+            price_fill.update_ledger(settled=settled)
+            self._settled += len(settled)
+        unanswered = [s for s, r in final.items() if getattr(r, "no_answer", False)]
+        if self.gave_up:
+            unanswered += [s for s in queue if s not in final]
+        skip = set(unanswered)
+        self.unanswered = [s for s in self.unanswered if s not in final] + unanswered
+        self._asked += total
+        # Never a ticker Yahoo simply didn't answer for: the app offers to
+        # blacklist this list.
+        self._failed_tickers += [
+            s for s, r in final.items() if s not in skip and r.status not in ("ok", "stopped")
+            and not getattr(r, "history_kept", False)]
+        return _tally()
+
+    def _back_off(self, queue: list[str], errors: int, asked: int, on_result, force_start,
+                  watch, earlier: dict) -> bool:
+        """Wait longer and longer, testing one ticker each time, until Yahoo
+        answers. False: stopped, or it never did (`gave_up`)."""
+        for retry in range(1, self.max_retries + 1):
+            if self._stop.is_set():
+                return False
+            wait = self.backoff_wait * retry
+            self._emit_log(
+                f"Rate limited ({errors}/{asked} errors "
+                f"in batch). Backing off {wait}s "
+                f"(retry {retry}/{self.max_retries})..."
+            )
+            log.warning("Rate limit detected, backing off %ds", wait)
+
+            # Event.wait() returns early if stop is set — more
+            # responsive than chunked time.sleep().
+            if self._stop.wait(timeout=wait):
+                return False
+
+            # Probe with a single serial download to check if unblocked
+            sym = queue[0]
+            more = {k: v[sym] for k, v in earlier.items() if v.get(sym)}
+            try:
+                probe = download_one(
+                    sym,
+                    force_start=force_start,
+                    overwrite=self.overwrite,
+                    watch_dates=watch,
+                    through=self._through,
+                    **more,
+                )
+            except Exception:
+                continue
+            if probe.status != "error":
+                # Any answer will do (10.0.0). Kept with the rest so the probe
+                # ticker counts in the health checks and the anomaly report too.
+                on_result(probe)
+                self._emit_log("Rate limit cleared, resuming...")
+                log.info("Rate limit cleared after %ds backoff", wait)
+                return True
+
+        if not self._stop.is_set():
+            self._emit_log(
+                f"Rate limit persists after {self.max_retries} retries. "
+                f"Stopping update. Will retry remaining on next launch."
+            )
+            log.warning("Rate limit persists, stopping update")
+            # 9.7.0: not a finished update (see `gave_up`). It used to be
+            # stamped as one, so the next launch skipped what was left.
+            self.gave_up = True
+        return False
 
     def _finish(self, updated: int, errors: int, *, try_again: bool = True) -> None:
         """End-of-run reporting shared by both update modes: the second try at
@@ -576,6 +856,13 @@ class OhlcvUpdater:
                 self._second_try()
             except Exception as exc:  # a repair must never break the update
                 log.warning("second try at the empty bars failed: %s", exc, exc_info=True)
+        self._judge_arrival()
+        if self._ask_again and self.force_days_back is None and not self._stop.is_set() \
+                and not self.gave_up:
+            try:
+                self._fill_earlier_days()
+            except Exception as exc:                      # noqa: BLE001
+                log.warning("earlier empty days not filled: %s", exc, exc_info=True)
 
         # Audit 2026-08-16 (F12): persist what `validate_ticker` found instead
         # of logging it at INFO and dropping it on the floor.
@@ -623,7 +910,12 @@ class OhlcvUpdater:
         late_bars, late_tickers = sum(late), sum(1 for n in late if n > 0)
         kept = {r.symbol for r in self._results if getattr(r, "history_kept", False)}
         kept |= self._history_kept
-        msg = (f"OHLCV update complete: {updated} updated, {errors} errors"
+        quiet = sum(1 for r in self._results if getattr(r, "nothing_new", False))
+        updated = max(0, updated - quiet)
+        msg = (f"OHLCV update {'NOT complete' if self.incomplete else 'complete'}: "
+               f"{updated} updated, {errors} errors"
+               + (f" - {self.incomplete}" if self.incomplete else "")
+               + (f", {quiet:,} with nothing new at Yahoo" if quiet else "")
                + (f", {gaps_fixed} gap-repaired" if gaps_fixed else "")
                + (f", {overwritten:,} cached bar(s) overwritten"
                   if overwritten else "")
@@ -638,7 +930,13 @@ class OhlcvUpdater:
                   f"part of it: {', '.join(sorted(kept)[:8])}{', …' if len(kept) > 8 else ''})"
                   if kept else "")
                + (f", {self._now_priced:,} of {self._tried_again:,} empty bar(s) priced by a "
-                  f"second fetch" if self._tried_again and try_again else ""))
+                  f"second fetch" if self._tried_again and try_again else "")
+               + (f", {self._from_quotes:,} newest bar(s) filled from Yahoo's quotes"
+                  if self._from_quotes else "")
+               + (f", {self._from_hourly:,} earlier empty day(s) filled from hourly bars"
+                  if self._from_hourly else "")
+               + (f", {self._settled:,} filled bar(s) replaced by Yahoo's daily one"
+                  if self._settled else ""))
         self._emit_log(msg)
         log.info(msg)
 
@@ -904,6 +1202,8 @@ class UpdateResult:
     stopped: bool = False
     crashed: bool = False
     gave_up: bool = False            # a rate limit ended it early (9.7.0)
+    incomplete: str = ""             # why it isn't finished (10.0.0)
+    unanswered: int = 0              # tickers Yahoo didn't answer for (10.0.0)
     lines: list = field(default_factory=list)
 
 
@@ -944,4 +1244,6 @@ class OhlcvUpdate(OhlcvUpdater):
         self.result.stopped = self._stop.is_set()
         self.result.crashed = self.crashed
         self.result.gave_up = self.gave_up
+        self.result.incomplete = self.incomplete
+        self.result.unanswered = len(self.unanswered)
         return self.result

@@ -215,15 +215,29 @@ def test_a_few_empty_ones_are_just_fetched(night, monkeypatch):
     assert y.asked == SYMS[:12] and not any("SUSPECT" in ln for ln in res.lines)
 
 
-def test_they_join_an_update_that_has_other_work(night, monkeypatch):
+def test_a_missing_ticker_does_not_switch_the_quick_path_off(night, monkeypatch):
+    """10.0.0 (BUG-9.7.2-10): a few tickers are always missing, so with them in
+    the way the test-first path never ran in the live store."""
     night.last, night.empty = D17, SYMS[:200]
     monkeypatch.setattr(OU, "cached_spans", lambda syms, **k: {
         s: None if s == "NEW" else (pd.Timestamp("2026-01-02"), T17, 200) for s in syms})
     monkeypatch.setattr(OU, "_last_cached_date", lambda s: None)
     y = Yahoo(monkeypatch, priced=True)
     res = OU.OhlcvUpdate(SYMS + ["NEW"]).run()
-    assert y.asked == ["NEW"] + SYMS[:200]
-    assert any("0 stale, 1 missing, 200 without a price on 2026-12-17" in ln for ln in res.lines)
+    assert y.asked == ["NEW"] + SYMS[:200][::-1], "the missing one, then the most traded first"
+    assert any("200 have no price on it" in ln and "1 missing" in ln for ln in res.lines)
+    assert res.updated == 201
+
+
+def test_a_few_empty_ones_join_an_update_that_has_other_work(night, monkeypatch):
+    night.last, night.empty = D17, SYMS[:12]
+    monkeypatch.setattr(OU, "cached_spans", lambda syms, **k: {
+        s: None if s == "NEW" else (pd.Timestamp("2026-01-02"), T17, 200) for s in syms})
+    monkeypatch.setattr(OU, "_last_cached_date", lambda s: None)
+    y = Yahoo(monkeypatch, priced=True)
+    res = OU.OhlcvUpdate(SYMS + ["NEW"]).run()
+    assert y.asked == ["NEW"] + SYMS[:12]
+    assert any("0 stale, 1 missing, 12 without a price on 2026-12-17" in ln for ln in res.lines)
 
 
 def test_nothing_empty_is_up_to_date(night, monkeypatch):

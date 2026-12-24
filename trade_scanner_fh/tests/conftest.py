@@ -190,6 +190,19 @@ def _isolate_main_window(monkeypatch, tmp_path_factory):
     # 9.7.2: every OHLCV run's `_finish` would ask Yahoo about the days before
     # a late-starting file. Off in tests; its own tests turn it on with a fake.
     monkeypatch.setattr(_cfg, "OHLCV_HEAD_CHECK_ENABLED", False)
+    # 10.0.0: the connection test, Yahoo's quote service and its hourly bars are
+    # never asked; the filled-days ledger follows the test's DATA_DIR; and the
+    # second try at unanswered tickers doesn't wait.
+    from trade_scanner_fh import net as _net
+    from trade_scanner_fh import price_fill as _pf
+    import pandas as _pd
+    monkeypatch.setattr(_net, "online", lambda timeout=None: True)
+    monkeypatch.setattr(_pf, "_quote_page", lambda symbols: [])
+    monkeypatch.setattr(_pf, "_hourly", lambda symbol, start, end: _pd.DataFrame())
+    monkeypatch.setattr(_pf, "ledger_path",
+                        lambda: (state_dir if _cfg.DATA_DIR == _import_data_dir
+                                 else Path(_cfg.DATA_DIR)) / _cfg.PRICE_FILLS_FILE)
+    monkeypatch.setattr(_cfg, "OHLCV_SECOND_TRY_PAUSE_SEC", 0)
     # 9.2.0: every finished window scan saves an in-app run file beside
     # DATA_DIR (gui/app_runs.py) - for a test that would be the package
     # folder or the shared pytest base folder. Each test gets its own.

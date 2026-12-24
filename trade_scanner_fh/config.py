@@ -901,6 +901,37 @@ OHLCV_EMPTY_RETRY_PROBE = 8
 OHLCV_EMPTY_RETRY_EVERY_MIN = 15
 OHLCV_EMPTY_RETRY_MAX_HOURS = 3.0
 
+# -- 10.0.0: a refresh that arrives, or says it didn't ----------------------
+# When several requests in a row fail, the connection itself is tested (a plain
+# connection to one of these, any one is enough) and a lost one is waited for.
+NET_CHECK_HOSTS = ("query1.finance.yahoo.com", "www.nasdaq.com", "finviz.com", "www.sec.gov")
+NET_CHECK_TIMEOUT_SEC = 5.0
+NET_WAIT_EVERY_SEC = 30
+NET_WAIT_MAX_HOURS = 6.0
+# Failed requests in a row before a loop stops to look at the connection.
+NET_FAILS_IN_A_ROW = 8
+# The price update tests this many well-known tickers first: when most of them
+# have no price for the newest session, a scheduled refresh does its other steps
+# before the two-hour download.
+OHLCV_PRETEST_TICKERS = 6
+OHLCV_PRETEST_MIN_UPDATE = 1000      # smaller updates just run
+# An update with more failed tickers than this (count, and % of those asked) is
+# not finished: it isn't stamped as done, and the next one carries on.
+OHLCV_FAILED_MAX = 25
+OHLCV_FAILED_MAX_PCT = 1.0
+OHLCV_SECOND_TRY_PAUSE_SEC = 20      # before the unanswered ones are asked again
+# Bars without a price: the newest session is filled from Yahoo's quote service,
+# an older one from its hourly bars (price_fill.py). A filled bar is replaced by
+# Yahoo's own daily bar when that arrives within PRICE_FILL_KEEP_DAYS.
+PRICE_FILLS_FILE = "price_fills.json"
+PRICE_FILL_KEEP_DAYS = 30
+PRICE_EMPTY_LOOKBACK_DAYS = 365      # how far back an empty day is looked for
+PRICE_QUOTE_BATCH = 200
+PRICE_FILL_COMPARE_DAYS = 6          # days around it that give the price basis
+PRICE_FILL_MAX_SPREAD_PCT = 2.0      # ...and must agree this closely
+PRICE_FILL_MAX_PER_RUN = 1500        # hourly requests in one update
+PRICE_FILL_MAX_TRIES = 3             # no hourly bars that often: a day without trades
+
 # -- Suspect-session watch (v8.0.1) ----------------------------------------
 # A session the warning above flags is written here, with the list of tickers
 # whose bar on it was null, and every later OHLCV run re-checks exactly those

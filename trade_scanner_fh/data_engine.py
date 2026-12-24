@@ -28,8 +28,9 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq_reader
 import yfinance as yf
+from yfinance.exceptions import YFPricesMissingError, YFTzMissingError
 
-from . import config
+from . import config, net
 
 log = logging.getLogger("scanner.data")
 
@@ -67,6 +68,16 @@ class ScrapeResult:
     # cached one was kept (9.7.1, see `_history_lost`). With status "no_data"
     # nothing was written; with "ok" the new bars were added to the old ones.
     history_kept: bool = False
+    # 10.0.0: Yahoo answered, and had no bar for the days asked for (a halted or
+    # delisted ticker). Not an error, and not an update either.
+    nothing_new: bool = False
+    # 10.0.0: with status "error", Yahoo didn't answer (so nothing is known about
+    # the ticker); `no_connection`: not even a refusal came (no internet, a timeout).
+    no_answer: bool = False
+    no_connection: bool = False
+    # 10.0.0: days that were filled from another source (price_fill.py) and now
+    # carry Yahoo's own daily bar.
+    settled_days: list = field(default_factory=list)
     # State of each date the caller asked to watch, read from the frame as it
     # was written: True = null Close, False = priced, None = no bar that day
     # (v8.0.1 suspect-session re-check). Empty unless `watch_dates` was given.
@@ -1077,14 +1088,83 @@ def _bars_after(index: pd.Index, cutoff: pd.Timestamp) -> "pd.Series | list":
     return idx > cut
 
 
+class PriceRequestFailed(RuntimeError):
+    """Yahoo did not answer a price request (10.0.0). `connection`: it failed
+    before an answer came (no internet, a timeout), not with a refusal."""
+
+    def __init__(self, message: str, *, connection: bool = False):
+        super().__init__(message)
+        self.connection = connection
+
+
+# What Yahoo's own error text says when it simply has nothing.
+_NOTHING_THERE = re.compile(r"no data found|doesn'?t exist|not found|delisted", re.I)
+
+
+def ask_yahoo(symbol: str, start: str, end: str, **kwargs) -> pd.DataFrame:
+    """yfinance's price history, telling "Yahoo has nothing" (an empty frame)
+    from "Yahoo didn't answer" (`PriceRequestFailed`).
+
+    By default yfinance returns the same empty frame for both, so with the
+    internet gone every ticker counted as updated (10.0.0, BUG-9.7.2-06)."""
+    ticker = yf.Ticker(symbol)
+    try:
+        return ticker.history(start=start, end=end, raise_errors=True, **kwargs)
+    except YFTzMissingError:
+        _raise_unless_unknown(ticker, symbol)
+        return pd.DataFrame()
+    except YFPricesMissingError as exc:
+        info = str(getattr(exc, "debug_info", "") or "")
+        said = info.partition("Yahoo error =")[2] or info.partition("Yahoo status_code")[2]
+        if not said or _NOTHING_THERE.search(said):
+            return pd.DataFrame()
+        raise PriceRequestFailed(f"Yahoo answered{info}") from exc
+    except Exception as exc:
+        raise PriceRequestFailed(f"{type(exc).__name__}: {exc}",
+                                 connection=net.is_connection_error(exc)) from exc
+
+
+def _raise_unless_unknown(ticker, symbol: str) -> None:
+    """yfinance looks up a ticker's time zone first, and "no time zone" means
+    either that Yahoo doesn't know the ticker or that the lookup failed. Ask
+    once more to know which: raises `PriceRequestFailed` for the second."""
+    try:
+        answer = ticker._data.get(url=f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}",
+                                  params={"range": "1d", "interval": "1d"}, timeout=10).json()
+    except AttributeError:                       # another yfinance: can't tell
+        return
+    except Exception as exc:
+        raise PriceRequestFailed(f"{type(exc).__name__}: {exc}",
+                                 connection=net.is_connection_error(exc)) from exc
+    chart = answer.get("chart") if isinstance(answer, dict) else None
+    error = (chart or {}).get("error") or {}
+    if chart is None or (error and not _NOTHING_THERE.search(
+            f"{error.get('code')} {error.get('description')}")):
+        raise PriceRequestFailed(f"Yahoo answered {error or answer!r}"[:300])
+    known = ((chart.get("result") or [{}])[0] or {}).get("meta") or {}
+    if known.get("exchangeTimezoneName"):
+        raise PriceRequestFailed("the time-zone lookup failed, though Yahoo knows the ticker")
+
+
+def _on_days(index: pd.Index, days):
+    """Boolean mask of the `index` entries dated on one of `days`."""
+    idx = pd.DatetimeIndex(index)
+    idx = (idx.tz_localize(None) if idx.tz is not None else idx).normalize()
+    return idx.isin(pd.DatetimeIndex([pd.Timestamp(d) for d in days]).normalize())
+
+
+def _without_days(df: pd.DataFrame, days) -> pd.DataFrame:
+    return df.loc[~_on_days(df.index, days)] if len(days) else df
+
+
 def _download_raw(symbol: str, start: str, end: str) -> pd.DataFrame:
     """
     Download OHLCV from yfinance for a single ticker between start and end.
     Returns a DataFrame indexed by Date with columns:
         Open, High, Low, Close, Volume
+    Raises `PriceRequestFailed` when Yahoo didn't answer.
     """
-    ticker = yf.Ticker(symbol)
-    df = ticker.history(start=start, end=end, auto_adjust=True)
+    df = ask_yahoo(symbol, start, end, auto_adjust=True)
 
     if df.empty:
         return df
@@ -1482,10 +1562,19 @@ def download_one(
     overwrite: bool = False,
     watch_dates=(),
     through: Optional[date] = None,
+    ask_again=(),
+    filled_days=(),
 ) -> ScrapeResult:
     """
     Download (or incrementally update) OHLCV for one ticker.
     Saves/appends to a parquet file. Returns a ScrapeResult.
+
+    ``ask_again`` (10.0.0): earlier days that have no price in the file, or one
+    from another source. The request reaches back to the first of them, so an
+    empty day older than the refetch overlap no longer stays empty for good.
+    ``filled_days`` are the ones among them another source filled
+    (price_fill.py): Yahoo's own bar replaces those whatever its volume, and
+    they come back in ``settled_days``.
 
     ``through`` (9.6.0) is the last session the update aims for: incoming bars
     dated after it are not written (`_drop_bars_after`; counted in
@@ -1555,6 +1644,9 @@ def download_one(
                 last_date
                 - timedelta(days=config.OHLCV_REFETCH_OVERLAP_DAYS)
             ).strftime("%Y-%m-%d")
+            if len(ask_again):
+                first = min(pd.Timestamp(d) for d in ask_again)
+                start = min(start, first.strftime("%Y-%m-%d"))
             result.was_incremental = True
         else:
             # Full pull: go back OHLCV_HISTORY_YEARS
@@ -1600,7 +1692,12 @@ def download_one(
             # would re-trigger the full-history re-anchor on every run until it
             # aged out — turning one 5-year re-download per ex-date into one
             # per day for OHLCV_REFETCH_OVERLAP_DAYS days, across every payer.
-            unseen = new_df.loc[_bars_after(new_df.index, last_date)]
+            is_new = _bars_after(new_df.index, last_date)
+            if len(filled_days):
+                # The file's bar for these came without Yahoo's daily one, so
+                # a split or dividend on them is new here as well.
+                is_new = is_new | _on_days(new_df.index, filled_days)
+            unseen = new_df.loc[is_new]
             if ("Stock Splits" in unseen.columns
                     and (unseen["Stock Splits"] != 0).any()):
                 corp_action = ("split", unseen.loc[
@@ -1686,12 +1783,15 @@ def download_one(
                         len(new_df.index.intersection(old_df.index))
                     )
                 else:
-                    new_df = _reject_conflicting_bars(symbol, old_df, new_df)
+                    # A filled bar never outvotes Yahoo's own.
+                    new_df = _reject_conflicting_bars(
+                        symbol, _without_days(old_df, filled_days), new_df)
                 combined = pd.concat([old_df, new_df])
                 combined = combined[~combined.index.duplicated(keep="last")]
                 combined.sort_index(inplace=True)
             else:
                 combined = old_df
+                result.nothing_new = not result.null_bars_refused
         elif last_date is not None and not pq.exists():
             # The cache existed when we read its last date (top of this fn)
             # but has since vanished — a concurrent rebuild_ticker unlink,
@@ -1763,9 +1863,14 @@ def download_one(
         config.atomic_write_parquet(combined, pq, engine="pyarrow")
         result.rows_received = len(new_df) if not new_df.empty else 0
         result.status = "ok"
+        if len(filled_days):
+            got = _priced_days(new_df)
+            result.settled_days = [d for d in map(pd.Timestamp, filled_days) if d in got]
 
     except Exception as exc:
         result.status = "error"
+        result.no_answer = isinstance(exc, PriceRequestFailed)
+        result.no_connection = bool(getattr(exc, "connection", False))
         result.error_msg = str(exc)
         log.warning("%s — error: %s", symbol, exc)
 
@@ -1849,6 +1954,8 @@ def download_many(
     overwrite: bool = False,
     watch_dates=(),
     through: Optional[date] = None,
+    ask_again: Optional[dict] = None,
+    filled_days: Optional[dict] = None,
 ) -> list[ScrapeResult]:
     """Download OHLCV for multiple tickers in parallel with a shared rate
     limit. progress_cb is invoked in completion order as each result
@@ -1857,6 +1964,7 @@ def download_many(
     ``force_start`` / ``overwrite`` / ``watch_dates`` / ``through`` are
     forwarded verbatim to download_one — see its docstring. All default off,
     so every existing caller keeps the ordinary incremental behaviour.
+    ``ask_again`` / ``filled_days`` (10.0.0) are ``{ticker: days}``.
 
     max_workers threads each call download_one; a shared rate limiter
     enforces ≤ 1 request per min_interval_sec (defaults to
@@ -1878,8 +1986,10 @@ def download_many(
         limiter.acquire()
         if stop_flag and stop_flag():
             return ScrapeResult(symbol=sym, status="stopped")
+        more = {k: v[sym] for k, v in (("ask_again", ask_again), ("filled_days", filled_days))
+                if v and v.get(sym)}
         return download_one(sym, force_start=force_start, overwrite=overwrite,
-                            watch_dates=watch_dates, through=through)
+                            watch_dates=watch_dates, through=through, **more)
 
     results: list[ScrapeResult] = []
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
