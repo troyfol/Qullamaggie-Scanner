@@ -120,14 +120,15 @@ def test_finnhub_skip_set_includes_etf_adr_plus_user_lists(mw):
     assert "ETF1" in skip
 
 
-def test_finviz_skip_set_includes_etf_adr_plus_user_lists(mw):
-    """Finviz bulk must skip ETFs/ADRs + the OHLCV blacklist + its own
-    skip list (the user's explicit requirement for the overnight bulk)."""
+def test_finviz_skip_set_has_funds_and_user_lists_but_no_adrs(mw):
+    """Finviz bulk must skip ETFs + the OHLCV blacklist + its own skip list
+    (the user's explicit requirement for the overnight bulk). 10.0.1
+    (BUG-10.0.0-03, the user's decision): no longer ADRs, finviz has them."""
     mw._blacklist = {"BAD"}
     mw._finviz_blacklist = {"FUND1"}
     skip = mw._combined_finviz_skip_set()
     assert "SPY" in skip and "QQQ" in skip      # ETFs
-    assert "BABA" in skip and "BP" in skip      # ADRs
+    assert "BABA" not in skip and "BP" not in skip
     assert "BAD" in skip                         # OHLCV blacklist
     assert "FUND1" in skip                       # finviz skip list
 

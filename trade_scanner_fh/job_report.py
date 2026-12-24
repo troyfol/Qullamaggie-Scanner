@@ -30,6 +30,7 @@ SHOW_FILE = "show.request"           # asks an open results window to come forwa
 VIEWER_KEY = "viewer"                # the results window's own one-copy mutex
 FIRST_LOOK_HOURS = 24                # with no marker yet: the last day's runs
 MAX_LISTED = 200                     # a window never lists more than this
+NEWER_NAMED = 15                     # tickers with a new quarter named per source
 
 OK, WARNING, FAILED, STOPPED, SKIPPED, HANDED, OPENED, CANCELLED = (
     "ok", "warning", "failed", "stopped", "skipped", "handed", "opened", "cancelled")
@@ -190,6 +191,14 @@ def _failure_text(src: dict) -> str:
     return ", ".join(bits)
 
 
+def _newer_text(newer) -> str:
+    """10.0.1: 'new quarter: DDS, GSHD, ... and 12 more'."""
+    if not isinstance(newer, list) or not newer:
+        return ""
+    rest = f" and {len(newer) - NEWER_NAMED:,} more" if len(newer) > NEWER_NAMED else ""
+    return f"new quarter: {', '.join(map(str, newer[:NEWER_NAMED]))}{rest}"
+
+
 def _step_lines(step: dict) -> list:
     status = step.get("status") or "ok"
     title = step.get("title") or step.get("name") or "step"
@@ -211,7 +220,11 @@ def _step_lines(step: dict) -> list:
         tail = f" and {more - 10:,} more" if isinstance(more, int) and more > 10 else ""
         lines.append(f"    failed: {', '.join(map(str, failed[:10]))}{tail}")
     sources = counts.get("sources") or ({counts["source"]: counts} if counts.get("source") else {})
+    if not sources and _newer_text(counts.get("newer")):      # the weekly sweep
+        lines.append(f"    {_newer_text(counts['newer'])}")
     for name, src in sources.items():
+        if isinstance(src, dict) and _newer_text(src.get("newer")):
+            lines.append(f"    {name}: {_newer_text(src['newer'])}")
         if isinstance(src, dict) and (src.get("errors") or src.get("stopped")
                                       or src.get("failures")):
             bits = []

@@ -370,7 +370,7 @@ def test_a_blocked_zacks_is_asked_once_more_at_the_end(night, clock, monkeypatch
     assert names[-2:] == ["attributes", "zacks-again"], "after the sweep, not in its way"
     assert clock.waits == [config.ZACKS_SECOND_TRY_AFTER_SEC]
     step = rep["steps"][-1]
-    assert step["status"] == "ok" and step["summary"] == "2 asked again, 2 filled"
+    assert step["status"] == "ok" and step["summary"] == "2 asked again, 2 filled, 2 with a new quarter"
     assert rep["warnings"] == [] and dict(_steps(rep))["earnings"] == "ok"
     assert site.renewals == 1 and asks.owed("zacks") == []
     assert "Zacks again done" in R.toast_text(rep)

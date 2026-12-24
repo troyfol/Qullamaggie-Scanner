@@ -393,6 +393,42 @@ class FillSpec:
     neutral_failure_kinds: tuple[str, ...] = ()
 
 
+# 10.0.1 (BUG-10.0.0-05): the tickers the last fill of each source got a newer
+# quarter for. "Filled" only says that the source had data: on 2026-12-24 that
+# was 70 tickers at finviz, and 5 of them had a quarter that wasn't on file.
+_newer: dict = {}
+SAME_QUARTER_DAYS = 45                 # two sources can put a quarter's end a month apart
+
+
+def take_newer(source: str) -> Optional[list]:
+    """The tickers the last fill of `source` got a newer quarter for, sorted;
+    None when there was none or it can't be told. Handed out once."""
+    return _newer.pop(source, None)
+
+
+def newest_quarters(tickers) -> Optional[dict]:
+    """`{ticker: end of its newest quarter with a reported EPS}` on file, or
+    None when the store is there but can't be read."""
+    from . import earnings_history as eh
+    df = eh.load_earnings_history()
+    if df is None or df.empty:
+        return None if df is None and eh.history_read_failed() else {}
+    df = df[df["ticker"].isin(set(tickers)) & pd.to_numeric(df["reported_eps"], errors="coerce").notna()]
+    return pd.to_datetime(df["period_ending"]).groupby(df["ticker"].astype(str)).max().to_dict()
+
+
+def is_newer(quarter, on_file) -> bool:
+    """Is a quarter's end another, later quarter than the newest `on_file`?"""
+    return on_file is None or quarter > on_file + pd.Timedelta(days=SAME_QUARTER_DAYS)
+
+
+def _note_newer(source: str, before: Optional[dict], tickers: list) -> None:
+    """After a fill: which of `tickers` have a newer quarter than `before`."""
+    after = newest_quarters(tickers) if before is not None and tickers else {}
+    if before is not None and after is not None:
+        _newer[source] = sorted(t for t, q in after.items() if is_newer(q, before.get(t)))
+
+
 def run_fill_loop(
     spec: FillSpec,
     tickers: list[str],
@@ -517,6 +553,12 @@ def run_fill_loop(
                      label, run_id, len(completed))
 
     log.info("%s: %d tickers to process (run_id=%s)", label, len(work), run_id)
+
+    try:                              # 10.0.1: to tell what this fill brings
+        before = newest_quarters(work)
+    except Exception as exc:                             # noqa: BLE001
+        log.debug("%s: the quarters on file were not read: %s", label, exc)
+        before = None
 
     pending: dict[str, list[dict]] = {}
     raw_pending: list[dict] = []
@@ -938,6 +980,10 @@ def run_fill_loop(
             label, len(pending),
         )
     mod._finalize_fill(affected_total)
+    try:
+        _note_newer(spec.config_prefix.lower(), before, affected_total)
+    except Exception as exc:                             # noqa: BLE001 - only a count
+        log.warning("%s: the newer quarters were not counted: %s", label, exc)
     # A bulk run keeps its own place (the checkpoint); a user who stopped a
     # run did not ask for the rest of it.
     if keep_place:
@@ -959,6 +1005,8 @@ def run_fill_loop(
     if keep_place and not _stopped() and not halted:
         mod._clear_checkpoint()
 
-    log.info("%s done: %d filled, %d errors, %d blocks",
-             label, filled, errors, blocks_so_far)
+    newer = _newer.get(spec.config_prefix.lower())
+    log.info("%s done: %d filled%s, %d errors, %d blocks", label, filled,
+             "" if newer is None else f" ({len(newer):,} with a new quarter)",
+             errors, blocks_so_far)
     return filled, errors

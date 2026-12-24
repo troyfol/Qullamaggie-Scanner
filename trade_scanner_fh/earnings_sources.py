@@ -156,7 +156,7 @@ _FINVIZ = EarningsSource(
     menu=(
         MenuItem(
             "Bulk Fill Earnings (Finviz)",
-            "Scrape finviz earnings for the entire universe (ex-ETF/ADR "
+            "Scrape finviz earnings for the entire universe (ex-ETF "
             "and ex-blacklist). One request per ticker at a deliberately "
             "slow pace — intended to run OVERNIGHT (~11 hrs for a ~10k "
             "universe). Resumable: a killed run picks up from the last "
@@ -206,7 +206,7 @@ _FINVIZ = EarningsSource(
     combined_skip="_combined_finviz_skip_set",
     bulk_prompt=(
         "This scrapes finviz earnings for every ticker in your "
-        "universe that isn't an ETF/ADR or on a skip list.\n\n"
+        "universe that isn't an ETF or on a skip list.\n\n"
         "One request per ticker at a deliberately SLOW pace to stay "
         "under finviz's rate limit — estimated ~11 hours for a ~10k "
         "universe. Intended to run overnight.\n\n"

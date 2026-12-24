@@ -77,6 +77,8 @@ class EarningsRefreshCoordinator(QObject):
         # finish (so the candidate selector reads a fresh `last_earnings`).
         # _on_nasdaq_auto_refresh_done consumes it.
         self._pending_smart_refresh: bool = False
+        # 10.0.1: what each source's last fill brought (None: can't be told).
+        self._earn_prog_newer: dict = dict.fromkeys(self._EARN_SOURCES)
         # 10.0.0: the smart refresh's Zacks list, while Finviz still runs.
         self._zacks_next: "list[str] | None" = None
 
@@ -155,6 +157,8 @@ class EarningsRefreshCoordinator(QObject):
             lines.append(f"Progress: {st['done']}/{st['total']}")
         if st["filled"] is not None:
             lines.append(f"Filled: {st['filled']}   Errors: {st['errors']}")
+            if self._earn_prog_newer.get(src) is not None:
+                lines.append(f"New quarters: {len(self._earn_prog_newer[src])}")
         return "\n".join(lines)
 
     def _earn_prog_set_idle(self, src: str) -> None:
@@ -180,6 +184,7 @@ class EarningsRefreshCoordinator(QObject):
         st = self._earn_prog_state[src]
         st.update(done=0, total=0, filled=None, errors=None,
                   status="running", label=label)
+        self._earn_prog_newer[src] = None
         bar = self._earn_prog_bars[src]
         bar.setRange(0, 0)            # busy/indeterminate until first tick
         bar.setFormat("starting…")
@@ -212,7 +217,9 @@ class EarningsRefreshCoordinator(QObject):
         total = st["total"] or 1
         bar.setRange(0, total)
         bar.setValue(total)
-        bar.setFormat(f"done — {filled} filled, {errors} err")
+        newer = self._earn_prog_newer.get(src)
+        bar.setFormat(f"done — {filled} filled, " + (
+            "" if newer is None else f"{len(newer)} new, ") + f"{errors} err")
         bar.setToolTip(self.win._earn_prog_tooltip_text(src))
         self.win._earn_prog_maybe_collapse()
 
@@ -375,7 +382,7 @@ class EarningsRefreshCoordinator(QObject):
         they inflate the flagged count ~20×, false-fire the bulk-run warning,
         and make a prompt promise far more work than the per-source workers
         (which skip every one of them) actually queue. `candidates` already
-        excludes the OHLCV blacklist + ETF/ADR, so the raw per-source blacklist
+        excludes the OHLCV blacklist + ETFs, so the per-source blacklist
         intersection is exactly "blocked everywhere". Returns the filtered list
         and logs how many were trimmed.
 
@@ -390,8 +397,10 @@ class EarningsRefreshCoordinator(QObject):
         workers — the exact over-promise this helper exists to prevent.
         """
         names = tuple(sources) if sources else tuple(self._SOURCE_BLACKLIST_ATTRS)
+        # 10.0.1: with what a source is never asked about, or an ADR on the
+        # finviz list would count as due (Zacks leaves ADRs out).
         sets = [
-            getattr(self.win, self._SOURCE_BLACKLIST_ATTRS[n], set())
+            set(getattr(self.win, self._SOURCE_BLACKLIST_ATTRS[n], set())) | self._auto_skip(n)
             for n in names if n in self._SOURCE_BLACKLIST_ATTRS
         ]
         from ..refresh import trim_all_blocked
@@ -404,6 +413,36 @@ class EarningsRefreshCoordinator(QObject):
                 f"OTC / SPACs)."
             )
         return filtered
+
+    def _auto_skip(self, source: str) -> set:
+        """Funds, and ADRs where the source isn't asked about them."""
+        try:
+            return set(self.win._auto_skip_set(source))
+        except (AttributeError, RuntimeError):            # a window that isn't built yet
+            return set()
+
+    def _nobody_asks(self, sources: tuple) -> set:
+        """The blacklist, and what none of ``sources`` is ever asked about."""
+        return set(self.win._blacklist) | set.intersection(*(self._auto_skip(s) for s in sources))
+
+    def _with_quiet(self, universe: list, candidates: list, sources: tuple) -> list:
+        """10.0.1 (BUG-10.0.0-04): ``candidates`` and this refresh's share of the
+        companies whose next report is overdue while no calendar has a date for
+        it, as in a scheduled refresh (`asks.quiet`)."""
+        from .. import asks
+        try:
+            none = self._nobody_asks(sources)
+            skips = {s: none | self._auto_skip(s)
+                     | set(getattr(self.win, self._SOURCE_BLACKLIST_ATTRS[s])) for s in sources}
+            more = asks.quiet(universe, skips, due=candidates)
+        except Exception as exc:                          # noqa: BLE001
+            log.warning("companies without a report date were not looked for: %s", exc)
+            return candidates
+        if more:
+            self.win.log_panel.write_line(
+                f"Earnings smart refresh: {len(more):,} more whose next report is overdue "
+                f"while no calendar has a date for it.")
+        return candidates + more
 
     def _kick_off_smart_refresh(self) -> None:
         """Launch-time earnings smart refresh. Runs finviz + zacks
@@ -428,21 +467,22 @@ class EarningsRefreshCoordinator(QObject):
         if not universe_syms:
             return
 
-        # Exclude the OHLCV blacklist + ETF/ADR auto-skip from candidate
+        # Exclude the OHLCV blacklist + ETF auto-skip from candidate
         # selection so Rule A (no-history) doesn't flood with funds the
         # earnings sources never cover. Per-source skip sets are applied
         # again at the worker level below.
         skip_sync.take_over_all(win)
-        cand_skip = set(win._blacklist) | win._etf_adr_auto_skip_set()
-        from ..earnings_history import find_smart_refresh_candidates
-        candidates = find_smart_refresh_candidates(universe_syms, cand_skip)
-        # Drop names every RUNNING source has permanently blacklisted. The
-        # auto cycle is finviz + zacks only, so finnhub's list must not
-        # participate in the AND (see helper).
+        # The auto cycle is finviz + zacks only, so finnhub's list must not
+        # participate in the AND of the trim (see helper).
         auto_sources = ("finviz", "zacks") + (
             ("finnhub",) if config.FINNHUB_IN_AUTO_REFRESH else ()
         )
+        cand_skip = self._nobody_asks(auto_sources)
+        from ..earnings_history import find_smart_refresh_candidates
+        candidates = find_smart_refresh_candidates(universe_syms, cand_skip)
+        # Drop names every RUNNING source has permanently blacklisted.
         candidates = win._trim_all_blocked_candidates(candidates, auto_sources)
+        candidates = self._with_quiet(universe_syms, candidates, auto_sources)
         if not candidates:
             return
 
@@ -591,16 +631,16 @@ class EarningsRefreshCoordinator(QObject):
             return
 
         skip_sync.take_over_all(win)
-        cand_skip = set(win._blacklist) | win._etf_adr_auto_skip_set()
+        sources = ("finviz", "zacks", "finnhub")
+        cand_skip = self._nobody_asks(sources)
         from ..earnings_history import find_smart_refresh_candidates
         candidates = find_smart_refresh_candidates(universe_syms, cand_skip)
         # Same trim the auto path uses, so the manual prompt's count reflects
         # what will actually be fetched (not thousands of permanently-
         # uncoverable names every source skips). The manual path DOES start
         # finnhub, so all three legitimately participate in the intersection.
-        candidates = win._trim_all_blocked_candidates(
-            candidates, ("finviz", "zacks", "finnhub"),
-        )
+        candidates = win._trim_all_blocked_candidates(candidates, sources)
+        candidates = self._with_quiet(universe_syms, candidates, sources)
 
         if candidates:
             threshold = config.ZACKS_SMART_REFRESH_BULK_THRESHOLD
@@ -866,15 +906,30 @@ class EarningsRefreshCoordinator(QObject):
             win.log_panel.write_line(src.auto_added_message.format(
                 n=added, total=len(getattr(win, src.skip_attr))))
             setattr(win, src.auto_added_attr, 0)
+        new = self._note_newer(key)
         win.log_panel.write_line(
-            f"{src.name} fill done: {filled} filled, {errors} errors."
+            f"{src.name} fill done: {filled} filled{new}, {errors} errors."
         )
         win.status.showMessage(
-            f"{src.name} fill done: {filled} filled, {errors} errors"
+            f"{src.name} fill done: {filled} filled{new}, {errors} errors"
         )
         if key == "finviz":              # before the panel sees nothing running
             self._start_next_zacks()
         win._earn_prog_finish(key, filled, errors)
+
+    def _note_newer(self, key: str) -> str:
+        """', 5 with a new quarter' after a fill (10.0.1, BUG-10.0.0-05), or
+        nothing when it can't be told. Which ones goes to the log panel."""
+        from ..fill_framework import take_newer
+        newer = take_newer(key)
+        if key in self._earn_prog_newer:
+            self._earn_prog_newer[key] = newer
+        if newer is None:
+            return ""
+        if newer:
+            more = f" and {len(newer) - 15:,} more" if len(newer) > 15 else ""
+            self.win.log_panel.write_line(f"New quarter: {', '.join(newer[:15])}{more}")
+        return f" ({len(newer):,} with a new quarter)"
 
     def _start_finnhub_worker(self, symbols: list[str], skip: set[str],
                               *, mode: str, label: str):
@@ -932,7 +987,7 @@ class EarningsRefreshCoordinator(QObject):
             win._earn_prog_finish("zacks", filled, errors)
             return  # candidate empty path already logged inside the worker
         win.log_panel.write_line(
-            f"Zacks fill done: {n} tickers attempted, {filled} ok, "
+            f"Zacks fill done: {n} tickers attempted, {filled} ok{self._note_newer('zacks')}, "
             f"{errors} errors."
         )
         # Per-kind breakdown summary (failure_breakdown signal already

@@ -168,7 +168,7 @@ def bulk_fill(win, key: str) -> None:
     ) != QMessageBox.StandardButton.Yes:
         return
     syms = win._get_universe_symbols()
-    win._log_etf_adr_preskip(f"{src.name} bulk fill", syms)
+    win._log_etf_adr_preskip(f"{src.name} bulk fill", syms, key)
     setattr(win, src.auto_added_attr, 0)
     getattr(win, src.start_method)(syms, skip, mode="bulk",
                                    label=f"{src.name} bulk fill")
@@ -185,7 +185,7 @@ def gap_fill(win, key: str) -> None:
     find_gaps = getattr(_fill_module(src), f"find_{key}_gap_tickers")
     skip = getattr(win, src.combined_skip)()
     syms = win._get_universe_symbols()
-    win._log_etf_adr_preskip(f"{src.name} gap fill", syms)
+    win._log_etf_adr_preskip(f"{src.name} gap fill", syms, key)
     gaps = find_gaps(syms, skip)
     if not gaps:
         _mw().QMessageBox.information(

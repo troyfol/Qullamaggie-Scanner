@@ -1675,6 +1675,24 @@ EARNINGS_REFRESH_UNCAPTURED_FRESH_DAYS = 21
 EARNINGS_SAME_REPORT_DAYS = 20
 # How long a scheduled date that passed without a report keeps a ticker due.
 EARNINGS_PASSED_DATE_DAYS = 120
+# 10.0.1 (BUG-10.0.0-04): companies no calendar follows. The newest report date
+# anybody knows is then the one already stored, so nothing ever made them due
+# again: 252 quarterly reporters on 2026-12-24. They are asked about once the
+# next report is this many days overdue by their own rhythm (91 days between
+# quarters, 182 between half-years), ...
+EARNINGS_QUIET_OVERDUE_DAYS = 14
+# ... this long after the last fetch at the earliest, ...
+EARNINGS_QUIET_AGAIN_DAYS = 14
+# ... this many per refresh, most traded first (0 = none), ...
+EARNINGS_QUIET_MAX_PER_RUN = 50
+# ... not when a calendar has a report coming up this soon, and not once the
+# last report is this old: such a company has stopped reporting.
+EARNINGS_QUIET_NEXT_DATE_DAYS = 30
+EARNINGS_QUIET_GIVE_UP_DAYS = 400
+# 10.0.1 (BUG-10.0.0-03): the sources asked about foreign companies' shares
+# (ADRs). Funds have no earnings anywhere; an ADR's company does, and Finviz has
+# it in dollars per ADR. Zacks and Finnhub leave them out, as before.
+EARNINGS_ADR_SOURCES = ("finviz",)
 
 # -- Market close (for the launch-time OHLCV "already current" gate) --------
 # US equity regular-session close. Used to decide whether the cached OHLCV

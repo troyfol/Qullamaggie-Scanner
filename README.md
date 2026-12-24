@@ -31,6 +31,12 @@ features at a live order-entry platform.
 
 - **New in v10.0.1** — see the
   [changelog](#v1001--not-covered-tickers-onto-a-skip-list-in-two-clicks-2026-12):
+  - **Earnings of foreign companies (ADRs)** such as ARM, BABA, PDD and SHEL,
+    from Finviz, in dollars per ADR. They used to be left out.
+  - **Companies no calendar follows** are asked about again once their next
+    report is overdue. They used to stop at their last stored quarter.
+  - **A refresh says how many tickers got a new quarter**, and which, apart from
+    how many a source merely had data for.
   - **Put not-covered tickers on a source's skip list** straight from the
     finished-jobs window, or in the app under **Data → Not-Covered Tickers…**:
     one list per source, with the ones that never report ticked for you.
@@ -535,7 +541,7 @@ app closed: `Trade_Scanner_CLI refresh daily`, or a scheduled daily refresh
 | Split artifacts (seam quarantine, momentum anchors) | Every launch | Automatic |
 | Nasdaq earnings calendar | First launch of each calendar day (`Data → Auto-refresh Nasdaq calendar daily`). A sweep that failed is retried at the next launch instead of being marked done | Automatic |
 | Yahoo earnings dates | After the Nasdaq sweep: up to 150 out-of-date Yahoo-dated tickers a day | Automatic; a full fill is manual |
-| Earnings smart refresh (finviz + Zacks) | After the calendars, for tickers due a new quarter; asks first above 1,000 tickers | Automatic |
+| Earnings smart refresh (finviz + Zacks) | After the calendars, for [tickers due a new quarter](#who-gets-an-earnings-update); asks first above 1,000 tickers | Automatic |
 | Finviz attributes, sector and industry | **Offered** at launch when the last refresh is 7+ days old | Asks; never starts on its own |
 | Estimate revisions | **Offered** weekly at launch | Asks; never starts on its own |
 | Background jobs (9.1.0): scans, backtests, and since 9.4.0 data refreshes | At the times you set, through Windows Task Scheduler, app open or closed. Scans and backtests read the store; a refresh job updates it (handed to the app when the app is open) | Automatic once you add them ([Scheduled jobs](#scheduled-jobs-and-toasts-v910)) |
@@ -1244,7 +1250,8 @@ close it.
   sweep (run or not due). A scan shows its periods' counts and the file it
   saved. A job that was skipped, stopped, cancelled or failed says so, and so
   does a warning. 9.7.0: a source's failures come with the reason and the
-  tickers. **Open log** has the whole log; **Copy** puts the list on the
+  tickers. 10.0.1: the earnings refresh and the weekly sweep name the tickers
+  that got a new quarter. **Open log** has the whole log; **Copy** puts the list on the
   clipboard.
 - **A button per source** (10.0.1), such as *Zacks: 142 not covered…*, opens the
   tickers it had nothing for, to put on that source's own skip list. See
@@ -1291,7 +1298,8 @@ when you open it**:
    last one, unless that one left bars without prices);
 4. the split artifacts;
 5. the Nasdaq calendar (once a day) and the Yahoo slice after it;
-6. the earnings smart refresh (finviz, then Zacks);
+6. the earnings smart refresh (finviz, then Zacks), for
+   [the tickers that are due](#who-gets-an-earnings-update);
 7. if Yahoo had no prices for many tickers, another try at those (9.7.0,
    below);
 8. if Zacks had to stop, one more try at what it left (10.0.0).
@@ -1960,13 +1968,42 @@ manual via menu actions. A second optional launch-time automation — the
 OHLCV cache prefetch (`Settings → Advanced…`, default off) — touches only
 the OHLCV parquet LRU, never earnings.
 
+### Who gets an earnings update
+
+Every refresh works this out again, after the report dates are up to date.
+
+1. **Left out:** the ticker blacklist, funds, and per source its own skip list.
+   Zacks and Finnhub also leave out foreign companies' shares (ADRs).
+2. **Due**, if one of these is true:
+   - there is no reported quarter on file;
+   - a source has a report date that is newer than the newest report on file. A
+     scheduled date that has passed counts, whichever source it came from.
+3. **Overdue without a date** (10.0.1): no calendar has a coming report, and the
+   next one is more than two weeks late by the company's own rhythm (a quarter,
+   a half-year). Up to 50 a night, most traded first, and each at most every two
+   weeks. A company silent for more than 400 days has stopped reporting.
+4. **How often:** a report of the last 21 days is asked for every night until its
+   numbers are there, an older one every 5 days. A source that had nothing at
+   all for a ticker is asked again after 1, 3, 7 and 14 days.
+5. **Finviz first, then Zacks**, which also gets what it still owes from an
+   earlier night and up to 40 doubtful entries of its skip list.
+
+The weekly Finviz sweep reads the page of every ticker it covers, and stores any
+quarter that isn't on file whatever the calendars say.
+
+The summary tells the two apart (10.0.1): *8 got a new quarter (finviz 5,
+zacks 3); data for 70 of 78 at finviz*. Data without a new quarter means that the
+source hasn't got the new one yet. The settings are the `EARNINGS_*` values in
+`config.py`.
+
 **Universe-derived auto-skip (ETFs + ADRs)**: `universe.csv` from the
 NASDAQ FTP source carries clean `etf` and `adr` boolean columns. All
 three per-quarter earnings sources (Finviz, Zacks, Finnhub) pre-skip
-flagged ETF/ADR symbols from every bulk and gap fill — none of these
-sources have useful data for funds (ETFs don't have operating EPS or
-revenue) and ADR coverage is spotty enough that fills mostly burn
-requests. The auto-skip set is computed dynamically from `universe.csv`
+funds in every bulk and gap fill — ETFs don't have operating EPS or
+revenue. Zacks and Finnhub pre-skip ADRs too, because their coverage is
+spotty enough that fills mostly burn requests. Finviz is asked about ADRs
+since 10.0.1 (`config.EARNINGS_ADR_SOURCES`): it has their quarters in dollars
+per ADR, and the weekly sweep reads their pages anyway. The auto-skip set is computed dynamically from `universe.csv`
 on every fill (NOT persisted to per-source skip-list files, so a
 universe refresh that re-flags a ticker flows through immediately).
 Spot fill bypasses the auto-skip — when the user explicitly types a
@@ -1982,7 +2019,7 @@ skip:
    `finnhub_blacklist.txt` / `finviz_blacklist.txt`) — auto-populated
    on definitive-miss classifications + user-editable via the Data
    menu's "Edit … Skip List…" actions.
-3. ETF/ADR auto-skip from `universe.csv` flags (above).
+3. ETF/ADR auto-skip from `universe.csv` flags (above; for Finviz ETFs only).
 
 The combined-skip helpers (`_zacks_skip_set`,
 `_combined_finnhub_skip_set`, `_combined_finviz_skip_set` on
@@ -3770,7 +3807,8 @@ All modes:
 After an OHLCV update completes (and only on the real-update path — a
 fresh-cache skip never reaches it), `_kick_off_smart_refresh` computes one
 shared per-ticker candidate set (`find_smart_refresh_candidates` — tickers
-due for a new quarter, minus the OHLCV blacklist + ETF/ADR auto-skip) and
+due for a new quarter, minus the OHLCV blacklist + ETF auto-skip; see
+[Who gets an earnings update](#who-gets-an-earnings-update)) and
 launches the history sources against it concurrently, each on its own
 `QThread`. Each source then applies its own per-source skip set; whichever
 lands a quarter first wins the `finviz > zacks > finnhub` dedup. A bulk-sized
@@ -5050,6 +5088,7 @@ client's rate limiter).
 | `test_v95_zacks_cookies.py` | **9.5.0.** New Zacks cookies by themselves: the trial request, the reload, when the window comes up, the fill that carries on, short runs of blocks, the window's place |
 | `test_v96_ohlcv_session.py` | **9.6.0.** The empty-price check judges the session the update aimed for (the 2026-12-15 night), nothing after it is written, the split / dividend re-anchor still happens, a priced re-send repairs an empty bar |
 | `test_v97_empty_bars.py` | **9.7.0.** Bars that came back without a price: which count as missing, the second try (test a few, most-traded first), the launch gates, a background job's 15-minute tries and how they end |
+| `test_v1001_due.py` | **10.0.1.** Who gets an earnings update: ADRs at Finviz only, companies no calendar follows (their own rhythm, a night's share), and new quarters counted apart from data, in the engine, the weekly sweep, the app and the reports |
 | `test_v1001_not_covered.py` | **10.0.1.** Not-covered tickers of a run and in the app, the list with the ticks, adding by hand (two programs at once, an unreadable file, a running refresh), the app taking changes over, share classes at Zacks, the progress window staying open |
 | `test_v100_scheduled_app.py` | **10.0.0.** A scheduled refresh in the app: opened minimized, handed over and watched, the job doing it when the app can't, closing the app on the way, a second start, the spread start time, renewing old tasks |
 | `test_v100_prices.py` | **10.0.0.** The price update: a request without an answer is a failure, a lost connection is waited for, a second try, when an update is finished, empty days filled from quotes and hourly prices |
@@ -5476,6 +5515,22 @@ of whether the sweep ever runs.
 ## Changelog
 
 ### v10.0.1 — not-covered tickers onto a skip list, in two clicks (2026-12)
+
+**Who gets an earnings update** ([the whole rule](#who-gets-an-earnings-update))
+
+- **Finviz is asked about foreign companies' shares (ADRs).** ARM, BABA, PDD,
+  SHEL and about 300 more were left out of every earnings refresh, so scans had
+  no earnings to filter them on. Their quarters come in dollars per ADR. The
+  first refresh fetches them all, the weekly sweep keeps them up to date. Zacks
+  and Finnhub still leave them out.
+- **Companies no calendar follows are asked about again.** The newest report date
+  anybody had was that of the last stored report, so they looked up to date for
+  ever. Once the next report is more than two weeks late by the company's own
+  rhythm it is asked about, up to 50 a night.
+- **New quarters are counted apart from "filled"**, which only said that a source
+  had data. The summary, the notification, the finished-jobs window (with the
+  tickers), the app's log and its progress bars say how many tickers got a new
+  quarter. The weekly sweep tells new quarters from corrected ones.
 
 **Skip lists**
 
@@ -7339,6 +7394,12 @@ These are properties the codebase depends on. Breaking any one is a regression w
 112. **What the user put on a skip list stays** (10.0.1). Its reason is `manual`;
     no refresh, sweep or fill takes it off or asks about it. Only *Re-check
     Stale Skips…* with `manual` ticked does, and the user ticks that.
+113. **"Filled" is not "new"** (10.0.1). A source that answers with the quarters
+    already on file has filled a ticker; whether a newer one came is
+    `fill_framework.take_newer`. Judge a refresh by that.
+114. **Who a source is asked about is one rule** (10.0.1): `Run.left_out` in the
+    engine, `_auto_skip_set` in the app, both from
+    `config.EARNINGS_ADR_SOURCES`.
 
 ---
 

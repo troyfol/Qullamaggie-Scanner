@@ -104,6 +104,13 @@ class KnownQuarters:
                     return f"restated {name} for {p:%Y-%m}"
         return ""
 
+    def newer(self, ticker: str, rows: list) -> bool:
+        """10.0.1: do `rows` have a later quarter than the newest on file?"""
+        mine = [p for p, have in (self.rows.get(ticker) or {}).items() if not pd.isna(have[0])]
+        theirs = [r["period_ending"] for r in rows if r["reported_eps"] is not None
+                  and r["period_ending"] <= r["report_date"]]
+        return bool(theirs) and fill_framework.is_newer(max(theirs), max(mine, default=None))
+
 
 # ── Who is due ────────────────────────────────────────────────────────────
 
@@ -190,6 +197,7 @@ class _Quarters:
         self.raw: list = []
         self.next_dates: dict = {}
         self.changed: set = set()
+        self.newer: set = set()                    # ... of them, those with a later quarter
         self.dated: set = set()
         self.run_id = None
 
@@ -208,6 +216,8 @@ class _Quarters:
                 self.pending[sym] = page.rows
                 self.raw.extend(page.raw)
                 self.changed.add(sym)
+                if self.known.newer(sym, page.rows):
+                    self.newer.add(sym)
         if len(self.pending) >= config.FILL_FLUSH_EVERY:
             self.save()
 
@@ -234,6 +244,7 @@ class _Quarters:
                       "(earnings_history.parquet can't be read); the next run asks again",
                       len(self.pending))
             self.changed -= set(self.pending)
+            self.newer -= set(self.pending)
         fill_framework.finalize_fill(sorted(self.changed))
         rest = sorted(self.dated - self.changed)
         if rest:
@@ -406,4 +417,5 @@ def run_sweep(
             log.error("finviz sweep: storing the quarters failed: %s", exc, exc_info=True)
         summary["written"] = summary["ok"]
         summary["quarters"] = len(quarters.changed)
+        summary["newer_quarters"], summary["newer"] = len(quarters.newer), sorted(quarters.newer)
     return summary

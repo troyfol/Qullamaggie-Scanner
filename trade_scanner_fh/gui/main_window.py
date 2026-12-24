@@ -3279,7 +3279,8 @@ class MainWindow(QMainWindow):
     # after burning one wasted HTTP request each.
     #
     # ADRs (American Depositary Receipts) wrap a foreign issuer whose
-    # actual financials are reported abroad. Zacks' coverage of ADRs is
+    # actual financials are reported abroad. Finviz has them in dollars per
+    # ADR and is asked since 10.0.1 (`_auto_skip_set`); Zacks' coverage is
     # spotty; Finnhub treats most as empty.
     #
     # The universe.csv from NASDAQ FTP carries clean `etf` and `adr`
@@ -3301,6 +3302,17 @@ class MainWindow(QMainWindow):
         trip on PyQt6's "super().__init__ was never called" guard,
         which raises RuntimeError on any attribute access against an
         uninitialized instance — including getattr."""
+        return self._universe_flagged("etf", "adr")
+
+    def _auto_skip_set(self, source: str) -> set[str]:
+        """The tickers no fill asks ``source`` about, by what they are: funds,
+        and ADRs unless the source is one of config.EARNINGS_ADR_SOURCES
+        (10.0.1, BUG-10.0.0-03: Finviz has their quarters)."""
+        if source in config.EARNINGS_ADR_SOURCES:
+            return self._universe_flagged("etf")
+        return self._etf_adr_auto_skip_set()
+
+    def _universe_flagged(self, *columns: str) -> set[str]:
         try:
             df = self._universe_df
         except (AttributeError, RuntimeError):
@@ -3308,10 +3320,9 @@ class MainWindow(QMainWindow):
         if df is None or df.empty:
             return set()
         mask = pd.Series(False, index=df.index)
-        if "etf" in df.columns:
-            mask |= df["etf"].fillna(False).astype(bool)
-        if "adr" in df.columns:
-            mask |= df["adr"].fillna(False).astype(bool)
+        for col in columns:
+            if col in df.columns:
+                mask |= df[col].fillna(False).astype(bool)
         if not mask.any():
             return set()
         syms = df.loc[mask, "symbol"]
@@ -3320,19 +3331,21 @@ class MainWindow(QMainWindow):
             if isinstance(s, str) and s.strip()
         }
 
-    def _log_etf_adr_preskip(self, source_label: str, syms: list[str]) -> None:
+    def _log_etf_adr_preskip(self, source_label: str, syms: list[str],
+                             source: str = "zacks") -> None:
         """Log the count of universe tickers that will be auto-skipped
         by the ETF/ADR pre-filter on this fill kickoff. Called from
         each bulk / gap fill entry point so the user sees the trim."""
-        auto_skip = self._etf_adr_auto_skip_set()
+        auto_skip = self._auto_skip_set(source)
         if not auto_skip:
             return
         n = sum(1 for s in syms if s in auto_skip)
+        what, whose = (("ETF", "funds") if source in config.EARNINGS_ADR_SOURCES
+                       else ("ETF/ADR", "funds or foreign-issuer ADRs"))
         if n:
             self.log_panel.write_line(
-                f"{source_label}: pre-skipping {n} ETF/ADR ticker(s) "
-                f"flagged in universe.csv (these sources have no "
-                f"useful data for funds or foreign-issuer ADRs)."
+                f"{source_label}: pre-skipping {n} {what} ticker(s) "
+                f"flagged in universe.csv (the source has no useful data for {whose})."
             )
 
     # ── Zacks-only skip list ───────────────────────────────────────────
@@ -3743,10 +3756,10 @@ class MainWindow(QMainWindow):
                 symbols = list(symbols) + [t for t in rechecks if t not in have]
                 skip = set(skip) - set(rechecks)
                 self._fv_rechecks = (set(rechecks), set(), pd.Timestamp.now(tz="UTC"))
-        # 10.0.0: the page's quarters too, but not of funds, foreign shares,
-        # blacklisted tickers or the ones put on the finviz list by hand.
+        # 10.0.0: the page's quarters too, but not of funds, blacklisted
+        # tickers or the ones put on the finviz list by hand. 10.0.1: ADRs' too.
         from ..skiplists import manual_entries
-        no_quarters = (set(self._blacklist) | set(self._etf_adr_auto_skip_set())
+        no_quarters = (set(self._blacklist) | self._auto_skip_set("finviz")
                        | manual_entries(config.FINVIZ_BLACKLIST_FILE, "finviz skip list"))
         self._fv_covered = set()
         worker = FinvizSnapshotSweepWorker(symbols, skip=skip, revisions_due=due.revisions,
@@ -4077,10 +4090,12 @@ class MainWindow(QMainWindow):
             }.get(summary.get("why"), "finviz throttling")
         elif summary.get("stopped"):
             tail = " (stopped by user)"
-        msg = ("%s done%s: %s saved, %s with new quarters, %s not covered, "
+        msg = ("%s done%s: %s saved, %s with a newer quarter (%s with new or "
+               "corrected ones), %s not covered, "
                "%s blocked, %s network errors, %s empty pages."
                % (self._fv_sweep_label(1), tail,
                   format(summary.get("written", 0), ","),
+                  format(summary.get("newer_quarters", 0), ","),
                   format(summary.get("quarters", 0), ","),
                   format(summary.get("not_found", 0), ","),
                   format(summary.get("blocked", 0), ","),
@@ -4161,11 +4176,11 @@ class MainWindow(QMainWindow):
 
         - Universe blacklist (`self._blacklist`) — honored but NOT persisted.
         - Finviz-specific skip list (`self._finviz_blacklist`).
-        - ETF + ADR auto-skip from universe.csv flags — NOT persisted
-          (re-derived per fill; spot fill bypasses).
+        - ETF auto-skip from universe.csv flags — NOT persisted
+          (re-derived per fill; spot fill bypasses). Not ADRs (10.0.1).
 
-        This is what keeps a finviz bulk from wasting requests on funds /
-        ADRs and from re-fetching tickers the user OHLCV-blacklisted.
+        This is what keeps a finviz bulk from wasting requests on funds and
+        from re-fetching tickers the user OHLCV-blacklisted.
 
         Audit 2026-08-12 (INT-5): no longer unions the universe blacklist INTO
         the persisted finviz list — that made the merge irreversible. Combined at
@@ -4173,7 +4188,7 @@ class MainWindow(QMainWindow):
         """
         skip_sync.take_over_all(self)
         return (set(self._finviz_blacklist) | self._blacklist
-                | self._etf_adr_auto_skip_set())
+                | self._auto_skip_set("finviz"))
 
     def _on_finviz_empty_identified(self, sym: str) -> None:
         """Callback wired into FinvizFillWorker — adds tickers finviz

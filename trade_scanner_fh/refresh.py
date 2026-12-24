@@ -327,17 +327,24 @@ class Run:
             return []
         return [s for s in df["symbol"].tolist() if isinstance(s, str) and s.strip()]
 
-    def etf_adr(self) -> set:
+    def etf_adr(self, *, adr: bool = True) -> set:
+        """The universe's funds and foreign companies' shares; `adr=False`: only
+        the funds."""
         df = self.universe_df()
         if df is None or df.empty:
             return set()
         import pandas as pd
         mask = pd.Series(False, index=df.index)
-        for col in ("etf", "adr"):
+        for col in ("etf", "adr") if adr else ("etf",):
             if col in df.columns:
                 mask |= df[col].fillna(False).astype(bool)
         return {s.upper().strip() for s in df.loc[mask, "symbol"]
                 if isinstance(s, str) and s.strip()}
+
+    def left_out(self, source: str) -> set:
+        """The tickers no fill asks `source` about, by what they are. 10.0.1
+        (BUG-10.0.0-03): Finviz is asked about ADRs."""
+        return self.etf_adr(adr=source not in config.EARNINGS_ADR_SOURCES)
 
     def skip(self, name: str) -> set:
         if name not in self._skips:
@@ -389,7 +396,7 @@ class Run:
         """The skip set a fill of `source` uses (the app's combined sets)."""
         if source == "finviz_snapshot":
             return {t.upper() for t in self.skip("finviz_snapshot") | self.skip("ohlcv") if t}
-        return set(self.skip(source)) | set(self.skip("ohlcv")) | self.etf_adr()
+        return set(self.skip(source)) | set(self.skip("ohlcv")) | self.left_out(source)
 
     # -- steps --
     def step(self, name: str, title: str, fn, *args, **kwargs):
@@ -835,9 +842,14 @@ def _source_fill(run: Run, key: str, symbols: list, skip: set, *, mode: str,
 
     def failed_cb(sym, kind, detail=None):
         failed[str(sym)] = (str(kind), str(detail) if detail else "")
+    from . import fill_framework
+    fill_framework.take_newer(key)        # an earlier fill's
     try:
         return _run_source(run, key, symbols, skip, mode, out, failed, failed_cb, doubts)
     finally:
+        newer = fill_framework.take_newer(key)
+        if newer is not None:             # 10.0.1 (BUG-10.0.0-05)
+            out["newer"] = newer
         _report_failures(run, key, out, failed)
 
 
@@ -1027,13 +1039,24 @@ def _finnhub_ready(run: Run) -> bool:
 
 def _smart_candidates(run: Run, sources: tuple) -> list:
     from .earnings_history import find_smart_refresh_candidates
-    cand_skip = set(run.skip("ohlcv")) | run.etf_adr()
+    cand_skip = set(run.skip("ohlcv")) | set.intersection(*(run.left_out(s) for s in sources))
     candidates = find_smart_refresh_candidates(run.universe_symbols(), cand_skip)
-    kept, trimmed = trim_all_blocked(candidates, [run.skip(s) for s in sources])
+    kept, trimmed = trim_all_blocked(candidates, [run.combined(s) for s in sources])
     if trimmed:
         run.say(f"Earnings smart refresh: skipped {trimmed:,} no-history ticker(s) every "
                 f"running source ({' + '.join(sources)}) has blacklisted.")
     return kept
+
+
+def _quiet(run: Run, sources: tuple, due: list) -> list:
+    """10.0.1 (BUG-10.0.0-04): the companies whose next report is overdue while no
+    calendar has a date for it (`asks.quiet`)."""
+    from . import asks
+    try:
+        return asks.quiet(run.universe_symbols(), {s: run.combined(s) for s in sources}, due=due)
+    except Exception as exc:                  # noqa: BLE001 - never costs the refresh
+        log.warning("companies without a report date were not looked for: %s", exc)
+        return []
 
 
 def _ask_list(run: Run, key: str, due: list) -> tuple:
@@ -1075,11 +1098,14 @@ def _earnings(run: Run, st: Step, *, sources: Optional[tuple] = None):
                  f"bulk-sized run, usually a first fill or a recovery); skipped. Run "
                  f"`refresh earnings --allow-bulk`, or answer the app's prompt")
         return
-    plan = {k: _ask_list(run, k, candidates) for k in sources}
+    quiet = _quiet(run, sources, candidates)
+    plan = {k: _ask_list(run, k, candidates + quiet) for k in sources}
     if not any(syms for syms, _skip, _d in plan.values()):
         st.status, st.summary = "ok", "no ticker due"
         return
-    run.say(f"Earnings smart refresh: {len(candidates):,} due - " + ", then ".join(
+    run.say(f"Earnings smart refresh: {len(candidates):,} due"
+            + (f", {len(quiet):,} overdue without a report date" if quiet else "")
+            + " - " + ", then ".join(
         f"{k} ({len(plan[k][0]):,})" for k in sources) + ".")
     results: dict = {}
     run.parts({k: len(plan[k][0]) for k in sources})
@@ -1104,13 +1130,38 @@ def _earnings(run: Run, st: Step, *, sources: Optional[tuple] = None):
             run.zacks_warnings = run.warnings[before:]
     run.save_skips()
     st.counts = {"due": len(candidates), "sources": results}
-    parts = [f"{k} {r.get('filled', 0)} filled" + (f" ({r['error']})" if r.get("error") else "")
-             for k, r in results.items()]
-    st.summary = f"{len(candidates):,} due; " + ", ".join(parts)
+    if quiet:
+        st.counts["quiet"] = len(quiet)
+    if any("newer" in r for r in results.values()):
+        st.counts["newer"] = len(set().union(*(r.get("newer", ()) for r in results.values())))
+    st.summary = _earnings_summary(st.counts)
     if any(r.get("error") for r in results.values()):
         st.status = "failed"
     elif any(_fell_short(r) for r in results.values()):
         st.status = "warning"
+
+
+def _earnings_summary(counts: dict) -> str:
+    """'160 due; 8 got a new quarter (finviz 5, zacks 3); data for 70 of 78 at
+    finviz, 36 of 183 at zacks'. 10.0.1 (BUG-10.0.0-05): it said "finviz 70 filled",
+    which is what the source had, not what was new."""
+    results = counts["sources"]
+    text = f"{counts['due']:,} due"
+    if counts.get("quiet"):
+        text += f" and {counts['quiet']:,} overdue without a report date"
+    error = {k: f" ({r['error']})" if r.get("error") else "" for k, r in results.items()}
+    if "newer" not in counts:
+        return text + "; " + ", ".join(f"{k} {r.get('filled', 0)} filled{error[k]}"
+                                       for k, r in results.items())
+    who = ", ".join(f"{k} {len(r['newer']):,}" for k, r in results.items() if r.get("newer"))
+    return (f"{text}; {counts['newer']:,} got a new quarter" + (f" ({who})" if who else "")
+            + "; data for " + ", ".join(f"{r.get('filled', 0):,} of {r.get('tickers', 0):,} at {k}{error[k]}"
+                                        for k, r in results.items()))
+
+
+def _new_quarters(r: dict) -> str:
+    """', 5 with a new quarter' for a source's result, or nothing."""
+    return f", {len(r['newer']):,} with a new quarter" if "newer" in r else ""
 
 
 def _zacks_again(run: Run, st: Step):
@@ -1134,7 +1185,7 @@ def _zacks_again(run: Run, st: Step):
     r = _source_fill(run, "zacks", syms, skip, mode="targeted")
     run.save_skips()
     st.counts = r
-    st.summary = f"{len(syms):,} asked again, {r.get('filled', 0):,} filled"
+    st.summary = f"{len(syms):,} asked again, {r.get('filled', 0):,} filled{_new_quarters(r)}"
     if _fell_short(r):
         st.status = "warning"
         return
@@ -1173,8 +1224,8 @@ def _source(run: Run, st: Step, key: str):
     r = _source_fill(run, key, syms, skip, mode=mode)
     run.save_skips()
     st.counts = r
-    st.summary = f"{label}: {r.get('tickers', 0):,} ticker(s), {r.get('filled', 0)} filled, " \
-                 f"{r.get('errors', 0)} errors"
+    st.summary = f"{label}: {r.get('tickers', 0):,} ticker(s), {r.get('filled', 0)} filled" \
+                 f"{_new_quarters(r)}, {r.get('errors', 0)} errors"
     if _fell_short(r):
         st.status = "warning"
 
@@ -1248,10 +1299,10 @@ def _finviz_sweep(run: Run, st: Step, *, scheduled: bool):
             + (f", {len(due.revisions):,} with estimate revisions due" if due.revisions else "")
             + (f", {len(rechecks):,} 'not found' before and asked again" if rechecks else ""))
     missing_again: set = set()
-    # The quarters of funds, foreign shares and blacklisted tickers aren't
-    # wanted, nor of the ones the owner put on the finviz list himself.
+    # The quarters of funds and blacklisted tickers aren't wanted, nor of the
+    # ones the owner put on the finviz list by hand. 10.0.1: ADRs' are.
     path, _fmt, label = _SKIP_FILES["finviz"]
-    no_quarters = (set(run.skip("ohlcv")) | run.etf_adr() | manual_entries(path(), label))
+    no_quarters = set(run.skip("ohlcv")) | run.left_out("finviz") | manual_entries(path(), label)
 
     def not_found(sym):
         missing_again.add(str(sym).upper())
@@ -1317,9 +1368,13 @@ def _sweep_result(run: Run, st: Step, summary, due: int, menu: str) -> None:
     throttled and the sweep abandoned used to read as done."""
     summary = summary or {}
     st.counts = {k: v for k, v in summary.items() if isinstance(v, (int, float, str))}
+    words = {"quarters": "with new or corrected quarters", "newer_quarters": "with a newer quarter"}
     st.summary = f"{due:,} due; " + ", ".join(
-        f"{k.replace('_', ' ')} {v:,}" if isinstance(v, int) else f"{k.replace('_', ' ')} {v}"
+        f"{words.get(k, k.replace('_', ' '))} {v:,}" if isinstance(v, int)
+        else f"{k.replace('_', ' ')} {v}"
         for k, v in st.counts.items() if not isinstance(v, bool) and k != "why")
+    if isinstance(summary.get("newer"), list):
+        st.counts["newer"] = summary["newer"]
     if isinstance(summary.get("error"), str):
         st.status = "failed"
     elif summary.get("aborted"):
@@ -1554,8 +1609,12 @@ def _short_step(s: dict) -> Optional[str]:
         if status in ("skipped", "warning") and "limit" in (s.get("summary") or ""):
             return f"earnings skipped ({c.get('due', 0):,} due, over the limit)" if c.get("due") \
                 else "earnings skipped (bulk-sized)"
+        if not c.get("due") and not c.get("quiet"):
+            return "earnings none due"
+        if "newer" in c:
+            return f"earnings {c.get('due', 0):,} due, {c['newer']:,} with a new quarter"
         filled = sum(int(r.get("filled", 0) or 0) for r in (c.get("sources") or {}).values())
-        return f"earnings {c.get('due', 0):,} due, {filled:,} filled" if c.get("due") else "earnings none due"
+        return f"earnings {c.get('due', 0):,} due, {filled:,} filled"
     if status == "stopped":
         return f"{label} stopped"
     return label if name in ("reconcile",) else f"{label} done"

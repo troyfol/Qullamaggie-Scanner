@@ -127,6 +127,9 @@ is due (`--no-sweeps` leaves it out). `--force` runs a step that isn't due.
   - days Yahoo's daily history has no prices for are filled from its quote
     service or hourly prices until its own arrive (10.0.0);
   - a ticker you put on a skip list by hand is never asked about again (10.0.1);
+  - Finviz is asked about ADRs, Zacks and Finnhub aren't; up to 50 companies whose
+    next report is overdue while no calendar has a date for it are asked about
+    as well (10.0.1);
   - a lost connection is waited for, up to 6 hours; a step silent for an hour is
     left behind with a warning (10.0.0);
   - a schema mismatch is refused.
@@ -139,6 +142,10 @@ is due (`--no-sweeps` leaves it out). `--force` runs a step that isn't due.
   `steps`, each with `name`, `title`, `status` (`ok` / `skipped` /
   `warning` / `failed` / `stopped`), `summary`, `counts` and `seconds`. Then
   `warnings`, plus `handed_off: true` when the app took the refresh over.
+  An earnings source's counts name in `newer` every ticker that got a newer
+  quarter (10.0.1; `filled` only says the source had data); the step's own
+  `newer` is how many tickers that were, and `quiet` how many were asked about
+  without a report date.
   An earnings source's counts name in `not_covered` every ticker it has
   nothing for, each with what it said (10.0.1); `failures` has the first 25 of
   each kind.

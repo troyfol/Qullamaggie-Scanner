@@ -659,6 +659,64 @@ def _newest_known_report(source_dates: Optional[pd.DataFrame], today: pd.Timesta
     return best
 
 
+def find_quiet_reporters(
+    universe_symbols: list[str],
+    blacklist: set[str],
+    *,
+    today: Optional[pd.Timestamp] = None,
+    history_df: Optional[pd.DataFrame] = None,
+    dates_df: Optional[pd.DataFrame] = None,
+) -> list[str]:
+    """10.0.1: companies whose next report is overdue by their own rhythm
+    without any calendar saying so. `find_smart_refresh_candidates` goes by
+    report dates, and the reconcile gives a company no calendar follows the date
+    of its own newest stored report: it looked up to date forever.
+
+    The rhythm is the median distance between the last reported periods, so a
+    half-yearly reporter isn't overdue after a quarter. Left out: a company
+    fetched in the last EARNINGS_QUIET_AGAIN_DAYS days, one with a report coming
+    up, one with fewer than three reports, and one silent for so long that it
+    has stopped reporting. Sorted by ticker; `asks.quiet` picks a night's share.
+    """
+    if today is None:
+        today = pd.Timestamp.today().normalize()
+    if history_df is None:
+        history_df = load_earnings_history()
+    if history_df is None or history_df.empty:
+        return []
+    if dates_df is None:
+        from .. import earnings_cache as ec
+        dates_df = ec.load_earnings_cache()
+    wanted = {t for t in universe_symbols if isinstance(t, str) and t} - set(blacklist)
+    h = history_df[history_df["ticker"].isin(wanted)]
+    when = pd.to_datetime(h["report_date"], errors="coerce")
+    real = h[pd.to_numeric(h["reported_eps"], errors="coerce").notna() & (when <= today)]
+    if real.empty:
+        return []
+    days = pd.Timedelta(days=1)
+    last = pd.to_datetime(real["report_date"]).groupby(real["ticker"]).max()
+    last = last[(last < today - config.EARNINGS_QUIET_OVERDUE_DAYS * days)
+                & (last >= today - config.EARNINGS_QUIET_GIVE_UP_DAYS * days)]
+    fetched = pd.to_datetime(h["updated_at"], errors="coerce").groupby(h["ticker"]).max()
+    recent = set(fetched.index[fetched >= today - config.EARNINGS_QUIET_AGAIN_DAYS * days])
+    soon: set = set()
+    if dates_df is not None and "next_earnings" in dates_df.columns:
+        nxt = pd.to_datetime(dates_df["next_earnings"], errors="coerce")
+        soon = set(dates_df.loc[
+            nxt.between(today, today + config.EARNINGS_QUIET_NEXT_DATE_DAYS * days), "ticker"])
+    last = last[~last.index.isin(recent | soon)]
+    if last.empty:
+        return []
+    periods = pd.DataFrame({"t": real["ticker"], "p": pd.to_datetime(real["period_ending"])})
+    periods = periods[periods["t"].isin(last.index)].drop_duplicates().sort_values(["t", "p"])
+    periods = periods.groupby("t").tail(5)
+    apart = periods.groupby("t")["p"].diff().dt.days.groupby(periods["t"]).agg(["median", "count"])
+    apart = apart[apart["count"] >= 2]
+    overdue = (today - last.reindex(apart.index)).dt.days \
+        > apart["median"].clip(lower=80) + config.EARNINGS_QUIET_OVERDUE_DAYS
+    return sorted(str(t) for t in apart.index[overdue])
+
+
 def find_smart_refresh_candidates(
     universe_symbols: list[str],
     blacklist: set[str],

@@ -187,6 +187,7 @@ from .fills import (  # noqa: E402,F401
     _save_zacks_checkpoint,
     _update_earnings_dates_for_tickers,
     bulk_fill_zacks,
+    find_quiet_reporters,
     find_smart_refresh_candidates,
     find_uncovered_tickers,
     find_zacks_gap_tickers,

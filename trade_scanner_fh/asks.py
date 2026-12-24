@@ -227,6 +227,27 @@ def most_traded(tickers: Iterable[str], cap: int) -> list:
     return names
 
 
+def quiet(universe: Iterable[str], skips: dict, *, due: Iterable[str] = (),
+          today: Optional[date] = None) -> list:
+    """10.0.1: this refresh's share of the companies whose next report is overdue
+    while no calendar has a date for it (`earnings_history.find_quiet_reporters`):
+    the most traded first, of those that still trade. `skips`: what each source
+    that is about to run leaves out. A ticker is only worth a place when one of
+    them would really be asked; those a source had nothing for come back on
+    their own (`ask_list`)."""
+    cap = int(config.EARNINGS_QUIET_MAX_PER_RUN)
+    if cap <= 0 or not skips:
+        return []
+    from .data_engine import still_trading
+    from .earnings_history import find_quiet_reporters
+    left_out = [set(skip) | asked_before(source) for source, skip in skips.items()]
+    names = [t for t in find_quiet_reporters(
+                 list(universe), set(due), today=pd.Timestamp(today) if today else None)
+             if any(t not in s for s in left_out)]
+    trading = still_trading(names) if names else ()
+    return most_traded([t for t in names if t in trading], cap)
+
+
 def doubtful(source: str, path, label: str, *, universe: Iterable[str], cap: int,
              today: Optional[date] = None) -> list:
     """Entries of a source's skip list to ask it about again: at least
