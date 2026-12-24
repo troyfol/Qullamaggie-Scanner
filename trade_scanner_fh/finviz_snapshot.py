@@ -316,15 +316,21 @@ def parse_snapshot(html: str) -> dict:
 
 import datetime as _dt  # noqa: E402  (module is import-light above by design)
 import logging  # noqa: E402
+import threading  # noqa: E402
 
 import pandas as pd  # noqa: E402
 
-from . import config  # noqa: E402
+from . import config, safe_store  # noqa: E402
 
 log = logging.getLogger("scanner.finviz_snapshot")
 
 SYMBOL_COL = "symbol"
 FETCHED_COL = "fetched_at"
+
+
+# Serializes read-merge-write: the earnings fill's free pages and the sweep both
+# write here, possibly at the same time (10.0.0).
+_STORE_LOCK = threading.RLock()
 
 
 def load_store() -> pd.DataFrame:
@@ -337,12 +343,12 @@ def load_store() -> pd.DataFrame:
     path = config.FINVIZ_SNAPSHOT_PARQUET
     cols = [SYMBOL_COL, FETCHED_COL, *SNAPSHOT_FIELDS]
     try:
-        if not path.exists():
+        df = safe_store.read_existing(path)
+        if df is None:
             return pd.DataFrame(columns=cols)
-        df = pd.read_parquet(path)
     except Exception as exc:
-        log.warning("finviz snapshot store unreadable (%s) — treating as "
-                    "empty; the next sweep will rebuild it.", exc)
+        log.warning("finviz snapshot store unreadable (%s) — nothing from it is used "
+                    "this time, and nothing is written to it.", exc)
         return pd.DataFrame(columns=cols)
     if SYMBOL_COL not in df.columns:
         log.warning("finviz snapshot store has no %s column — ignoring.",
@@ -375,9 +381,22 @@ def merge_rows(rows: "list[dict] | pd.DataFrame") -> int:
         return 0
     if FETCHED_COL not in incoming.columns:
         incoming[FETCHED_COL] = pd.Timestamp.now(tz="UTC")
-    incoming = incoming.drop_duplicates(subset=[SYMBOL_COL], keep="last")
+    with _STORE_LOCK:
+        return _merge_into_store(incoming)
 
-    existing = load_store()
+
+def _merge_into_store(incoming: pd.DataFrame) -> int:
+    path = config.FINVIZ_SNAPSHOT_PARQUET
+    try:
+        existing = safe_store.read_existing(path)
+    except safe_store.StoreUnreadable as exc:
+        # 10.0.0 (BUG-9.7.2-07): 11,986 rows became 1 here when a read failed.
+        safe_store.hold(path, incoming, exc)
+        return 0
+    if existing is None or SYMBOL_COL not in existing.columns:
+        existing = load_store()
+    incoming = safe_store.with_held(path, incoming)
+    incoming = incoming.drop_duplicates(subset=[SYMBOL_COL], keep="last")
     if not existing.empty:
         existing = existing[~existing[SYMBOL_COL].isin(incoming[SYMBOL_COL])]
         combined = pd.concat([existing, incoming], ignore_index=True)
@@ -398,7 +417,7 @@ def merge_rows(rows: "list[dict] | pd.DataFrame") -> int:
         config.atomic_write_parquet(combined, config.FINVIZ_SNAPSHOT_PARQUET,
                                     index=False)
     except Exception as exc:
-        log.error("Could not write the finviz snapshot store: %s", exc)
+        safe_store.hold(path, incoming, f"Could not write the finviz snapshot store: {exc}")
         return 0
     return int(len(incoming))
 

@@ -203,6 +203,9 @@ def _isolate_main_window(monkeypatch, tmp_path_factory):
                         lambda: (state_dir if _cfg.DATA_DIR == _import_data_dir
                                  else Path(_cfg.DATA_DIR)) / _cfg.PRICE_FILLS_FILE)
     monkeypatch.setattr(_cfg, "OHLCV_SECOND_TRY_PAUSE_SEC", 0)
+    from trade_scanner_fh import safe_store as _ss
+    monkeypatch.setattr(_ss, "BACKOFF_SEC", 0.0)
+    _ss.forget()
     # 9.2.0: every finished window scan saves an in-app run file beside
     # DATA_DIR (gui/app_runs.py) - for a test that would be the package
     # folder or the shared pytest base folder. Each test gets its own.

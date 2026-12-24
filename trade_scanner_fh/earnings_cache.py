@@ -46,11 +46,10 @@ Source values stamped by the active fill paths:
 
 import logging
 import threading
-import time
 
 import pandas as pd
 
-from . import config
+from . import config, safe_store
 
 log = logging.getLogger("scanner.earnings")
 
@@ -88,18 +87,13 @@ def load_earnings_cache() -> pd.DataFrame | None:
     # Retry once on a read failure: the common cause on Windows is a transient
     # sharing-violation while another thread's os.replace swaps the file in. A
     # genuinely corrupt file still falls through to None after the retry.
-    df = None
-    last_exc = None
-    for attempt in range(2):
-        try:
-            df = pd.read_parquet(path)
-            break
-        except Exception as exc:  # noqa: BLE001 - logged after the retry
-            last_exc = exc
-            if attempt == 0:
-                time.sleep(0.2)
+    # (10.0.0: the shared retry of safe_store.py.)
+    try:
+        df = safe_store.read_existing(path)
+    except safe_store.StoreUnreadable as exc:
+        log.warning("Failed to read earnings_dates.parquet: %s", exc)
+        return None
     if df is None:
-        log.warning("Failed to read earnings_dates.parquet: %s", last_exc)
         return None
 
     # Ensure datetime columns are tz-naive. Guard the dtype first — a column
@@ -166,16 +160,13 @@ def load_source_dates() -> pd.DataFrame | None:
     path = config.earnings_source_parquet()
     if not path.exists():
         return None
-    for attempt in range(2):
-        try:
-            df = pd.read_parquet(path)
-            break
-        except Exception as exc:  # noqa: BLE001
-            if attempt == 0:
-                time.sleep(0.2)
-            else:
-                log.warning("Failed to read %s: %s", path.name, exc)
-                return None
+    try:
+        df = safe_store.read_existing(path)
+    except safe_store.StoreUnreadable as exc:
+        log.warning("%s", exc)
+        return None
+    if df is None:
+        return None
     for col in ("last_earnings", "next_earnings", "updated_at"):
         if col in df.columns and pd.api.types.is_datetime64_any_dtype(df[col]):
             try:
@@ -217,11 +208,16 @@ def record_source_dates(rows: list[dict], source: str) -> None:
             new_df[col] = pd.NaT
     new_df = new_df[[c for c in SOURCE_COLUMNS if c in new_df.columns]]
 
+    path = config.earnings_source_parquet()
     with SOURCE_WRITE_LOCK:
         base = load_source_dates()
+        if base is None and path.exists():
+            # 10.0.0 (BUG-9.7.2-07): there, but unreadable. It used to be
+            # replaced by these rows alone.
+            safe_store.hold(path, new_df, f"{path.name} can't be read")
+            return
+        new_df = safe_store.with_held(path, new_df)
         if base is not None and not base.empty:
-            if config.earnings_source_parquet().exists() and base.empty:
-                return
             combined = pd.concat([base, new_df], ignore_index=True)
         else:
             combined = new_df
@@ -229,7 +225,11 @@ def record_source_dates(rows: list[dict], source: str) -> None:
         # back through older rows independently so a partial observation can't
         # blank the other position.
         combined = _collapse_by_keys(combined, ["ticker", "source"])
-        save_source_dates(combined)
+        try:
+            save_source_dates(combined)
+        except Exception as exc:
+            safe_store.hold(path, new_df, f"{path.name} can't be written ({exc})")
+            raise
 
 
 def _collapse_by_keys(combined: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
@@ -355,14 +355,14 @@ def _merge_and_save(new_rows: list[dict], existing: pd.DataFrame | None,
                 # File exists but is unreadable even after the retry — refuse
                 # to overwrite it with only the new rows (that would truncate
                 # the whole cache). Defer; the next flush retries.
-                log.error(
-                    "earnings_dates.parquet unreadable — deferring merge of "
-                    "%d new rows to avoid truncating the cache", len(new_df),
-                )
+                safe_store.hold(config.EARNINGS_PARQUET, new_df,
+                                "earnings_dates.parquet unreadable — deferring the merge "
+                                "to avoid truncating the cache")
                 return
         else:
             base = existing
 
+        new_df = safe_store.with_held(config.EARNINGS_PARQUET, new_df)
         if base is not None and not base.empty:
             combined = pd.concat([base, new_df])
             combined = _collapse_by_ticker(combined)

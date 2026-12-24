@@ -334,11 +334,22 @@ def reconcile_earnings_dates(
         ``(z_count, y_count, aug_count)`` — backward-compat counters.
         See ``_classify`` for the exact semantics.
     """
+    # 10.0.0 (BUG-9.7.2-07): a file that is there but can't be read is not an
+    # empty one. Without the history or the calendar dates every ticker would
+    # be rebuilt from what is left, so nothing is changed and the next pass
+    # does it.
     if history_df is None:
         history_df = eh.load_earnings_history()
+        if history_df is None and eh.history_read_failed() \
+                and config.EARNINGS_HISTORY_PARQUET.exists():
+            log.error("reconcile skipped: earnings_history.parquet can't be read")
+            return 0, 0, 0
     _dates_supplied = dates_df is not None
     if dates_df is None:
         dates_df = ec.load_earnings_cache()
+        if dates_df is None and config.EARNINGS_PARQUET.exists():
+            log.error("reconcile skipped: earnings_dates.parquet can't be read")
+            return 0, 0, 0
 
     if today is None:
         today = pd.Timestamp.today().normalize()
@@ -354,6 +365,9 @@ def reconcile_earnings_dates(
     # Falls back to that legacy path when the per-source store is absent (a
     # pre-F4 data directory), so nothing on disk changes meaning.
     src_dates = ec.load_source_dates()
+    if src_dates is None and not _dates_supplied and config.earnings_source_parquet().exists():
+        log.error("reconcile skipped: %s can't be read", config.earnings_source_parquet().name)
+        return 0, 0, 0
     have_src = src_dates is not None and not src_dates.empty
 
     def _dates_for(source: str) -> dict:
@@ -458,6 +472,9 @@ def reconcile_earnings_dates(
             base = dates_df
         else:
             latest = ec.load_earnings_cache()
+            if latest is None and config.EARNINGS_PARQUET.exists():
+                log.error("reconcile not saved: earnings_dates.parquet can't be read")
+                return 0, 0, 0
             base = latest if latest is not None else dates_df
 
         # Which existing rows to drop before appending the recomputed ones:

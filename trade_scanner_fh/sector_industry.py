@@ -31,7 +31,7 @@ from typing import Optional
 
 import pandas as pd
 
-from . import config
+from . import config, safe_store
 
 log = logging.getLogger("scanner.sector_industry")
 
@@ -106,9 +106,9 @@ def load_store() -> pd.DataFrame:
     a scan (the scan then falls back to sector_map)."""
     path = store_path()
     try:
-        if not path.exists():
+        df = safe_store.read_existing(path)
+        if df is None:
             return pd.DataFrame(columns=list(COLUMNS))
-        df = pd.read_parquet(path)
     except Exception as exc:                       # noqa: BLE001
         log.warning("sector/industry store unreadable (%s) — using sector_map only", exc)
         return pd.DataFrame(columns=list(COLUMNS))
@@ -153,7 +153,15 @@ def merge_rows(rows) -> int:
         return 0
     inc = inc.drop_duplicates(subset=[SYMBOL], keep="last")
     with _LOCK:
-        old = load_store()
+        path = store_path()
+        try:
+            old = safe_store.read_existing(path)
+        except safe_store.StoreUnreadable as exc:
+            safe_store.hold(path, inc, exc)          # 10.0.0 (BUG-9.7.2-07)
+            return 0
+        if old is None or SYMBOL not in old.columns:
+            old = pd.DataFrame(columns=list(COLUMNS))
+        inc = safe_store.with_held(path, inc).drop_duplicates(subset=[SYMBOL], keep="last")
         if not old.empty:
             known = set(old.loc[_has_values(old.assign(
                 **{SECTOR: _blank_to_none(old[SECTOR]),
@@ -171,7 +179,7 @@ def merge_rows(rows) -> int:
             store_path().parent.mkdir(parents=True, exist_ok=True)
             config.atomic_write_parquet(both, store_path(), index=False)
         except Exception as exc:                   # noqa: BLE001
-            log.error("Could not write the sector/industry store: %s", exc)
+            safe_store.hold(path, inc, f"Could not write the sector/industry store: {exc}")
             return 0
     return int(len(inc))
 
