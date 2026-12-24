@@ -156,7 +156,7 @@ def test_a_failure_and_a_handed_off_run():
     assert failed == ["✗ no such preset", "✗ x"]
     assert jr.details(_entry({"handed_off": True})) == [
         "Handed to the open app, which ran it; its own entry follows."]
-    assert jr.details(_entry({"ran_in": "app"}, {"steps": []}))[0] == "Run by the open app."
+    assert jr.details(_entry({"ran_in": "app"}, {"steps": []}))[0] == "Run in the app."
 
 
 def test_heading_and_text():

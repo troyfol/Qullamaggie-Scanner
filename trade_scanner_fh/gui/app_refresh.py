@@ -10,9 +10,12 @@ Two ways in, one engine (`refresh.run`, the command line's own):
   writers never race. When it finishes: a toast, a line in the log, a run
   record for the job, and the app re-reads what it caches (the universe, the
   skip lists, the latest-data date).
-  9.5.0: the jobs that run after it start then, too; and when someone picked
-  "Open the app" at the start of a job, they start once the app's own launch
-  update is over (`jobs.owed`).
+  9.5.0: the jobs that run after it start then, too.
+  10.0.0: this is how every scheduled refresh runs. When the app is closed the
+  job opens it minimized for that (`scheduled` window: no launch update, no
+  questions, the request is taken at once), and it stays open afterwards. The
+  job's process waits for the receipt this leaves (`refresh_state`): it runs the
+  refresh itself should the app die on the way.
 * **The Command tab.** `refresh ...` typed there runs the same way (a separate
   command-line process would be refused by the guard the app holds).
 
@@ -35,6 +38,7 @@ log = logging.getLogger("scanner.gui")
 
 POLL_MS = 30_000
 FIRST_POLL_MS = 60_000           # after the launch chain has started
+SCHEDULED_POLL_MS = 1_500        # opened for a scheduled refresh: it is waiting
 STALE_REQUEST_HOURS = 24
 
 # The app's own data jobs (attribute names on the window). A hand-off waits
@@ -122,16 +126,20 @@ class AppRefresh(QObject):
         self._on_done: Optional[Callable] = None
         self._timer: Optional[QTimer] = None
         self._waiting_logged = False
-        self._idle_polls = 0
+        self._request: Optional[str] = None   # its file name, when someone watches it
 
     # -- the poll --
-    def start_polling(self) -> None:
+    def start_polling(self, *, at_once: bool = False) -> None:
         if self._timer is not None:
             return
         self._timer = QTimer(self)
         self._timer.setInterval(POLL_MS)
         self._timer.timeout.connect(self.poll)
-        QTimer.singleShot(FIRST_POLL_MS, self._timer.start)
+        if at_once:
+            self._timer.start()
+            QTimer.singleShot(SCHEDULED_POLL_MS, self.poll)
+        else:
+            QTimer.singleShot(FIRST_POLL_MS, self._timer.start)
 
     def stop_polling(self) -> None:
         if self._timer is not None:
@@ -143,7 +151,6 @@ class AppRefresh(QObject):
 
     def poll(self) -> Optional[str]:
         """Take one waiting request when the app is idle. Returns what it did."""
-        self._settle_owed()
         reqs = refresh_state.pending_requests()
         if not reqs or self.running():
             return None
@@ -161,46 +168,39 @@ class AppRefresh(QObject):
         if created and datetime.now() - created > timedelta(hours=STALE_REQUEST_HOURS):
             self._say(f"Dropped a data refresh handed over {created:%Y-%m-%d %H:%M} - "
                       f"more than {STALE_REQUEST_HOURS} hours ago.")
-            if req.get("job"):
+            if req.get("watch"):
+                refresh_state.write_receipt(req["file"], refresh_state.DECLINED, why="stale")
+            elif req.get("job"):
                 self._after_job(req["job"], ok=False, why="did not run", text="", warning=True)
             return "stale"
         try:
             target, opts = parse_request(req["argv"])
         except ValueError as exc:
             self._say(f"Ignored a handed-over refresh ({' '.join(req['argv'])}): {exc}")
+            if req.get("watch"):
+                refresh_state.write_receipt(req["file"], refresh_state.DECLINED, why=str(exc))
             return "invalid"
         who = f"scheduled job '{req['job']}'" if req.get("job") else "the command line"
         self._say(f"Running a data refresh handed over by {who}: {' '.join(req['argv'])}")
-        self.start(target, opts, origin="handoff", job=req.get("job"))
+        self._request = req["file"] if req.get("watch") else None
+        refused = self.start(target, opts, origin="handoff", job=req.get("job"))
+        self._tell_watcher(refresh_state.RUNNING if refused is None else refresh_state.DECLINED,
+                           why=refused)
         return "started"
 
-    def _settle_owed(self) -> Optional[bool]:
-        """9.5.0: "Open the app" was chosen for a job that others run after. Once
-        the launch update and what it led to (the fills, a sweep you accepted)
-        are over - idle at two polls in a row, no question on the screen - start
-        them; or, when the prices didn't get updated, record them as skipped.
-        Returns whether they were started (None: nothing to do yet)."""
-        from .. import app_prefs, jobs
-        try:
-            name = jobs.owed()
-        except Exception as exc:                          # noqa: BLE001
-            log.debug("job chain not read: %s", exc)
-            return None
-        if name is None:
-            return None
-        if self.running() or busy_reason(self.win) or QApplication.activeModalWidget():
-            self._idle_polls = 0
-            return None
-        self._idle_polls += 1
-        if self._idle_polls < 2:
-            return None
-        self._idle_polls = 0
-        due = refresh_state.ohlcv_due(refresh_state.effective_stamp(
-            refresh_state.OHLCV, app_prefs.value(refresh_state.LEGACY_KEYS[refresh_state.OHLCV])))[0]
-        jobs.clear_owed()
-        self._after_job(name, ok=not due, why="the app's price update did not finish",
-                        text="", warning=bool(due))
-        return not due
+    def _tell_watcher(self, state: str, **fields) -> None:
+        """10.0.0: the job's own process is waiting to hear how it goes."""
+        if self._request is None:
+            return
+        refresh_state.write_receipt(self._request, state, **fields)
+        if state != refresh_state.RUNNING:
+            self._request = None
+
+    def closing(self) -> None:
+        """The app is being closed with a refresh under way: it stops (what it
+        has done is saved), and that is no reason to run it again."""
+        if self.running():
+            self._tell_watcher(refresh_state.CLOSED)
 
     def _after_job(self, job: Optional[str], *, ok: bool, why: str, text: str,
                    warning: bool) -> None:
@@ -265,12 +265,15 @@ class AppRefresh(QObject):
         self._say(refresh.summary_line(report))
         # 9.6.0: the record first, so the finished-jobs window (brought up
         # after the chain is settled) lists this run.
+        recorded = None
         if job:
             try:
                 from .. import jobs
-                jobs.record_app_run(job, report, summary=text, warning=warn)
+                recorded = jobs.record_app_run(job, report, summary=text, warning=warn)
             except Exception as exc:                      # noqa: BLE001
                 log.warning("run record for '%s' not written: %s", job, exc)
+        self._tell_watcher(refresh_state.DONE, exit_code=int(report.get("exit_code") or 0),
+                           summary=text, recorded=bool(recorded))
         if self._origin == "handoff":
             stopped = bool(report.get("stopped"))
             self._after_job(job, ok=bool(report.get("ok")) and not stopped,

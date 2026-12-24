@@ -298,10 +298,12 @@ class FakeTS:
     def remove_folder(self, folder):
         self.calls.append(("rmdir", folder))
 
-    def task_command(self, path):
+    def task_info(self, path):
         if path not in self.tasks:
             return None
-        return _xml(self.tasks[path]).find(f".//{NS}Command").text
+        x = _xml(self.tasks[path])
+        d = x.find(f".//{NS}Description").text.rpartition(jobs.DEFINITION_MARK)[2]
+        return x.find(f".//{NS}Command").text, int(d.rstrip(".")) if d.rstrip(".").isdigit() else 1
 
 
 def _xml(text):
@@ -487,17 +489,17 @@ def test_remove_enable_disable_run_and_sync(ts):
     assert "\\Trade Scanner FH\\store-other\\X" in ts.tasks
 
 
-def test_app_moved_only_when_the_tasks_start_another_exe(ts, monkeypatch, tmp_path):
-    assert jobs.app_moved() is False                    # no jobs
+def test_tasks_are_registered_again_when_the_app_moved(ts, monkeypatch, tmp_path):
+    assert jobs.needs_sync() is None                    # no jobs
     jobs.add_job("A", ["describe"], at="09:00", days="mon")
-    assert jobs.app_moved() is False
+    assert jobs.needs_sync() is None
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "executable", str(tmp_path / "moved" / "Trade_Scanner_FH.exe"))
-    assert jobs.app_moved() is True
+    assert jobs.needs_sync() == "moved"
     jobs.sync()
-    assert jobs.app_moved() is False
+    assert jobs.needs_sync() is None
     ts.tasks.clear()                    # deleted by hand: not put back silently
-    assert jobs.app_moved() is False
+    assert jobs.needs_sync() is None
 
 
 def test_an_unreadable_job_list_is_an_error_not_an_empty_list(ts):

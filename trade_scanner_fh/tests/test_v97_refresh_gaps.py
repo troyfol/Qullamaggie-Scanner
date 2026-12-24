@@ -336,7 +336,7 @@ def test_the_window_has_a_cancel_button(_qapp):
     from trade_scanner_fh.gui import start_prompt as sp
     box, bg, app, _tick = sp.build("Daily refresh", 60)
     assert [b.text() for b in (bg, app, box.cancel_run_button)] == [
-        "Run in the background", "Open the app", "Cancel this run"]
+        "Run it minimized", "Open the app", "Cancel this run"]
     assert "Cancel this run" in box.text() and "skipped too" not in box.text()
     assert box.escapeButton() is bg and box.defaultButton() is bg, "only the button cancels"
     box.cancel_run_button.click()

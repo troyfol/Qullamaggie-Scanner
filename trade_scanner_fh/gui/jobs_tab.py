@@ -183,10 +183,10 @@ class JobEntryDialog(QDialog):
         self.chk_bulk = QCheckBox(
             "Run a bulk-sized earnings refresh (over 1,000 tickers) instead of skipping it")
         form.addRow("", self.chk_bulk)
-        # 9.4.1: the start-time choice (app closed): background or open the app.
+        # 9.4.1: the start-time choice (app closed): minimized, open, or cancel.
         self.chk_prompt = QCheckBox(
-            f"Ask at the start whether to open the app instead (runs in the background "
-            f"after {jobs.PROMPT_SECONDS} s)")
+            f"Ask at the start: minimized, open the app, or cancel (runs minimized after "
+            f"{jobs.PROMPT_SECONDS} s)")
         self.chk_prompt.setChecked(True)
         form.addRow("", self.chk_prompt)
 
@@ -436,9 +436,10 @@ class BackgroundJobsTab(QWidget):
             "the checked days, or one after another (9.5.0: a scan when the daily refresh "
             "has finished), <b>whether or not the app is open</b> (while you are "
             "logged on). Anything the command line can run can be scheduled: a "
-            "preset or spec scan, a data refresh (9.4.0; the daily refresh is what the "
-            "app does at launch - while the app is open, the app runs it), a backtest, "
-            "validate, describe. Each run shows a "
+            "preset or spec scan, a data refresh, a backtest, validate, describe. "
+            "A <b>data refresh runs in the app</b> (10.0.0): it opens the app minimized "
+            "if it is closed, leaves it open, and starts up to "
+            f"{jobs.REFRESH_START_SPREAD_MIN} minutes after its time. Each run shows a "
             "toast and keeps a record. The same jobs are managed by "
             "<code>Trade_Scanner_CLI schedule</code>.")
         intro.setWordWrap(True)

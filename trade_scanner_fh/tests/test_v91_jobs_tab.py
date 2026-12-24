@@ -196,9 +196,14 @@ def test_the_window_resyncs_jobs_only_when_the_app_moved(_qapp, ts, monkeypatch)
     assert len(started) == 1
     calls = []
     monkeypatch.setattr(jobs, "sync", lambda: calls.append("sync") or {"registered": []})
-    monkeypatch.setattr(jobs, "app_moved", lambda: False)
+    monkeypatch.setattr(jobs, "sync_registered",
+                        lambda: calls.append("again") or {"registered": []})
+    monkeypatch.setattr(jobs, "needs_sync", lambda: None)
     started[0].run()
     assert calls == []
-    monkeypatch.setattr(jobs, "app_moved", lambda: True)
+    monkeypatch.setattr(jobs, "needs_sync", lambda: "moved")
     started[0].run()
     assert calls == ["sync"]
+    monkeypatch.setattr(jobs, "needs_sync", lambda: "old")       # 10.0.0
+    started[0].run()
+    assert calls == ["sync", "again"]

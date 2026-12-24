@@ -145,6 +145,7 @@ def test_refresh_is_schedulable_in_its_canonical_form(ts):
 def test_timing_warnings(at, expect):
     now = datetime(2026, 12, 14, 12, 0, tzinfo=NY)            # a Monday, New York
     w = jobs.timing_warnings(at, [0, 1, 2, 3, 4], ["refresh", "daily"], now=now)
+    expect = "no prices" if expect == "null" else expect        # 10.0.0: reworded
     assert (expect is None and w == []) or (expect and any(expect in x for x in w))
 
 

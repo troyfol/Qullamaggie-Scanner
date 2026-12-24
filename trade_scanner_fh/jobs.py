@@ -22,6 +22,12 @@ Where things live:
 trigger; the other job's run starts it when it has ended well ("After one job,
 the next" below).
 
+10.0.0: a scheduled `refresh` runs in the app. The job's process opens the app
+minimized (or finds it open), hands it the refresh and watches until it is
+done; if the app doesn't come up, or dies on the way, it runs the refresh
+itself ("A scheduled refresh runs in the app" below). Everything else still
+runs without a window.
+
 A task starts the app exe with a hidden switch (``Trade_Scanner_FH.exe
 --run-job NAME``). The app exe has no console window, and the switch branches
 off before Qt loads and before the app's one-copy guard, so a job runs beside
@@ -45,6 +51,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -62,10 +69,16 @@ TASK_ROOT = "\\Trade Scanner FH"
 KEEP_RUNS = 30
 SCHEDULABLE = ("scan", "validate", "describe", "backtest", "refresh")   # 9.4.0: + refresh
 EXECUTION_LIMIT = "PT24H"        # a stuck run is stopped after a day
-REFRESH_EXECUTION_LIMIT = "PT72H"  # 9.4.1: a first daily refresh with both weekly
-                                   # sweeps due can run ~21-25 hours
-PROMPT_SECONDS = 60              # 9.4.1: the start-time choice, then the background
+REFRESH_EXECUTION_LIMIT = "PT72H"  # 9.4.1: a first daily refresh with the weekly
+                                   # sweep due can run most of a day
+REFRESH_START_SPREAD_MIN = 45    # 10.0.0: a refresh starts up to this much after its
+                                 # time, not at the same minute every night
+TASK_DEFINITION = 2              # what a registered task looks like; a rise makes the
+                                 # app register its jobs again (2: the start spread)
+PROMPT_SECONDS = 60              # 9.4.1: the start-time choice, then on its own
 RUN_SWITCH = "--run-job"
+SCHEDULED_SWITCH = "--scheduled"     # 10.0.0: the app opened for a scheduled refresh
+SHOW_SWITCH = "--show"               # ... on screen instead of minimized
 PROGRESS_SWITCH = "--job-progress"   # 9.5.0: the progress window (gui/progress_window)
 REPORT_SWITCH = "--job-report"       # 9.6.0: the finished-jobs window (gui/report_window)
 VIEW_DELAY_SEC = 4.0             # a job shorter than this never brings it up
@@ -391,15 +404,21 @@ def timing_warnings(at: str, days, argv: list, *, now: Optional[datetime] = None
                    f"bar is not settled, so the price update stops at the previous session "
                    f"(a bar fetched for today is provisional). For today's prices, schedule "
                    f"it after 17:00 New York time.")
-    if 20 * 60 <= minute < 21 * 60 + 30:
-        out.append(f"{at} is {et:%H:%M} New York time: Yahoo serves the newest session "
-                   f"null for many tickers about 20:00-21:20 on weekdays, so an update then "
-                   f"can store null prices (the next update repairs them). 17:05-19:30 or "
-                   f"after 21:30 New York time avoids it.")
+    # 10.0.0: it starts up to REFRESH_START_SPREAD_MIN after its time.
+    if 20 * 60 - REFRESH_START_SPREAD_MIN < minute < 21 * 60 + 30:
+        out.append(f"{at} is {et:%H:%M} New York time, and it starts up to "
+                   f"{REFRESH_START_SPREAD_MIN} minutes later: Yahoo often has no prices for "
+                   f"the newest session about 20:00-21:20 on weekdays, so the update has to "
+                   f"wait for them. 17:05-19:15 or after 21:30 New York time avoids it.")
     return out
 
 
 # ── when it runs next ──────────────────────────────────────────────────────
+
+def spread_minutes(job: Job) -> int:
+    """How long after its time Task Scheduler may start it (10.0.0)."""
+    return REFRESH_START_SPREAD_MIN if job.command == "refresh" and not job.after else 0
+
 
 def next_run(job: Job, now: Optional[datetime] = None) -> Optional[datetime]:
     if not job.enabled or not job.days or job.after:
@@ -432,6 +451,9 @@ def runner_command(job: Job) -> tuple:
     return (str(pyw if pyw.exists() else py), subprocess.list2cmdline(args), str(root))
 
 
+DEFINITION_MARK = "Task definition "
+
+
 def task_xml(job: Job, *, command: str, arguments: str, workdir: str,
              start: Optional[datetime] = None) -> str:
     hh, mm = (int(x) for x in job.time.split(":"))
@@ -441,13 +463,16 @@ def task_xml(job: Job, *, command: str, arguments: str, workdir: str,
     desc = (f"Trade Scanner FH scheduled job '{job.name}': "
             f"Trade_Scanner_CLI {job.command_line()}. Data folder: "
             f"{_config().DATA_DIR}. Managed by the app (Scans > Schedule...) and "
-            f"by 'Trade_Scanner_CLI schedule'.")
+            f"by 'Trade_Scanner_CLI schedule'. {DEFINITION_MARK}{TASK_DEFINITION}.")
+    # 10.0.0: not at the same minute every night. It goes before ScheduleByWeek.
+    spread = f"""
+      <RandomDelay>PT{spread_minutes(job)}M</RandomDelay>""" if spread_minutes(job) else ""
     enabled = "true" if job.enabled else "false"
     # A job that follows another has no trigger: the other one's run starts it.
     trigger = "" if job.after else f"""
     <CalendarTrigger>
       <StartBoundary>{start.isoformat()}</StartBoundary>
-      <Enabled>true</Enabled>
+      <Enabled>true</Enabled>{spread}
       <ScheduleByWeek>
         <DaysOfWeek>{days}</DaysOfWeek>
         <WeeksInterval>1</WeeksInterval>
@@ -536,9 +561,10 @@ class SchtasksBackend:
     def exists(self, path: str) -> bool:
         return self._run("/Query", "/TN", path).returncode == 0
 
-    def task_command(self, path: str) -> Optional[str]:
-        """The program a registered task starts (None when there is no such
-        task, or it can't be read)."""
+    def task_info(self, path: str) -> Optional[tuple]:
+        """`(program, definition)` of a registered task: what it starts, and the
+        TASK_DEFINITION it was registered with (1 before 10.0.0). None when
+        there is no such task, or it can't be read."""
         r = self._run("/Query", "/TN", path, "/XML", "ONE")
         if r.returncode != 0:
             return None
@@ -546,7 +572,8 @@ class SchtasksBackend:
         if not m:
             return None
         from xml.sax.saxutils import unescape
-        return unescape(m.group(1).strip())
+        d = re.search(re.escape(DEFINITION_MARK) + r"(\d+)", r.stdout or "")
+        return unescape(m.group(1).strip()), int(d.group(1)) if d else 1
 
     def list_folder(self, folder: str) -> list:
         """Names of the tasks directly in `folder` (the first CSV column is the
@@ -714,18 +741,34 @@ def sync() -> dict:
     return {"registered": [j.name for j in jobs], "removed_orphans": orphans}
 
 
-def app_moved() -> bool:
-    """True when this data folder's tasks start a different program than this
-    install would: the app folder was moved or copied, so every task points at
-    an exe that is no longer there. The app checks it at launch and re-syncs.
+def needs_sync() -> Optional[str]:
+    """Why this data folder's tasks should be registered again, or None:
+    "moved" - they start a different program than this install would (the app
+    folder was moved or copied, so every task points at an exe that is no longer
+    there); "old" (10.0.0) - an earlier version registered them, without what
+    this one puts in a task. The app checks it at launch and re-syncs.
     A task deleted by hand is NOT a reason: that shows as "task missing" and
     is put back only on request (sync / Refresh), never silently."""
-    be = backend()
+    be, old = backend(), False
     for job in load_jobs():
-        have = be.task_command(task_path(job.name))
-        if have:
-            return have.strip().lower() != runner_command(job)[0].lower()
-    return False
+        have = be.task_info(task_path(job.name))
+        if not have:
+            continue
+        if have[0].strip().lower() != runner_command(job)[0].lower():
+            return "moved"
+        old = old or have[1] < TASK_DEFINITION
+    return "old" if old else None
+
+
+def sync_registered() -> dict:
+    """10.0.0: register again only the jobs that have a task now. What the app
+    does on its own at launch: a task someone deleted stays deleted."""
+    be, out = backend(), []
+    for job in load_jobs():
+        if be.task_info(task_path(job.name)):
+            register(job)
+            out.append(job.name)
+    return {"registered": out}
 
 
 # ── run records ────────────────────────────────────────────────────────────
@@ -789,6 +832,7 @@ def status(now: Optional[datetime] = None) -> list:
             "missing" if first is None else "on" if first.enabled else "off",
             "registered": None if present is None else j.name.lower() in present,
             "next_run": nxt.isoformat(timespec="minutes") if nxt else None,
+            "spread_min": spread_minutes(j),
             "last_run": last_run(j.name),
             "running": live.get(j.name.lower()),
         })
@@ -798,7 +842,9 @@ def status(now: Optional[datetime] = None) -> list:
 def next_text(row: dict) -> str:
     """The "next run" of a `status` row, in words."""
     if not row.get("after"):
-        return (row.get("next_run") or "").replace("T", " ") or "-"
+        nxt = (row.get("next_run") or "").replace("T", " ")
+        spread = f" (+0-{row['spread_min']} min)" if nxt and row.get("spread_min") else ""
+        return nxt + spread or "-"
     if not row["enabled"]:
         return "-"
     return {"missing": f"never: there is no job '{row['after']}'",
@@ -820,12 +866,11 @@ def _prune(folder: Path) -> None:
 # ── 9.4.1: the start-time choice of a scheduled refresh ────────────────────
 #
 # When a scheduled refresh starts and the app is NOT open, a small window asks
-# "Run in the background" or "Open the app" (owner, 2026-12-12), counting down
-# PROMPT_SECONDS and then running in the background, so an unattended night
-# still runs. "Open the app" starts the app instead: its launch sequence does
-# the same update and offers the weekly sweeps as usual. With the app open
-# there is no question (the refresh is handed to the app), a typed command
-# line never asks, and `--no-prompt` in a job's command turns it off.
+# (owner, 2026-12-12), counting down PROMPT_SECONDS and then going ahead, so an
+# unattended night still runs. 10.0.0: the app runs the refresh either way,
+# "Run it minimized" (what the countdown does) or "Open the app" on screen.
+# With the app open there is no question, a typed command line never asks, and
+# `--no-prompt` in a job's command turns it off.
 # 9.7.0: "Cancel this run" (owner, 2026-12-19) ends it there: nothing is
 # updated, the jobs that follow it are skipped as after a stop, and the next
 # scheduled run goes ahead as usual.
@@ -842,19 +887,19 @@ def _default_ask(job: "Job", seconds: int) -> str:
     try:
         return ask(job.name, seconds=seconds, after=[j.name for j in followers(job.name)])
     except Exception as exc:                           # noqa: BLE001
-        log.warning("start prompt failed (%s); running in the background", exc)
+        log.warning("start prompt failed (%s); running it minimized", exc)
         return "background"
 
 
 def start_choice(job: "Job") -> str:
     """"app", "cancel", "background", or "clicked" for this run of `job` (see above).
-    "clicked" (9.5.0) = someone chose the background, so the progress window
+    "clicked" (9.5.0) = someone chose to run it minimized, so the progress window
     may open on screen; "background" = nobody answered, or nothing asked."""
     if job.command != "refresh" or "--no-prompt" in job.argv or job.after:
         return "background"            # a job that follows another is never asked about
     from . import single_instance
     if single_instance.held_elsewhere(_config().DATA_DIR):
-        return "background"            # the app is open: the refresh is handed to it
+        return "background"            # the app is open: it runs there
     ask = _ASK if _ASK is not None else _default_ask
     answer = ask(job, PROMPT_SECONDS)
     return answer if answer in ("app", "clicked", "cancel") else "background"
@@ -868,15 +913,17 @@ _LAUNCH_VIEW = None
 _LAUNCH_REPORT = None
 
 
-def launch_app() -> str:
-    """Start the app so it outlives this job's process. Returns how.
+def launch_app(*, show: bool = False) -> str:
+    """Start the app for a scheduled refresh, minimized unless `show`, so that
+    it outlives this job's process. Returns how.
     Measured 2026-12-12 from a real task (tools/probe_launch_from_task.py):
     Task Scheduler refuses CREATE_BREAKAWAY_FROM_JOB (access denied), and a
     plain DETACHED_PROCESS child keeps running after the task has ended, so
     breakaway is tried and detached is the fallback."""
     if _LAUNCH is not None:
-        return _LAUNCH()
-    return _start_app_exe([], module="trade_scanner_fh")
+        return _LAUNCH(show)
+    return _start_app_exe([SCHEDULED_SWITCH] + ([SHOW_SWITCH] if show else []),
+                          module="trade_scanner_fh")
 
 
 def launch_progress_window(*, show: bool) -> str:
@@ -948,13 +995,8 @@ def _start_app_exe(args: list, *, module: str) -> str:
 # other one has ended (a daily refresh's weekly sweeps too), and is skipped
 # when that one failed or was stopped - warnings don't count. The first job's
 # own run starts it, through Task Scheduler like any other start, so it has
-# its own process, record, toast and time limit. Where the open app does a
-# refresh's work, the app starts what follows: a refresh handed to it ends in
-# `gui/app_refresh`; for "Open the app" the runner leaves CHAIN_FILE and the
-# app settles it once its launch update is over.
-
-CHAIN_FILE = "job_chain.json"
-CHAIN_KEEP_HOURS = 24
+# its own process, record, toast and time limit. Where the app does a refresh's
+# work, the app starts what follows (`gui/app_refresh`).
 
 
 def followers(name: str, jobs: Optional[list] = None) -> list:
@@ -984,7 +1026,6 @@ def follow(name: str, *, ok: bool, why: str = "failed") -> dict:
     for the toast. Never raises: the first job is done either way."""
     out: dict = {"started": [], "skipped": [], "failed": [], "note": ""}
     try:
-        clear_owed(name)
         jobs = load_jobs()
         if ok:
             for j in followers(name, jobs):
@@ -1034,80 +1075,6 @@ def _start_follower(job: "Job") -> None:
         _start_app_exe([RUN_SWITCH, job.name], module="trade_scanner_fh.jobs")
 
 
-def _chain_path() -> Path:
-    return Path(_config().DATA_DIR) / CHAIN_FILE
-
-
-def owe(name: str) -> bool:
-    """"Open the app" was chosen for `name`: the app, once its launch update is
-    over, starts what follows it. Returns whether anything does."""
-    if not followers(name):
-        return False
-    _config().atomic_write_text(_chain_path(), json.dumps(
-        {"after": name, "since": datetime.now().isoformat(timespec="seconds")}))
-    return True
-
-
-def owed(now: Optional[datetime] = None) -> Optional[str]:
-    """The job whose followers the app still owes a start, or None. One left
-    from more than CHAIN_KEEP_HOURS ago is dropped."""
-    try:
-        d = json.loads(_chain_path().read_text(encoding="utf-8"))
-        since = datetime.fromisoformat(d["since"])
-        name = str(d["after"])
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError, KeyError, TypeError):
-        clear_owed()
-        return None
-    if (now or datetime.now()) - since > timedelta(hours=CHAIN_KEEP_HOURS):
-        clear_owed()
-        return None
-    return name
-
-
-def clear_owed(name: Optional[str] = None) -> None:
-    """Forget what is owed (only `name`'s, when given)."""
-    p = _chain_path()
-    with contextlib.suppress(OSError, ValueError):
-        if name is not None:
-            if not p.exists() or str(json.loads(p.read_text(encoding="utf-8")).get(
-                    "after", "")).lower() != name.lower():
-                return
-        p.unlink(missing_ok=True)
-
-
-def _opened_app_instead(job: "Job", folder: Path, stamp: str, started: datetime) -> int:
-    how = "?"
-    try:
-        owe(job.name)                                  # before the app looks for it
-    except Exception as exc:                           # noqa: BLE001
-        log.error("the jobs after '%s' were not left for the app: %s", job.name, exc)
-    try:
-        how = launch_app()
-        summary = (f"{job.name}: you chose to open the app; it runs the same update "
-                   f"when it opens")
-        ok, code = True, 0
-    except Exception as exc:                           # noqa: BLE001
-        summary = f"{job.name}: the app could not be started ({exc})"
-        ok, code = False, 1
-        summary = with_note(summary, follow(job.name, ok=False, why="did not run")["note"])
-        from . import notify
-        notify.toast(summary, warning=True)
-    finished = datetime.now()
-    record = {"job": job.name, "argv": list(job.argv),
-              "started": started.isoformat(timespec="seconds"),
-              "finished": finished.isoformat(timespec="seconds"),
-              "seconds": round((finished - started).total_seconds(), 1),
-              "exit_code": code, "ok": ok, "summary": summary, "opened_app": True,
-              "launched_by": how, "toast_shown": None}
-    with contextlib.suppress(OSError):
-        _config().atomic_write_text(folder / f"{stamp}.json",
-                                    json.dumps(record, indent=1, default=str))
-        _prune(folder)
-    return code
-
-
 def _cancelled_at_start(job: "Job", folder: Path, stamp: str, started: datetime) -> int:
     """"Cancel this run" in the start window (9.7.0): nothing ran. A record and
     no toast - whoever pressed it is looking at the screen. What follows the
@@ -1129,6 +1096,129 @@ def _cancelled_at_start(job: "Job", folder: Path, stamp: str, started: datetime)
                                     json.dumps(record, indent=1, default=str))
         _prune(folder)
     return 0
+
+
+# ── A scheduled refresh runs in the app (10.0.0) ───────────────────────────
+#
+# Owner, 2026-12-23: a scheduled refresh opens the app and lets it run
+# minimized (scans and backtests stay without a window). The job's own process
+# leaves the refresh for the app (`refresh_state.write_request`), starts the
+# app unless it is open, and stays to watch until the refresh is over:
+#
+#   the app took it and ended it   the app has written the record, shown the
+#                                  toast and started what follows; nothing left
+#   the app was closed meanwhile   recorded as stopped, what follows is skipped
+#   the app never came up, or is   this process runs the refresh itself, so the
+#   gone with the refresh begun    night isn't lost; finished steps aren't redone
+#   the app is busy for hours      not run, and said so
+#
+# `--no-handoff` in the job's command keeps it away from the app altogether.
+
+APP_START_SEC = 300              # how long the app may take to come up and take it
+APP_BUSY_SEC = 12 * 3600         # an open app at its own update, or at another refresh
+WATCH_EVERY_SEC = 3.0
+_SLEEP = time.sleep
+_CLOCK = time.monotonic
+
+APP_DONE, APP_CLOSED, APP_BUSY = "done", "closed", "busy"
+APP_MISSING, APP_GONE = "missing", "gone"
+
+
+def runs_in_app(job: "Job") -> bool:
+    return job.command == "refresh" and "--no-handoff" not in job.argv
+
+
+def hand_to_app(job: "Job", *, show: bool = False, on_running=None) -> dict:
+    """Have the app run `job`'s refresh and wait for the end of it. Returns
+    `{"result", "receipt", "opened", "launched_by"}`: result is APP_DONE,
+    APP_CLOSED or APP_BUSY, or APP_MISSING / APP_GONE when this process should run it.
+    `on_running(opened)`: the app has begun."""
+    from . import refresh_state, single_instance
+    folder = _config().DATA_DIR
+    req = refresh_state.write_request(job.argv, job=job.name, watch=True)
+    out: dict = {"result": None, "receipt": {}, "opened": False, "launched_by": None}
+    since, launched, begun = _CLOCK(), None, False
+    try:
+        while out["result"] is None:
+            # In this order: the app writes its last word before it lets the store go.
+            held = single_instance.held_elsewhere(folder)
+            got = refresh_state.read_receipt(req)
+            state = got.get("state")
+            if state == refresh_state.DONE:
+                out.update(result=APP_DONE, receipt=got)
+            elif state == refresh_state.CLOSED:
+                out.update(result=APP_CLOSED, receipt=got)
+            elif state == refresh_state.DECLINED:
+                out.update(result=APP_MISSING, receipt=got)
+            elif state == refresh_state.RUNNING:
+                if not held:
+                    out.update(result=APP_GONE, receipt=got)
+                elif not begun:
+                    begun = True
+                    if on_running:
+                        on_running(out["opened"])
+            elif held:
+                if _CLOCK() - since > APP_BUSY_SEC and refresh_state.withdraw_request(req):
+                    out["result"] = APP_BUSY
+            elif launched is None:
+                try:
+                    out["launched_by"], out["opened"] = launch_app(show=show), True
+                except Exception as exc:               # noqa: BLE001
+                    log.error("the app could not be started: %s", exc)
+                    if refresh_state.withdraw_request(req):
+                        out["result"] = APP_MISSING
+                launched = _CLOCK()
+            elif _CLOCK() - launched > APP_START_SEC and refresh_state.withdraw_request(req):
+                out["result"] = APP_MISSING
+            if out["result"] is None:
+                _SLEEP(WATCH_EVERY_SEC)
+    finally:
+        with contextlib.suppress(OSError):
+            refresh_state.receipt_path(req).unlink(missing_ok=True)
+    return out
+
+
+def _app_ended_it(job: "Job", got: dict, folder: Path, stamp: str, started: datetime,
+                  *, toast: bool = True) -> int:
+    """The refresh was the app's; what is left to write down. Returns the exit code."""
+    receipt = got["receipt"]
+    if got["result"] == APP_DONE and receipt.get("recorded"):
+        return int(receipt.get("exit_code") or 0)      # the app has done all of it
+    from . import notify
+    if got["result"] == APP_DONE:
+        summary, code, stopped, why = (receipt.get("summary") or f"{job.name}: done in the app",
+                                       int(receipt.get("exit_code") or 0), False, "failed")
+        toast = False                                  # the app showed one
+    elif got["result"] == APP_CLOSED:
+        summary, code, stopped, why = (
+            f"{job.name}: stopped - the app was closed before it finished. What it had "
+            f"done is saved; the next run does the rest", 1, True, "was stopped")
+    else:
+        summary, code, stopped, why = (
+            f"{job.name}: not run - the open app was busy with something else for "
+            f"{APP_BUSY_SEC // 3600} hours", 3, False, "did not run")
+    chain: dict = {}
+    if got["result"] != APP_DONE:
+        chain = follow(job.name, ok=False, why=why)
+        summary = with_note(summary, chain.pop("note"))
+    finished = datetime.now()
+    record = {"job": job.name, "argv": list(job.argv),
+              "started": started.isoformat(timespec="seconds"),
+              "finished": finished.isoformat(timespec="seconds"),
+              "seconds": round((finished - started).total_seconds(), 1),
+              "exit_code": code, "ok": code == 0, "summary": summary, "ran_in": "app"}
+    if stopped:
+        record["stopped"] = True
+    if any(chain.values()):
+        record["chain"] = {k: v for k, v in chain.items() if v}
+    record["toast_shown"] = bool(notify.toast(summary, warning=True)) if toast else None
+    with contextlib.suppress(OSError):
+        _config().atomic_write_text(folder / f"{stamp}.json",
+                                    json.dumps(record, indent=1, default=str))
+        _prune(folder)
+    if got["result"] != APP_DONE:
+        report_when_last()
+    return code
 
 
 def _view_later(*, show: bool):
@@ -1167,10 +1257,19 @@ def run_job(name: str, *, toast: bool = True) -> int:
     folder.mkdir(parents=True, exist_ok=True)
     stamp = started.strftime("%Y%m%d-%H%M%S")
     choice = start_choice(job)
-    if choice == "app":
-        return _opened_app_instead(job, folder, stamp, started)
     if choice == "cancel":
         return _cancelled_at_start(job, folder, stamp, started)
+    instead = ""
+    if runs_in_app(job):
+        def begun(opened: bool) -> None:
+            if opened:                    # minimized: the tray shows how far it is
+                launch_progress_window(show=choice == "clicked")
+        got = hand_to_app(job, show=choice == "app", on_running=begun)
+        if got["result"] not in (APP_MISSING, APP_GONE):
+            return _app_ended_it(job, got, folder, stamp, started, toast=toast)
+        instead = "the app did not open" if got["result"] == APP_MISSING \
+            else "the app stopped on the way"
+        log.warning("'%s': %s, so it runs without it", job.name, instead)
     log_path = folder / f"{stamp}.log"
     out_path = folder / f"{stamp}.out.json"
     captured = io.StringIO()
@@ -1184,7 +1283,8 @@ def run_job(name: str, *, toast: bool = True) -> int:
     os.environ[JOB_ENV] = job.name      # names the in-app file of a --styled scan
     with open(log_path, "w", encoding="utf-8") as err:
         err.write(f"Scheduled job '{job.name}' started {started.isoformat(timespec='seconds')}\n"
-                  f"Trade_Scanner_CLI {job.command_line()}\n\n")
+                  f"Trade_Scanner_CLI {job.command_line()}\n"
+                  + (f"Run without the app: {instead}.\n" if instead else "") + "\n")
         err.flush()
         try:
             with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(err):
@@ -1220,6 +1320,8 @@ def run_job(name: str, *, toast: bool = True) -> int:
     summary, warning = notify.summary_for(job.command, job.name, payload, code)
     stopped = isinstance(payload, dict) and bool(
         payload.get("stopped") or payload.get("error") == "stopped")
+    if instead:
+        summary = with_note(summary, f" It ran without the app: {instead}.")
     if tracker:                           # before the toast, which holds for seconds
         tracker.finish(ok=code == 0, summary=summary, stopped=stopped)
     finished = datetime.now()
@@ -1237,6 +1339,8 @@ def run_job(name: str, *, toast: bool = True) -> int:
               "seconds": round((finished - started).total_seconds(), 1),
               "exit_code": code, "ok": code == 0 and not warning,
               "summary": summary, "log": str(log_path), "output": str(out_path)}
+    if instead:
+        record["without_app"] = instead
     if isinstance(payload, dict) and payload.get("outputs"):
         record["results"] = payload["outputs"]
     if isinstance(payload, dict) and payload.get("handed_off"):

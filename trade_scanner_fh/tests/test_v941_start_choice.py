@@ -1,6 +1,7 @@
-"""9.4.1: a scheduled refresh asks at the start, when the app is closed:
-"Run in the background" or "Open the app" (owner, 2026-12-12), counting down
-and then running in the background. Refresh jobs get a 72-hour Task
+"""9.4.1: a scheduled refresh asks at the start, when the app is closed
+(owner, 2026-12-12), counting down and then going ahead. 10.0.0: "Run it
+minimized" or "Open the app"; the app runs it either way
+(test_v100_scheduled_app.py). Refresh jobs get a 72-hour Task
 Scheduler limit (a first daily refresh with both weekly sweeps due can run
 ~21-25 hours)."""
 from __future__ import annotations
@@ -34,21 +35,7 @@ def test_only_a_refresh_with_the_app_closed_asks(store, monkeypatch):
     assert len(asked) == 1
 
 
-def test_open_the_app_starts_it_instead_of_the_refresh(store, monkeypatch):
-    jobs.save_jobs([REFRESH])
-    monkeypatch.setattr(jobs, "_ASK", lambda job, s: "app")
-    launched, ran, toasts = [], [], []
-    monkeypatch.setattr(jobs, "_LAUNCH", lambda: launched.append(1) or "breakaway")
-    monkeypatch.setattr(cli, "main", lambda argv: ran.append(argv) or 0)
-    monkeypatch.setattr(notify, "toast", lambda *a, **k: toasts.append(a) or True)
-    assert jobs.run_job("Daily refresh") == 0
-    assert launched == [1] and ran == [] and toasts == []
-    rec = jobs.last_run("Daily refresh")
-    assert rec["opened_app"] is True and rec["ok"] is True and "open the app" in rec["summary"]
-    assert rec["launched_by"] == "breakaway"
-
-
-def test_background_runs_the_refresh_as_before(store, monkeypatch):
+def test_without_the_app_the_job_runs_it_itself(store, monkeypatch):
     jobs.save_jobs([REFRESH])
     ran = []
     monkeypatch.setattr(cli, "main", lambda argv: ran.append(argv) or print(json.dumps(
@@ -57,21 +44,6 @@ def test_background_runs_the_refresh_as_before(store, monkeypatch):
     monkeypatch.setattr(notify, "toast", lambda *a, **k: True)
     assert jobs.run_job("Daily refresh") == 0
     assert ran == [["refresh", "daily"]]
-    assert not jobs.last_run("Daily refresh").get("opened_app")
-
-
-def test_a_failed_app_start_warns(store, monkeypatch):
-    jobs.save_jobs([REFRESH])
-    monkeypatch.setattr(jobs, "_ASK", lambda job, s: "app")
-
-    def boom():
-        raise OSError("not found")
-    monkeypatch.setattr(jobs, "_LAUNCH", boom)
-    toasts = []
-    monkeypatch.setattr(notify, "toast", lambda text, **k: toasts.append((text, k)) or True)
-    assert jobs.run_job("Daily refresh") == 1
-    assert toasts and toasts[0][1].get("warning") is True
-    assert jobs.last_run("Daily refresh")["ok"] is False
 
 
 def test_launch_breaks_away_then_falls_back(store, monkeypatch):
@@ -85,8 +57,8 @@ def test_launch_breaks_away_then_falls_back(store, monkeypatch):
     fail = [False]
     monkeypatch.setattr(jobs, "_LAUNCH", None)
     monkeypatch.setattr(jobs.subprocess, "Popen", P)
-    assert jobs.launch_app() == "breakaway"
-    assert calls[-1][0][-2:] == ["-m", "trade_scanner_fh"]
+    assert jobs.launch_app(show=True) == "breakaway"
+    assert calls[-1][0][-4:] == ["-m", "trade_scanner_fh", "--scheduled", "--show"]
     fail[0] = True                     # what a real task does (measured 2026-12-12)
     assert jobs.launch_app() == "detached"
     assert not calls[-1][1] & jobs.CREATE_BREAKAWAY_FROM_JOB
@@ -94,7 +66,8 @@ def test_launch_breaks_away_then_falls_back(store, monkeypatch):
     monkeypatch.setattr(jobs.sys, "frozen", True, raising=False)
     calls.clear()
     assert jobs.launch_app() == "detached"
-    assert calls[-1][0] == [str(jobs.Path(jobs.sys.executable).resolve().with_name(jobs.APP_EXE))]
+    assert calls[-1][0] == [str(jobs.Path(jobs.sys.executable).resolve().with_name(jobs.APP_EXE)),
+                            "--scheduled"]
 
 
 def test_refresh_jobs_get_72_hours():
@@ -115,7 +88,7 @@ def test_no_prompt_is_kept_in_the_job(store, monkeypatch):
     assert jobs.find(jobs.load_jobs(), "Daily refresh").argv == ["refresh", "daily", "--no-prompt"]
 
 
-def test_the_window_counts_down_to_the_background(_qapp):
+def test_the_window_counts_down_and_goes_ahead(_qapp):
     from trade_scanner_fh.gui import start_prompt as sp
     box, bg, app, tick = sp.build("Daily refresh", 3)
     assert "in 3 s" in box.informativeText() and "Daily refresh" in box.text()

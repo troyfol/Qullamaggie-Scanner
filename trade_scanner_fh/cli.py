@@ -8,7 +8,8 @@
     Trade_Scanner_CLI schedule add|list|remove|enable|disable|run|runs|progress|sync ...  (9.1.0)
     Trade_Scanner_CLI refresh daily|universe|ohlcv|...|stop|status [options]  (9.4.0)
 
-9.4.0: `refresh` runs the app's data refreshes without its window (refresh.py)
+9.4.0: `refresh` runs the app's data refreshes without its window (refresh.py;
+a SCHEDULED one runs in the app, opened minimized for it: 10.0.0, jobs.py)
 - `refresh daily` is what the app does when you open it. It writes the data
 folder, holds the app's one-copy guard while it runs, and hands itself to the
 app when the app is open (`--no-handoff` refuses instead, exit 3).
@@ -341,10 +342,10 @@ def cmd_schedule(args) -> int:
             for w in warnings:
                 _err(f"  note: {w}")
             if job.argv[:2] == ["refresh", "daily"]:
-                _err("  The first run after a market close updates every ticker's prices "
-                     "(about 2 hours) and the app can't be opened meanwhile - its "
-                     "'already running' message offers to stop the refresh. If the app is "
-                     "open at that time, the app runs the refresh itself.")
+                _err(f"  It starts within {jobs.REFRESH_START_SPREAD_MIN} minutes of that time "
+                     f"and runs in the app, which it opens minimized (or finds open) and "
+                     f"leaves open. The first run after a market close updates every "
+                     f"ticker's prices: about 2 hours. The app can be used meanwhile.")
             _emit({"ok": True, "exit_code": 0, "job": job.to_dict(),
                    "task": jobs.task_path(job.name), "warnings": warnings})
         elif act == "list":
@@ -621,10 +622,11 @@ def build_parser() -> argparse.ArgumentParser:
     rf.add_argument("--no-sweeps", action="store_true",
                     help="daily: leave out the weekly finviz attribute / revisions sweeps")
     rf.add_argument("--no-handoff", action="store_true",
-                    help="refuse (exit 3) instead of handing the refresh to an open app")
+                    help="refuse (exit 3) instead of handing the refresh to an open app; "
+                         "a scheduled refresh runs without the app")
     rf.add_argument("--no-prompt", action="store_true",
-                    help="scheduled runs: don't ask at the start whether to open the app "
-                         "instead (9.4.1; a typed command never asks)")
+                    help="scheduled runs: don't ask at the start, run it minimized at once "
+                         "(9.4.1; a typed command never asks)")
     rf.add_argument("--quiet", action="store_true", help="no progress lines")
     _toast_args(rf)
     rf.set_defaults(func=cmd_refresh)
@@ -670,7 +672,7 @@ def build_parser() -> argparse.ArgumentParser:
     dr.add_argument("--allow-bulk", action="store_true",
                     help="run a bulk-sized earnings smart refresh instead of skipping it")
     dr.add_argument("--no-prompt", action="store_true",
-                    help="don't ask at the start whether to open the app instead")
+                    help="don't ask at the start, run it minimized at once")
     dr.add_argument("--disabled", action="store_true", help="add it switched off")
     dr.add_argument("--replace", action="store_true",
                     help="change the existing job of this name")

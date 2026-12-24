@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import pytest
 
@@ -271,41 +271,6 @@ def test_a_refresh_handed_to_the_app_is_not_over_yet(ts):
     assert ts.started == [] and jobs.last_run("Morning scan") is None
 
 
-def test_open_the_app_leaves_the_chain_to_it(ts, monkeypatch):
-    monkeypatch.setattr(jobs, "_ASK", lambda job, s: "app")
-    monkeypatch.setattr(jobs, "_LAUNCH", lambda: "detached")
-    _chain("Morning scan")
-    jobs.run_job("Daily refresh")
-    assert ts.started == [] and jobs.owed() == "Daily refresh"
-    # A day later it means nothing any more.
-    assert jobs.owed(now=datetime.now() + timedelta(hours=jobs.CHAIN_KEEP_HOURS + 1)) is None
-    assert jobs.owed() is None
-    # Nothing follows: nothing is left.
-    jobs.add_job("Morning scan", ["describe"], at="08:00", days="daily", replace="Morning scan")
-    jobs.run_job("Daily refresh")
-    assert jobs.owed() is None
-
-
-def test_the_app_that_does_not_start_ends_the_chain(ts, monkeypatch):
-    monkeypatch.setattr(jobs, "_ASK", lambda job, s: "app")
-
-    def boom():
-        raise OSError("no exe")
-    monkeypatch.setattr(jobs, "_LAUNCH", boom)
-    _chain("Morning scan")
-    assert jobs.run_job("Daily refresh") == 1
-    assert jobs.owed() is None and jobs.last_run("Morning scan")["skipped"]
-    assert "Not run after it: Morning scan." in ts.toasts[-1][0]
-
-
-def test_a_later_run_settles_what_was_owed(ts):
-    _chain("Morning scan")
-    jobs.owe("Daily refresh")
-    ts.payload = _report()
-    jobs.run_job("Daily refresh")
-    assert ts.started == ["Morning scan"] and jobs.owed() is None      # once, not twice
-
-
 class Win:
     def __init__(self):
         self.lines = []
@@ -341,58 +306,6 @@ def app_side(ts, _qapp):
     from trade_scanner_fh.gui.app_refresh import AppRefresh
     win = Win()
     return AppRefresh(win), win
-
-
-def _current(monkeypatch, yes=True):
-    monkeypatch.setattr(RS, "ohlcv_due", lambda last, close=None: (not yes, last, close))
-
-
-def test_the_app_starts_what_it_owes_once_its_update_is_over(ts, app_side, _qapp, monkeypatch):
-    ar, win = app_side
-    _chain("Morning scan")
-    jobs.owe("Daily refresh")
-    _current(monkeypatch)
-    win._update_worker = Worker()
-    for _ in range(4):
-        ar.poll()                                          # the price update runs
-    win._update_worker.on = False
-    ar.poll()                                              # idle once: perhaps between two steps
-    win._zacks_worker = Worker()
-    ar.poll()                                              # ... and it was
-    win._zacks_worker.on = False
-    ar.poll()
-    assert ts.started == [] and jobs.owed()
-    ar.poll()
-    _until(_qapp, lambda: ts.started)
-    assert ts.started == ["Morning scan"] and jobs.owed() is None
-    for _ in range(3):
-        ar.poll()
-    time.sleep(0.05)
-    assert ts.started == ["Morning scan"] and ts.toasts == []
-
-
-def test_a_question_on_the_screen_is_not_idle(ts, app_side, _qapp, monkeypatch):
-    from PyQt6.QtWidgets import QApplication
-    ar, _win = app_side
-    _chain("Morning scan")
-    jobs.owe("Daily refresh")
-    _current(monkeypatch)
-    monkeypatch.setattr(QApplication, "activeModalWidget", staticmethod(lambda: object()))
-    for _ in range(5):
-        ar.poll()
-    assert ts.started == [] and jobs.owed() == "Daily refresh"
-
-
-def test_prices_the_app_did_not_update_end_the_chain(ts, app_side, _qapp, monkeypatch):
-    ar, _win = app_side
-    _chain("Morning scan")
-    jobs.owe("Daily refresh")
-    _current(monkeypatch, yes=False)
-    ar.poll()
-    ar.poll()
-    _until(_qapp, lambda: ts.toasts)
-    assert ts.started == [] and jobs.last_run("Morning scan")["skipped"]
-    assert "Not run after it: Morning scan." in ts.toasts[-1][0] and ts.toasts[-1][1]
 
 
 @pytest.mark.parametrize("report,started", [

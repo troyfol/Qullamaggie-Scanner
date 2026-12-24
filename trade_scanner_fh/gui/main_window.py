@@ -27,7 +27,7 @@ from typing import Mapping, Optional
 import pandas as pd
 import pyarrow.parquet as pq_reader
 
-from PyQt6.QtCore import QDate, QEvent, Qt, pyqtSlot
+from PyQt6.QtCore import QDate, QEvent, Qt, QTimer, pyqtSlot
 from PyQt6.QtGui import QAction, QFont
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDateEdit, QDialog,
@@ -45,7 +45,7 @@ from .. import refresh_state
 from .. import revisions_sweep as rsw
 from ..ohlcv_update import empty_bars_waiting
 from ..data_engine import (
-    cached_symbols, check_schema_version, describe_suspect_session,
+    SCHEMA_OK, cached_symbols, check_schema_version, describe_suspect_session,
     load_ohlcv, load_suspect_sessions, rebuild_ticker, reference_sessions,
     save_suspect_sessions, trading_days_back,
 )
@@ -174,8 +174,11 @@ from ..panel_state import PRESET_SCHEMA_VERSION  # noqa: E402
 # ============================================================================
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, *, scheduled: bool = False):
         super().__init__()
+        # 10.0.0: opened by a scheduled refresh, which runs in it (_startup).
+        self._scheduled = bool(scheduled)
+        self._session_ending = False       # Windows is logging off: ask nothing
         self.setWindowTitle(f"Trading Scanner v{__version__}")
         # v8.0.1: was 1280 x 800, which alone could not fit the user's
         # 1,080-wide portrait monitor. The layout raises the real minimum to
@@ -342,6 +345,12 @@ class MainWindow(QMainWindow):
         # run here, on a thread. The hand-off poll starts in _startup.
         from .app_refresh import AppRefresh
         self._app_refresh = AppRefresh(self)
+        # 10.0.0: starting the app again brings this copy forward (it may have
+        # been opened minimized in the night).
+        self._show_timer = QTimer(self)
+        self._show_timer.setInterval(500)
+        self._show_timer.timeout.connect(self._show_if_asked)
+        self._show_timer.start()
 
         self._startup()
 
@@ -2022,6 +2031,9 @@ class MainWindow(QMainWindow):
         # This is the only automatic trigger the sweep has. It never starts a
         # run by itself: ~10.8 hours of requests beginning unannounced would
         # be hostile, so the user answers a dialog.
+        if self.__dict__.get("_scheduled"):
+            self._startup_for_a_scheduled_refresh()
+            return
         try:
             from PyQt6.QtCore import QTimer
             QTimer.singleShot(10_000, self._maybe_prompt_finviz_sweep)
@@ -2061,6 +2073,44 @@ class MainWindow(QMainWindow):
                 UniverseRefreshWorker(),
                 finished=lambda _: self._load_universe_and_update(),
             )
+
+    def _startup_for_a_scheduled_refresh(self) -> None:
+        """10.0.0: a scheduled refresh opened the app, minimized, to run in it.
+        The refresh does everything the launch would (and more), so the app
+        starts nothing of its own and asks nothing: a question nobody answers
+        at 2 in the morning would only be in the way."""
+        self.log_panel.write_line("Opened for a scheduled data refresh; it starts in a moment.")
+        try:
+            self._load_symbols()
+            self.status.showMessage(
+                f"{len(self._symbols)} tickers with OHLCV data - a scheduled refresh is starting")
+        except Exception as exc:                          # noqa: BLE001
+            log.warning("ticker list not read before the scheduled refresh: %s", exc)
+        self._app_refresh.start_polling(at_once=True)
+        QTimer.singleShot(30_000, self._maybe_resync_jobs)
+
+    def _show_if_asked(self) -> None:
+        from .. import app_show
+        if app_show.take():
+            self._bring_forward()
+
+    def _bring_forward(self) -> None:
+        self.setWindowState((self.windowState() & ~Qt.WindowState.WindowMinimized)
+                            | Qt.WindowState.WindowActive)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _load_symbols(self) -> list:
+        """The universe and the tickers that have prices, from the files.
+        Returns every ticker of the universe."""
+        universe = load_universe()
+        self._universe_df = universe
+        all_syms = [s for s in universe["symbol"].tolist()
+                    if isinstance(s, str) and s.strip()]
+        _cached = cached_symbols()
+        self._symbols = [s for s in all_syms if s in _cached]
+        return all_syms
 
     def _on_universe_downloaded(self, df):
         """Called when first-run universe download completes."""
@@ -2284,12 +2334,7 @@ class MainWindow(QMainWindow):
         and an out-of-date set here would drop them at the next save."""
         self._latest_data_date_cache = None
         try:
-            universe = load_universe()
-            self._universe_df = universe
-            all_syms = [s for s in universe["symbol"].tolist()
-                        if isinstance(s, str) and s.strip()]
-            _cached = cached_symbols()
-            self._symbols = [s for s in all_syms if s in _cached]
+            self._load_symbols()
         except FileNotFoundError as exc:
             log.debug("universe reload after the data refresh skipped: %s", exc)
         for loader in ("_load_blacklist", "_load_zacks_blacklist", "_load_finnhub_blacklist",
@@ -8407,6 +8452,8 @@ class MainWindow(QMainWindow):
     def _maybe_resync_jobs(self):
         """9.1.0: when this install has background jobs and its folder was
         moved since they were registered, point their tasks at this exe.
+        10.0.0: also when an earlier version registered them, so that they get
+        what this one puts in a task (a refresh's spread of start times).
 
         Nothing happens without a job list (no Task Scheduler call at all).
         The check runs on a thread: schtasks takes about a second. A task the
@@ -8422,10 +8469,15 @@ class MainWindow(QMainWindow):
 
         def work():
             try:
-                if jobs.app_moved():
+                why = jobs.needs_sync()
+                if why == "moved":
                     res = jobs.sync()
                     log.info("Background jobs: the app folder moved - re-registered "
                              "%d job(s) with Task Scheduler.", len(res["registered"]))
+                elif why == "old":
+                    res = jobs.sync_registered()
+                    log.info("Background jobs: %d job(s) registered again with Task "
+                             "Scheduler for this version.", len(res["registered"]))
             except Exception as exc:                 # noqa: BLE001
                 log.warning("Background jobs: could not check Task Scheduler: %s", exc)
 
@@ -9188,6 +9240,25 @@ class MainWindow(QMainWindow):
 
     # ── Cleanup ────────────────────────────────────────────────────────
 
+    def _close_during_refresh(self) -> bool:
+        """Whether to close although a data refresh is running in the app."""
+        from .. import refresh_state
+        st = refresh_state.read_status() or {}
+        box = QMessageBox(QMessageBox.Icon.Question, "Trade Scanner FH",
+                          "A data refresh is still running in the app:\n\n"
+                          f"{refresh_state.describe(st) or 'Data refresh'}\n\n"
+                          "Closing the app stops it. What it has done so far is saved, "
+                          "and the next refresh does the rest.", parent=self)
+        keep = box.addButton("Keep it running, minimized", QMessageBox.ButtonRole.RejectRole)
+        stop = box.addButton("Stop it and close", QMessageBox.ButtonRole.DestructiveRole)
+        box.setDefaultButton(keep)
+        box.setEscapeButton(keep)
+        box.exec()
+        if box.clickedButton() is stop:
+            return True
+        self.showMinimized()
+        return False
+
     def closeEvent(self, event):
         """Stop all background workers on exit (Phase 4 R3 + R4 + O15).
 
@@ -9195,6 +9266,14 @@ class MainWindow(QMainWindow):
         docs flag as unsafe. If a worker doesn't honor stop within the
         timeout we log and proceed; Python process exit will reap any
         still-running daemon threads."""
+        # 10.0.0: a scheduled refresh runs in here for hours, perhaps started
+        # minimized; closing the app ends it, so that is asked first.
+        ar = self.__dict__.get("_app_refresh")
+        if ar is not None and ar.running():
+            if not self.__dict__.get("_session_ending") and not self._close_during_refresh():
+                event.ignore()
+                return
+            ar.closing()
         workers = [
             self._worker,
             self._update_worker,
@@ -9434,7 +9513,7 @@ def _prompt_schema_mismatch(status, stamped, expected, parent=None) -> bool:
     understand its columns, and writing to it is how the newer data gets lost.
     So the newer case defaults to Exit and has to be overridden explicitly.
     """
-    from ..data_engine import SCHEMA_NEWER, SCHEMA_OK, stamp_schema_version
+    from ..data_engine import SCHEMA_NEWER, stamp_schema_version
 
     if status == SCHEMA_OK:
         return True
@@ -9550,7 +9629,16 @@ def _wait_out_data_refresh() -> bool:
     return False
 
 
+def _start_options(argv) -> tuple:
+    """`(scheduled, minimized)` from the command line (10.0.0): what a scheduled
+    refresh starts the app with (`jobs.launch_app`)."""
+    from .. import jobs
+    scheduled = jobs.SCHEDULED_SWITCH in argv
+    return scheduled, scheduled and jobs.SHOW_SWITCH not in argv
+
+
 def main():
+    scheduled, minimized = _start_options(sys.argv[1:])
     # Suppress DPI awareness warning on Windows multi-monitor setups
     import os
     os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
@@ -9562,9 +9650,16 @@ def main():
     # (README open issue 1); see single_instance.py.
     from .. import single_instance
     if not single_instance.acquire(config.DATA_DIR):
+        if scheduled:
+            return              # whoever holds the store takes the refresh, or its job does
         _app = QApplication.instance() or QApplication(sys.argv)
         # 9.4.0: a data refresh holding the store says what it is doing and
         # can be stopped from here; anything else gets the old message.
+        # 10.0.0: an app that is open - minimized, perhaps, since the last
+        # scheduled refresh - comes forward instead.
+        from .. import app_show
+        if app_show.ask(tick=QApplication.processEvents):
+            return
         if not _wait_out_data_refresh():
             return
 
@@ -9601,6 +9696,14 @@ def main():
 
     startup_passes.post_schema_passes(_startup_log)
 
+    if scheduled and _schema_status != SCHEMA_OK:
+        # The question below needs someone to answer it. The refresh refuses
+        # such a store by itself and says so (`refresh._schema`).
+        _startup_log.warning("not opened for the scheduled refresh: the price store is "
+                             "schema v%s, this build expects v%s", _schema_stamped,
+                             _schema_expected)
+        return
+
     app = QApplication(sys.argv)
     # After QApplication: the spin-box arrow assets are painted with
     # QPixmap, which needs a live application object.
@@ -9616,11 +9719,16 @@ def main():
     # cookie string. Both are silent if already set. Order: Finnhub first
     # (faster to enter — single line) so the user gets through it
     # quickly, Zacks second (multi-line paste).
-    prompt_finnhub_key_if_missing()
-    prompt_zacks_cookies_if_missing()
+    if not scheduled:
+        prompt_finnhub_key_if_missing()
+        prompt_zacks_cookies_if_missing()
 
-    window = MainWindow()
-    window.show()
+    window = MainWindow(scheduled=scheduled)
+    app.commitDataRequest.connect(lambda _m: setattr(window, "_session_ending", True))
+    # A minimized window gets its place first and is shown below: placing it
+    # afterwards could bring it up.
+    if not minimized:
+        window.show()
 
     # Restore the saved window geometry (size + position) from the previous
     # session if present; otherwise center a default 1500x900 on the primary
@@ -9646,6 +9754,8 @@ def main():
         window._fit_to_screen()
     except Exception as exc:
         log.debug("launch fit-to-screen skipped: %s", exc)
+    if minimized:
+        window.showMinimized()
     try:
         window._apply_filter_pane_width()          # v9.0.0 (Phase 10)
     except Exception as exc:                           # noqa: BLE001

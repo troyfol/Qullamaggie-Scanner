@@ -160,9 +160,12 @@ def _isolate_main_window(monkeypatch, tmp_path_factory):
     # "Open the app" never starts the real app.
     monkeypatch.setattr(_jobs, "_ASK", lambda job, seconds: "background")
 
-    def _no_launch():
+    def _no_launch(show=False):
         raise AssertionError("a test reached the real app launch; install a fake _LAUNCH")
     monkeypatch.setattr(_jobs, "_LAUNCH", _no_launch)
+    # 10.0.0: a scheduled refresh runs in the app. The tests of the jobs' own
+    # process keep it there; test_v100_scheduled_app.py covers the hand-over.
+    monkeypatch.setattr(_jobs, "runs_in_app", lambda job: False)
     # 9.5.0: a job that lasts brings up the progress window (its own process):
     # never for real in a test. And the jobs' progress files follow a test's
     # DATA_DIR, or its own folder when it re-pointed none.

@@ -20,8 +20,10 @@ Four small files beside the stores in `scanner_data/`:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -45,6 +47,9 @@ LEGACY_KEYS = {
     FINVIZ_SWEEP: "last_finviz_sweep_iso",
     REVISIONS_SWEEP: "last_revisions_sweep_iso",
 }
+
+
+log = logging.getLogger("scanner.jobs")
 
 
 def _config():
@@ -279,15 +284,73 @@ def requests_dir() -> Path:
     return data_dir() / REQUESTS_DIR
 
 
-def write_request(argv: list, *, job: Optional[str] = None) -> Path:
-    """Leave a refresh command for the open app. Returns the request file."""
+def write_request(argv: list, *, job: Optional[str] = None, watch: bool = False) -> Path:
+    """Leave a refresh command for the open app. Returns the request file.
+    `watch` (10.0.0): whoever leaves it stays and reads the receipt."""
     d = requests_dir()
     d.mkdir(parents=True, exist_ok=True)
+    _sweep_receipts(d)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     path = d / f"{stamp}-{secrets.token_hex(3)}.json"
-    _write_json(path, {"argv": [str(a) for a in argv], "job": job,
-                       "created": datetime.now().isoformat(timespec="seconds")})
+    data = {"argv": [str(a) for a in argv], "job": job,
+            "created": datetime.now().isoformat(timespec="seconds")}
+    if watch:
+        data["watch"] = True
+    _write_json(path, data)
     return path
+
+
+# 10.0.0: a scheduled refresh runs in the app while the job's own process
+# watches (`jobs.hand_to_app`), so that a night isn't lost when the app dies.
+# The app says how it is going in a receipt beside the request: RUNNING when it
+# has begun, then one of the others. A receipt that still says RUNNING when no
+# process holds the store means the app is gone.
+RUNNING, DONE, CLOSED, DECLINED = "running", "done", "closed", "declined"
+
+
+RECEIPT_KEEP_DAYS = 3
+
+
+def _sweep_receipts(folder: Path) -> None:
+    """Receipts whose reader died (a restart in the night) don't pile up."""
+    limit = time.time() - RECEIPT_KEEP_DAYS * 86400
+    for p in folder.glob("*.receipt"):
+        try:
+            if p.stat().st_mtime < limit:
+                p.unlink()
+        except OSError:
+            pass
+
+
+def receipt_path(request: Path) -> Path:
+    return Path(request).with_suffix(".receipt")
+
+
+def write_receipt(request_name: str, state: str, **fields) -> None:
+    """The app's word on the request file `request_name`. Never raises."""
+    try:
+        _write_json(receipt_path(requests_dir() / request_name), {
+            "state": state, "at": datetime.now().isoformat(timespec="seconds"), **fields})
+    except OSError as exc:
+        log.warning("receipt for %s not written: %s", request_name, exc)
+
+
+def read_receipt(request: Path) -> dict:
+    return _read_json(receipt_path(request))
+
+
+def withdraw_request(request: Path) -> bool:
+    """Take a request back. False when the app has already taken it."""
+    gone = Path(request).with_suffix(".withdrawn")
+    try:
+        os.replace(request, gone)
+    except OSError:
+        return False
+    try:
+        gone.unlink()
+    except OSError:
+        pass
+    return True
 
 
 def pending_requests() -> list:

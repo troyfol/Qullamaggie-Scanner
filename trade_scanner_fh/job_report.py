@@ -138,7 +138,7 @@ def state(entry: dict) -> str:
         return HANDED
     if rec.get("opened_app"):
         return OPENED if rec.get("ok") else FAILED
-    if out.get("stopped") or out.get("error") == "stopped":
+    if rec.get("stopped") or out.get("stopped") or out.get("error") == "stopped":
         return STOPPED
     code = rec.get("exit_code")
     if code not in (0, None) or (code is None and rec.get("ok") is False):
@@ -232,7 +232,7 @@ def details(entry: dict) -> list:
     if st == HANDED:
         return ["Handed to the open app, which ran it; its own entry follows."]
     if rec.get("ran_in") == "app":
-        lines.append("Run by the open app.")
+        lines.append("Run in the app.")
     for step in out.get("steps") or []:
         if isinstance(step, dict):
             lines += _step_lines(step)
