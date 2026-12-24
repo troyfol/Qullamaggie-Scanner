@@ -32,10 +32,22 @@ _ANSWERED = frozenset({"HTTPError"})          # the server answered, with an err
 _listener: Optional[Callable[[str], None]] = None
 
 
-def listen(say: Optional[Callable[[str], None]]) -> None:
-    """Where `wait_online` reports when its caller gave it no `say`; None ends it."""
-    global _listener
-    _listener = say
+_waiting: Optional[Callable[[], None]] = None
+
+
+def listen(say: Optional[Callable[[str], None]],
+           waiting: Optional[Callable[[], None]] = None) -> None:
+    """Where `wait_online` reports when its caller gave it no `say`; None ends it.
+    `waiting`: called every so often during a wait on purpose, so that a refresh
+    can tell it from a source that hangs (`refresh.Run.beat`)."""
+    global _listener, _waiting
+    _listener, _waiting = say, waiting
+
+
+def still_waiting() -> None:
+    """A loop that waits on purpose says so."""
+    if _waiting is not None:
+        _waiting()
 
 
 def is_connection_error(exc: BaseException) -> bool:
@@ -80,6 +92,7 @@ def wait_online(*, pause: Callable[[float], bool],
     while time.monotonic() - started < limit:
         if pause(every):
             return False
+        still_waiting()
         if online():
             msg = (f"The internet connection is back after "
                    f"{(time.monotonic() - started) / 60.0:.0f} min: going on.")

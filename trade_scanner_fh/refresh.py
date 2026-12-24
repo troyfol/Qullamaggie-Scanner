@@ -48,12 +48,14 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import app_prefs, config, job_progress, net, refresh_state
+from .awake import keep_awake
 
 log = logging.getLogger("scanner.refresh")
 
 EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_STORE = 0, 1, 3, 4
 STATUS_EVERY_SEC = 2.0
 STOP_POLL_SEC = 2.0
+STEP_LOOK_SEC = 5.0              # how often a running step is looked at
 ZACKS_DELAY_SEC = 1.5            # the app's ZacksFillWorker defaults
 ZACKS_CONSEC_ERROR_LIMIT = 5
 BACKOFF_THRESHOLD, BACKOFF_WAIT, MAX_RETRIES = 10, 30, 3   # the app's session defaults
@@ -214,9 +216,19 @@ class Run:
         self.zacks_stopped_at: Optional[float] = None
         self.zacks_warnings: list = []
         self.zacks_step: Optional[Step] = None
+        # 10.0.0: when the step last gave a sign of life, and the threads of
+        # steps that were given up (`_watched`).
+        self.beat_at = time.monotonic()
+        self._given_up: set = set()
 
     # -- reporting --
+    def beat(self) -> None:
+        """A sign of life: a line, a count, a log entry, a wait on purpose."""
+        if threading.get_ident() not in self._given_up:
+            self.beat_at = time.monotonic()
+
     def say(self, msg: str) -> None:
+        self.beat()
         self.lines.append(msg)
         log.info("%s", msg)
         if self.tracker:
@@ -249,6 +261,9 @@ class Run:
             log.debug("refresh status not written: %s", exc)
 
     def progress(self, done, total, *, detail: Optional[str] = None) -> None:
+        self.beat()
+        if threading.get_ident() in self._given_up:
+            return
         step = self._step.title if self._step else None
         self.status(step=step, done=int(done), total=int(total))
         if self.tracker:
@@ -288,6 +303,8 @@ class Run:
         self.stop_flag[0] = True
 
     def stopped(self) -> bool:
+        if threading.get_ident() in self._given_up:
+            return True
         if not self.stop_event.is_set() and self.stop_asked():
             self.request_stop()
         return self.stop_event.is_set()
@@ -396,11 +413,15 @@ class Run:
         self.status(force=True, step=title, done=None, total=None)
         t0 = time.monotonic()
         try:
-            out = fn(self, st, *args, **kwargs)
+            out = self._watched(fn, st, *args, **kwargs)
             if st.status == "pending":
                 st.status = "stopped" if self.stopped() else "ok"
         except RefreshError:
             raise
+        except StepHung as exc:
+            st.status, st.summary = "failed", str(exc)
+            self.warn(f"{title}: {exc}")
+            out = None
         except Exception as exc:                          # noqa: BLE001
             st.status, st.summary = "failed", f"{type(exc).__name__}: {exc}"
             self.say(f"{title} FAILED: {exc}")
@@ -413,6 +434,61 @@ class Run:
             self.tracker.end(title, st.status, st.summary)
         self._step = None
         return out
+
+    def _watched(self, fn, st: Step, *args, **kwargs):
+        """Run a step on a thread of its own and keep an eye on it. One that
+        gives no sign of life for STEP_SILENT_LIMIT_MIN is told to stop and left
+        behind, so a source that hangs doesn't cost the rest of the night
+        (10.0.0, BUG-9.7.2-14)."""
+        got: dict = {}
+
+        def work():
+            try:
+                got["out"] = fn(self, st, *args, **kwargs)
+            except BaseException as exc:                  # noqa: BLE001 - raised below
+                got["exc"] = exc
+        t = threading.Thread(target=work, name=f"refresh-{st.name}", daemon=True)
+        limit = float(config.STEP_SILENT_LIMIT_MIN) * 60.0
+        self.beat()
+        looked = time.monotonic()
+        t.start()
+        while True:
+            t.join(STEP_LOOK_SEC)
+            if not t.is_alive():
+                break
+            now = time.monotonic()
+            if now - looked > 10 * STEP_LOOK_SEC:
+                self.beat()                   # the PC was asleep, not the step
+            looked = now
+            if limit > 0 and now - self.beat_at > limit:
+                self._give_up(t)
+                raise StepHung(f"no sign of life for {limit / 60:.0f} minutes - going on "
+                               f"without it; it runs again next time")
+        if "exc" in got:
+            raise got["exc"]
+        return got.get("out")
+
+    def _give_up(self, thread: threading.Thread) -> None:
+        """Tell the step's thread to stop, should it ever wake up, without
+        stopping the refresh: what comes next gets a new stop signal."""
+        self._given_up.add(thread.ident)
+        self.request_stop()
+        self.stop_event, self.stop_flag = threading.Event(), [False]
+
+
+class StepHung(RuntimeError):
+    """A step gave no sign of life for too long."""
+
+
+class _Pulse(logging.Handler):
+    """Every line in the log is a sign of life of the step that wrote it."""
+
+    def __init__(self, run: Run):
+        super().__init__(logging.INFO)
+        self._refresh = run
+
+    def emit(self, record) -> None:
+        self._refresh.beat()
 
 
 # ── the steps ─────────────────────────────────────────────────────────────
@@ -721,8 +797,39 @@ def _yahoo(run: Run, st: Step):
         return
     filled, errors = yahoo_fill.targeted_fill_yahoo(cands, black, progress_cb=run.progress,
                                                     stop_flag=run.stop_flag)
+    if not filled and errors >= config.NONE_ANSWERED_WARN_MIN and not run.stopped():
+        st.status = "warning"
+        run.warn(f"Yahoo gave no report date for any of {errors:,} ticker(s)")
     st.counts = {"due": len(cands), "updated": filled, "no_data": errors}
     st.summary = f"{len(cands)} due, {filled} updated, {errors} without data"
+
+
+def _warn_unanswered(run: Run, name: str, failed: dict, filled: int, errors: int,
+                     out: dict) -> None:
+    """Warn when a source answered for nothing, or for only some. 9.5.0: one
+    that answered nothing is not "ok"; a ticker it doesn't cover is an answer.
+    9.7.2: nor is one that answered for a handful - 16 of 94 on 2026-12-20, and
+    the step said "ok". 10.0.0: every source, not only Zacks."""
+    from .fill_framework import no_answer
+    if not filled:
+        why = _failure_kinds(failed, lambda k: k not in _NOT_COVERED)
+        if why:
+            kind = max(why, key=why.get)
+            run.warn(f"{name} answered for none of {errors:,} ticker(s) ({why[kind]:,} x "
+                     f"{kind.replace('_', ' ')})")
+            out["no_answer"] = True
+        return
+    # 9.7.2 (BUG-9.7.1-03): timeouts, server errors, rate limits and blocks - not a
+    # ticker the source doesn't cover, not a page it changed.
+    why = _failure_kinds(failed, no_answer)
+    short, asked = sum(why.values()), filled + errors
+    if (short >= config.NO_ANSWER_WARN_MIN
+            and short >= config.NO_ANSWER_WARN_SHARE * asked):
+        kind = max(why, key=why.get)
+        run.warn(f"{name} answered for only {filled:,} of {asked:,} ticker(s) "
+                 f"({why[kind]:,} x {kind.replace('_', ' ')}); the others are "
+                 f"asked again next time")
+        out["no_answer"] = True
 
 
 def _source_fill(run: Run, key: str, symbols: list, skip: set, *, mode: str,
@@ -740,10 +847,8 @@ def _source_fill(run: Run, key: str, symbols: list, skip: set, *, mode: str,
         _report_failures(run, key, out, failed)
 
 
-# 9.7.2 (BUG-9.7.1-03): Zacks failure kinds that mean "no answer" - not a
-# ticker Zacks doesn't cover, not a page it changed: timeouts, server errors,
-# rate limits and blocks the new cookies didn't lift.
-_ZACKS_NO_ANSWER = frozenset({"network", "http_5xx", "http_429", "blocked"})
+# The failures that are an answer: the source has nothing for the ticker.
+_NOT_COVERED = frozenset({"not_found", "empty"})
 
 
 def _failure_kinds(failed: dict, keep) -> dict:
@@ -802,7 +907,7 @@ def _run_source(run: Run, key: str, symbols: list, skip: set, mode: str, out: di
                 failed: dict, failed_cb, doubts: tuple = ()) -> dict:
     if key == "zacks":
         from .earnings_history import bulk_fill_zacks, targeted_fill_zacks
-        from .zacks_scraper import FAIL_BLOCKED, FAIL_NOT_FOUND, has_zacks_cookies
+        from .zacks_scraper import FAIL_BLOCKED, has_zacks_cookies
         if not has_zacks_cookies():
             run.warn("no Zacks cookies set - Zacks skipped (set them in the app: "
                      "Data > Set Zacks Cookies)")
@@ -862,26 +967,7 @@ def _run_source(run: Run, key: str, symbols: list, skip: set, mode: str, out: di
             out["silent"] = True
             out["not_asked"] = on_silent.left
         elif errors and not (on_block.stopped or run.stopped()):
-            # 9.5.0: a source that answered nothing is not "ok". A ticker it
-            # doesn't cover is an answer. 9.7.2: nor is one that answered for a
-            # handful - 16 of 94 on 2026-12-20, and the step said "ok".
-            if not filled:
-                why = _failure_kinds(failed, lambda k: k != FAIL_NOT_FOUND)
-                if why:
-                    kind = max(why, key=why.get)
-                    run.warn(f"Zacks answered for none of {errors:,} ticker(s) ({why[kind]:,} x "
-                             f"{kind.replace('_', ' ')})")
-                    out["no_answer"] = True
-            else:
-                why = _failure_kinds(failed, lambda k: k in _ZACKS_NO_ANSWER)
-                short, asked = sum(why.values()), filled + errors
-                if (short >= config.ZACKS_NO_ANSWER_WARN_MIN
-                        and short >= config.ZACKS_NO_ANSWER_WARN_SHARE * asked):
-                    kind = max(why, key=why.get)
-                    run.warn(f"Zacks answered for only {filled:,} of {asked:,} ticker(s) "
-                             f"({why[kind]:,} x {kind.replace('_', ' ')}); the others are "
-                             f"asked again next time")
-                    out["no_answer"] = True
+            _warn_unanswered(run, "Zacks", failed, filled, errors, out)
         out.update(filled=filled, errors=errors)
         return out
     import importlib
@@ -906,6 +992,8 @@ def _run_source(run: Run, key: str, symbols: list, skip: set, mode: str, out: di
         filled, errors = getattr(fill, f"bulk_fill_{key}")(symbols, skip, **kwargs)
     else:
         filled, errors = getattr(fill, f"gap_fill_{key}")(symbols, skip, **kwargs)
+    if errors and not (out.get("blocked") or run.stopped()):
+        _warn_unanswered(run, src.name, failed, filled, errors, out)      # 10.0.0
     out.update(filled=filled, errors=errors)
     return out
 
@@ -1109,6 +1197,9 @@ def _sector_map(run: Run, st: Step):
         gaps += [t for t in stale if t not in have]
         filled, errors = targeted_fill_sectors(gaps, black, progress_cb=run.progress,
                                                stop_flag=run.stop_flag)
+        if not filled and errors >= 5 * config.NONE_ANSWERED_WARN_MIN and not run.stopped():
+            st.status = "warning"
+            run.warn(f"no source gave a sector for any of {errors:,} ticker(s)")
     st.counts = {"filled": filled, "errors": errors}
     st.summary = f"{filled} filled, {errors} errors / no data"
 
@@ -1341,25 +1432,29 @@ def run(target: str, opts: Optional[Options] = None, *,
     refresh_state.clear_status()
     handler = _open_log()
     done = threading.Event()
-    net.listen(r.say)                     # a wait for the internet shows (10.0.0)
+    net.listen(r.say, r.beat)             # a wait for the internet shows (10.0.0)
+    pulse = _Pulse(r)
+    logging.getLogger("scanner").addHandler(pulse)
     watcher = threading.Thread(target=_watch_stop, args=(r, done), name="refresh-stop", daemon=True)
     watcher.start()
     code, refused = EXIT_OK, None
     r.status(force=True, step="starting")
     try:
-        if target == "daily":
-            _daily(r)
-        else:
-            r.step("schema", "Store check", _schema)
-            title, fn, kw = _SINGLE[target]
-            r.step(target, title, fn, **kw)
-            _retry_empty_prices(r)
+        with keep_awake():
+            if target == "daily":
+                _daily(r)
+            else:
+                r.step("schema", "Store check", _schema)
+                title, fn, kw = _SINGLE[target]
+                r.step(target, title, fn, **kw)
+                _retry_empty_prices(r)
     except RefreshError as exc:
         refused, code = str(exc), exc.code
         r.say(f"Refused: {exc}")
     finally:
         done.set()
         net.listen(None)
+        logging.getLogger("scanner").removeHandler(pulse)
         try:
             r.save_skips()
         except Exception:

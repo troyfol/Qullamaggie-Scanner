@@ -272,7 +272,7 @@ def test_a_reopened_run_looks_exactly_like_the_live_one(window, tmp_path_factory
     _finish(window, frames, order)
     live = _cells(window)
     AR._last_thread and AR._last_thread.join(30)
-    path = sorted(AR.app_runs_dir().glob("*.tsfh.parquet"))[-1]
+    path = max(AR.app_runs_dir().glob("*.tsfh.parquet"), key=lambda p: p.stat().st_mtime_ns)
     # Something else on screen first, then open the saved run.
     other, oorder, _ = _frames({"spec_version": 1, "base": {"preset": "custom only"}})
     _finish(window, other, oorder)
@@ -296,7 +296,7 @@ def test_load_its_settings_and_a_new_run_ends_the_view(window):
     frames, order, _o = _frames()
     _finish(window, frames, order)
     AR._last_thread and AR._last_thread.join(30)
-    path = sorted(AR.app_runs_dir().glob("*.tsfh.parquet"))[-1]
+    path = max(AR.app_runs_dir().glob("*.tsfh.parquet"), key=lambda p: p.stat().st_mtime_ns)
     from trade_scanner_fh.gui import run_spec_actions as RSA
     saved_spec = RSA.spec_from_window(window)
     _select(window, "custom only")

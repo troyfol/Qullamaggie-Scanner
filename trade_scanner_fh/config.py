@@ -915,6 +915,10 @@ FILL_NET_CHECK_AFTER = 3
 # How often a pause looks whether it was stopped, and the wait before the
 # tickers that failed once are asked again.
 STOP_CHECK_SEC = 0.5
+# 10.0.0 (BUG-9.7.2-14): a refresh step that gives no sign of life for this long
+# (no line in the log, no count, no wait on purpose) hangs: the refresh goes on
+# with the next one. The longest wait it plans is half an hour.
+STEP_SILENT_LIMIT_MIN = 60
 FILL_SECOND_TRY_PAUSE_SEC = 20.0
 # The price update tests this many well-known tickers first: when most of them
 # have no price for the newest session, a scheduled refresh does its other steps
@@ -1594,8 +1598,10 @@ ZACKS_SILENT_LIMIT = 5
 # ... and warns when at least this many tickers, and this share of those it
 # asked, got no answer (timeouts, server errors, rate limits, unrecovered blocks).
 # A normal night fails 6-8 of 60-70, mostly tickers Zacks doesn't cover.
-ZACKS_NO_ANSWER_WARN_MIN = 5
-ZACKS_NO_ANSWER_WARN_SHARE = 0.20
+NO_ANSWER_WARN_MIN = 5              # 10.0.0: every source, not only Zacks
+NO_ANSWER_WARN_SHARE = 0.20
+# ... and Yahoo's report dates when none of at least this many came.
+NONE_ANSWERED_WARN_MIN = 10
 # Saved Zacks cookies older than this are renewed BEFORE the first request: the
 # token lasts about 20 minutes, so every fill used to start with 5 blocked
 # requests, which bot protection reads as a bot.

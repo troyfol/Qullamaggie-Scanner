@@ -387,8 +387,18 @@ def targeted_fill_sectors(
     errors = 0
     total = len(tickers)
 
-    for i, sym in enumerate(tickers):
-        if stop_flag and stop_flag[0]:
+    from . import net
+    from .fill_framework import pause
+
+    def _stopped() -> bool:
+        return bool(stop_flag and stop_flag[0])
+    # 10.0.0: a lost internet connection is waited out, and its tickers asked again.
+    watch = net.LossWatch(pause=lambda s: pause(s, _stopped))
+    i = -1
+    while i + 1 < total:
+        i += 1
+        sym = tickers[i]
+        if _stopped():
             log.info("Targeted sector fill stopped at %d/%d", i, total)
             break
 
@@ -427,6 +437,16 @@ def targeted_fill_sectors(
 
         if progress_cb:
             progress_cb(i + 1, total)
+
+        state = watch.note(i, not sector)
+        if state == net.BACK:
+            errors -= i + 1 - watch.first
+            i = watch.first - 1
+            continue
+        if state == net.STOP:
+            errors += total - i - 1
+            log.warning("Targeted sector fill: ended at %d/%d", i + 1, total)
+            break
 
         # Periodic flush so progress survives a kill / scanner close mid-fill
         # Audit 2026-08-12 (INT-2): only drop the batch once it reached disk.

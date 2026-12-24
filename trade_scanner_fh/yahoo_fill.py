@@ -23,6 +23,8 @@ import pandas as pd
 from . import config
 from . import earnings_cache as ec
 from . import earnings_raw
+from . import net
+from .fill_framework import pause
 
 log = logging.getLogger("scanner.yahoo_fill")
 
@@ -122,8 +124,15 @@ def targeted_fill_yahoo(
             log.warning("Yahoo raw-layer write failed: %s", exc)
         raw_pending.clear()
 
-    for i, sym in enumerate(tickers):
-        if stop_flag and stop_flag[0]:
+    def _stopped() -> bool:
+        return bool(stop_flag and stop_flag[0])
+    # 10.0.0: a lost internet connection is waited out, and its tickers asked again.
+    watch = net.LossWatch(pause=lambda s: pause(s, _stopped))
+    i = -1
+    while i + 1 < total:
+        i += 1
+        sym = tickers[i]
+        if _stopped():
             log.info("Yahoo targeted fill stopped at %d/%d", i, total)
             break
 
@@ -138,6 +147,16 @@ def targeted_fill_yahoo(
 
         if progress_cb:
             progress_cb(i + 1, total)
+
+        state = watch.note(i, row is None)
+        if state == net.BACK:
+            errors -= i + 1 - watch.first
+            i = watch.first - 1
+            continue
+        if state == net.STOP:
+            errors += total - i - 1
+            log.warning("Yahoo targeted fill: ended at %d/%d", i + 1, total)
+            break
 
         if len(pending) >= flush_every:
             ec._merge_and_save(pending, ec.load_earnings_cache(), source="yahoo")

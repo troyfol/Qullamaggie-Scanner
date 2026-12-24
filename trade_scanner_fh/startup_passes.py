@@ -46,6 +46,13 @@ def pre_schema_passes(log=None) -> None:
 
 def post_schema_passes(log=None) -> None:
     log = log or _default_log
+    # 10.0.0: price files a rebuild had moved aside when the program ended.
+    try:
+        from . import data_engine
+        data_engine.restore_rebuild_backups()
+    except Exception as exc:
+        log.warning("interrupted rebuilds not checked: %s", exc)
+
     # Prune raw earnings audit files older than the retention window so
     # they don't accumulate forever. Cheap (mtime-only walk); failures
     # are logged but never block startup.

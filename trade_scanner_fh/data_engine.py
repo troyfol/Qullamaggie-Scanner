@@ -2440,6 +2440,36 @@ def check_schema_version() -> tuple[str, Optional[int], int]:
 
 # ── Manual ticker-cache rebuild (Phase 4 R9) ────────────────────────────
 
+def restore_rebuild_backups() -> list:
+    """10.0.0: put back the price files a rebuild had moved aside when the
+    program ended in the middle of it (a restart in the night). The ticker had
+    no prices at all then, and its history came back only as far as Yahoo still
+    serves it. Where the new file did arrive, the old one goes - unless the new
+    one is far shorter (BUG-9.7.0-01) or can't be read. Only for a start: no
+    rebuild may be running. Returns the tickers put back."""
+    back = []
+    folder = config.PARQUET_DIR
+    for bak in sorted(folder.glob("*.parquet.rebuild_bak")) if folder.exists() else []:
+        p = bak.with_name(bak.name[: -len(".rebuild_bak")])
+        try:
+            if p.exists():
+                old_df, new_df = _read_or_none(bak), _read_or_none(p)
+                if old_df is None or (new_df is not None
+                                      and _history_lost(old_df, new_df) is None):
+                    bak.unlink()
+                    continue
+            bak.replace(p)
+            back.append(p.stem)
+        except OSError as exc:
+            log.warning("the backup of an interrupted rebuild was left where it is: %s (%s)",
+                        bak, exc)
+    if back:
+        clear_ohlcv_cache()
+        log.info("Put back the price files of %d interrupted rebuild(s): %s", len(back),
+                 ", ".join(back[:20]))
+    return back
+
+
 def rebuild_ticker(symbol: str, *, through: Optional[date] = None,
                    accept=None) -> ScrapeResult:
     """Re-download a ticker's full price history from scratch. Use when a past

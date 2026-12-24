@@ -40,6 +40,8 @@ import pandas as pd
 from . import config
 from . import earnings_cache as ec
 from . import earnings_raw
+from . import net
+from .fill_framework import pause
 
 log = logging.getLogger("scanner.nasdaq_fill")
 
@@ -174,7 +176,14 @@ def bulk_fill_nasdaq(
     unpublished: list[date] = []
     run_id = earnings_raw.new_run_id()
 
-    for i, day in enumerate(dates):
+    def _stopped() -> bool:
+        return bool(stop_flag and stop_flag[0])
+    # 10.0.0: a lost internet connection is waited out, and its days asked again.
+    watch = net.LossWatch(pause=lambda s: pause(s, _stopped))
+    i = -1
+    while i + 1 < total:
+        i += 1
+        day = dates[i]
         if stop_flag and stop_flag[0]:
             log.info("Nasdaq bulk fill stopped at day %d/%d", i, total)
             ended_before = day
@@ -190,6 +199,7 @@ def bulk_fill_nasdaq(
                 on_give_up(in_a_row, untried)
             break
 
+        failed = False
         try:
             df = fetch_calendar_day(day)
             in_a_row = 0
@@ -210,9 +220,19 @@ def bulk_fill_nasdaq(
             last_failure = str(exc)
             errors += 1
             in_a_row += 1
+            failed = True
 
         if progress_cb:
             progress_cb(i + 1, total)
+
+        state = watch.note(i, failed)
+        if state == net.BACK:
+            again = i + 1 - watch.first
+            errors, in_a_row, i = errors - again, 0, watch.first - 1
+            continue
+        if state == net.STOP and not _stopped():
+            # It stayed away for hours: the days left count as not read.
+            in_a_row = max(in_a_row, limit)
 
         time.sleep(delay)
 

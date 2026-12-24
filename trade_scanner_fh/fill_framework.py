@@ -82,6 +82,7 @@ def pause(seconds: float, stopped: Callable[[], bool]) -> bool:
         step = min(config.STOP_CHECK_SEC, left)
         time.sleep(step)
         left -= step
+        net.still_waiting()
     return stopped()
 
 
