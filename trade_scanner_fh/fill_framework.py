@@ -73,7 +73,7 @@ def no_answer(kind: Optional[str]) -> bool:
 def pause(seconds: float, stopped: Callable[[], bool]) -> bool:
     """Wait `seconds`, or until `stopped()`; returns whether it was stopped.
 
-    10.0.0 (BUG-9.7.2-12): the block pauses were one long sleep, so Cancel
+    10.0.0 (BUG-9.7.2-13): the block pauses were one long sleep, so Cancel
     during one took up to 30 minutes to do anything."""
     left = float(seconds)
     while left > 0:
@@ -450,7 +450,7 @@ def run_fill_loop(
         outcome: a dict to fill in as the run goes (10.0.0): how each
             ticker's last request ended - a failure kind, or None for data.
 
-    10.0.0 (BUG-9.7.2-12), for every source:
+    10.0.0 (BUG-9.7.2-13), for every source:
         * a lost internet connection is waited out (`net.wait_online`) and the
           tickers it cost are asked again; it never counts as a block;
         * a one-off failure (a timeout, a server error) is asked once more at
@@ -786,7 +786,7 @@ def run_fill_loop(
             log.info("%s: %d/%d processed (%d filled, %d errors, %d blocks)",
                      label, i + 1, total, filled, errors, blocks_so_far)
 
-        # 10.0.0 (BUG-9.7.2-12): several requests in a row without an answer.
+        # 10.0.0 (BUG-9.7.2-13): several requests in a row without an answer.
         # When this PC has no internet, wait for it and ask those again:
         # nobody blocked us, and there is nothing to pause or give up for.
         state = watch.note(i, result.failure == NETWORK_KIND)

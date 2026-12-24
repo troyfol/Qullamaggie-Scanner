@@ -1,5 +1,5 @@
 """10.0.0: who is due for an earnings fetch (BUG-9.7.2-08), when a source is
-asked again after an empty answer (BUG-9.7.2-10), and skip lists that a failed
+asked again after an empty answer (BUG-9.7.2-11), and skip lists that a failed
 read can't wipe (BUG-9.7.2-07)."""
 from __future__ import annotations
 

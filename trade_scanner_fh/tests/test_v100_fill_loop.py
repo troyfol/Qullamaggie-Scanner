@@ -1,4 +1,4 @@
-"""10.0.0 (BUG-9.7.2-12): the per-ticker loop every earnings source runs on.
+"""10.0.0 (BUG-9.7.2-13): the per-ticker loop every earnings source runs on.
 Cancel works during a pause, a lost connection is waited out, a one-off failure
 gets a second try, and a bulk run that was blocked keeps its place."""
 from __future__ import annotations

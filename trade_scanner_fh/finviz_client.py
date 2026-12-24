@@ -350,7 +350,7 @@ def fetch_earnings(symbol: str, *, timeout: float = 25.0) -> Optional[list[dict]
         # importantly, keeps a cluster of dead tickers from counting toward
         # the consecutive-block streak and tripping the auto-backoff.
         #
-        # 10.0.0 (BUG-9.7.2-10): only with the page's own "not found" text. A
+        # 10.0.0 (BUG-9.7.2-11): only with the page's own "not found" text. A
         # bare 404 (a routing blip) says nothing about the ticker, and used to
         # put it on the skip list for 90 days.
         from .finviz_snapshot import is_ticker_not_found
