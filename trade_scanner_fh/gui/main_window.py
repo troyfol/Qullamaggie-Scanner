@@ -38,7 +38,7 @@ from PyQt6.QtWidgets import (
     QTabWidget, QTextEdit, QToolButton, QVBoxLayout, QWidget,
 )
 
-from .. import __version__, config, finnhub_client, scan_history
+from .. import __version__, asks, config, finnhub_client, scan_history
 from .. import hotkey as hotkey_mod
 from .. import periods, scoring
 from .. import refresh_state
@@ -2252,8 +2252,11 @@ class MainWindow(QMainWindow):
         # 9.7.0: one that crashed, or gave up on a rate limit, didn't complete
         # either. Both used to be stamped, so the next launch skipped the rest
         # ("Will retry remaining on next launch" never did).
+        # 10.0.0 (BUG-9.7.2-06): nor one Yahoo didn't answer, or had no bars for.
+        missing = getattr(self._update_worker, "incomplete", "")
         unfinished = any(getattr(self._update_worker, attr, False) is True
-                         for attr in ("gave_up", "crashed"))
+                         for attr in ("gave_up", "crashed")) \
+            or (isinstance(missing, str) and bool(missing))
         if unfinished:
             self.log_panel.write_line(
                 "The OHLCV update did not finish; the next launch, or Data > Force "
@@ -3334,7 +3337,8 @@ class MainWindow(QMainWindow):
         these entries (an empty response also covers a brand-new IPO that simply
         has no earnings yet, which WILL start reporting)."""
         norm = self._normalize_ticker(sym)
-        if norm and norm not in self._finnhub_blacklist:
+        if norm and norm not in self._finnhub_blacklist \
+                and asks.empty_answer("finnhub", norm):   # 10.0.0: not on the first
             self._finnhub_blacklist.add(norm)
             self._skip_reasons.setdefault("finnhub", {})[norm] = "empty"
             self._auto_added_finnhub_skips += 1
@@ -4086,7 +4090,8 @@ class MainWindow(QMainWindow):
         genuine no-coverage page, so these entries are exactly the population
         that deserves periodic re-checking."""
         norm = self._normalize_ticker(sym)
-        if norm and norm not in self._finviz_blacklist:
+        if norm and norm not in self._finviz_blacklist \
+                and asks.empty_answer("finviz", norm):    # 10.0.0: not on the first
             self._finviz_blacklist.add(norm)
             self._skip_reasons.setdefault("finviz", {})[norm] = "empty"
             self._auto_added_finviz_skips += 1

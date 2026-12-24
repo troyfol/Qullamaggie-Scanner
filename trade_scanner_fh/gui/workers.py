@@ -589,6 +589,14 @@ class ZacksFillWorker(QThread):
             # the stop AND block forever on wait()). Short-circuit instead.
             if self._stop[0]:
                 return "stop"
+            # 10.0.0 (BUG-9.7.2-02): new cookies only when a well-known company
+            # is refused too; otherwise it is about these tickers.
+            from ..zacks_browser import TRIAL_TICKER, really_blocked
+            if not really_blocked(session):
+                self.log_msg.emit(
+                    f"Zacks: {count} ticker(s) in a row were refused while {TRIAL_TICKER} was "
+                    f"answered - going on without them")
+                return "skip"
             # 9.5.0: the list can also end in a shorter run of blocks. Those
             # few are retried once, not for as long as they stay blocked.
             if count < self.consec_error_limit:

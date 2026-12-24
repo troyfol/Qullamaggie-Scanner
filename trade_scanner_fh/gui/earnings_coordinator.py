@@ -76,6 +76,8 @@ class EarningsRefreshCoordinator(QObject):
         # finish (so the candidate selector reads a fresh `last_earnings`).
         # _on_nasdaq_auto_refresh_done consumes it.
         self._pending_smart_refresh: bool = False
+        # 10.0.0: the smart refresh's Zacks list, while Finviz still runs.
+        self._zacks_next: "list[str] | None" = None
 
     def _build_earnings_progress_panel(self, main_layout) -> None:
         """Construct the (initially hidden) earnings-fill progress panel and
@@ -249,6 +251,7 @@ class EarningsRefreshCoordinator(QObject):
     def _stop_all_earnings_fills(self) -> None:
         """Stop button: halt every running earnings fill, or hide the panel
         if all have already finished."""
+        self._zacks_next = None                          # it doesn't start any more
         if not self.win._earn_threads_active():
             self._earn_prog_panel.setVisible(False)
             return
@@ -489,9 +492,12 @@ class EarningsRefreshCoordinator(QObject):
         self, candidates: list[str], *, due: bool = True,
         include_finnhub: bool = True,
     ) -> None:
-        """Start the earnings sources concurrently against ``candidates`` in
-        the smart-refresh ``targeted`` mode. Each guard avoids clobbering a
-        manual fill of the same source already running. Shared by the
+        """Start the earnings sources against ``candidates`` in the
+        smart-refresh ``targeted`` mode: finviz, and zacks when that is done
+        (10.0.0, BUG-9.7.2-01: Zacks's browser page took the connections finviz
+        was using). When the tickers are ``due``, each source also gets what it
+        still owes from an earlier run (`asks.ask_list`). Each guard avoids
+        clobbering a manual fill of the same source already running. Shared by the
         launch-time auto path (`_kick_off_smart_refresh`) and the manual
         `Run Earnings Smart Refresh Now` menu action.
 
@@ -499,22 +505,33 @@ class EarningsRefreshCoordinator(QObject):
         least-effective source) never runs on an automatic cycle — it's
         manual-only via the dedicated Finnhub bulk/gap/spot menu actions and
         this manual smart-refresh. finviz + zacks always run."""
+        from .. import asks
         win = self.win
-        srcs = "finviz + zacks" + (" + finnhub" if include_finnhub else "")
+        srcs = "finviz, then zacks" + (", and finnhub" if include_finnhub else "")
         word = "due" if due else "ticker(s)"
         win.log_panel.write_line(
             f"Earnings smart refresh: {len(candidates)} {word} — "
-            f"refreshing {srcs} concurrently."
+            f"refreshing {srcs}."
         )
+
+        def ask(source, skip):
+            if not due:
+                return list(candidates)
+            try:
+                return asks.ask_list(source, candidates, skip=skip,
+                                     universe=win._get_universe_symbols())
+            except Exception as exc:                      # noqa: BLE001
+                log.warning("%s: asking the due tickers only: %s", source, exc)
+                return list(candidates)
+        self._zacks_next = ask("zacks", win._zacks_skip_set())
         if not (win._finviz_worker and win._finviz_worker.isRunning()):
+            skip = win._combined_finviz_skip_set()
             win._start_finviz_worker(
-                candidates, win._combined_finviz_skip_set(),
+                ask("finviz", skip), skip,
                 mode="targeted", label="Smart refresh (finviz)",
             )
-        if not (win._zacks_worker and win._zacks_worker.isRunning()):
-            win._start_zacks_worker(
-                candidates, mode="targeted", label="Smart refresh (zacks)",
-            )
+        else:
+            self._start_next_zacks()
         if include_finnhub and not (
             win._finnhub_worker and win._finnhub_worker.isRunning()
         ):
@@ -522,6 +539,21 @@ class EarningsRefreshCoordinator(QObject):
                 candidates, win._combined_finnhub_skip_set(),
                 mode="targeted", label="Smart refresh (finnhub)",
             )
+
+    def _start_next_zacks(self) -> None:
+        """The smart refresh's Zacks half, once finviz is through its list. Not
+        when the user stopped it, or a handed-over refresh runs by now (it asks
+        Zacks itself)."""
+        win, symbols = self.win, self._zacks_next
+        self._zacks_next = None
+        if not symbols or (win._zacks_worker and win._zacks_worker.isRunning()):
+            return
+        other = getattr(win, "_app_refresh", None)
+        if other is not None and other.running():
+            return
+        win._start_zacks_worker(
+            symbols, mode="targeted", label="Smart refresh (zacks)",
+        )
 
     def _run_earnings_smart_refresh_now(self) -> None:
         """Manual Data-menu trigger for the concurrent earnings smart
@@ -835,6 +867,8 @@ class EarningsRefreshCoordinator(QObject):
         win.status.showMessage(
             f"{src.name} fill done: {filled} filled, {errors} errors"
         )
+        if key == "finviz":              # before the panel sees nothing running
+            self._start_next_zacks()
         win._earn_prog_finish(key, filled, errors)
 
     def _start_finnhub_worker(self, symbols: list[str], skip: set[str],
@@ -993,10 +1027,10 @@ class EarningsRefreshCoordinator(QObject):
 
     def _on_zacks_failures(self, breakdown: dict):
         """Stash the worker's per-kind failure breakdown for the
-        Show Last Zacks Failures menu action AND auto-add every
-        FAIL_NOT_FOUND ticker to the Zacks-only skip list — they're
-        definitively not on Zacks (Imperva blocks land in a different
-        bucket), no point re-checking next run.
+        Show Last Zacks Failures menu action AND add the FAIL_NOT_FOUND
+        tickers nothing is to be expected of to the Zacks-only skip list
+        (10.0.0: `asks` decides; a company that reports, or a new listing, is
+        asked again another day instead).
 
         Sets `_auto_added_zacks_skips` on the window so `_on_zacks_done`
         can report the count cleanly."""
@@ -1014,15 +1048,19 @@ class EarningsRefreshCoordinator(QObject):
 
         from ..zacks_scraper import FAIL_NOT_FOUND
         not_found = breakdown.get(FAIL_NOT_FOUND, []) or []
-        new_skips = [
-            win._normalize_ticker(t) for t in not_found
-            if win._normalize_ticker(t) not in win._zacks_blacklist
-        ]
-        new_skips = [t for t in new_skips if t]  # drop blanks
+        from .. import asks
+        names = [win._normalize_ticker(t) for t in not_found]
+        new_skips = sorted(asks.settle(
+            "zacks", [t for t in names if t and t not in win._zacks_blacklist]))
         if not new_skips:
             return
         for t in new_skips:
             win._zacks_blacklist.add(t)
+        try:
+            win._skip_reasons.setdefault("zacks", {}).update(
+                dict.fromkeys(new_skips, "not_found"))
+        except Exception:                 # a window without its reasons yet
+            pass
         try:
             win._save_zacks_blacklist()
             win._auto_added_zacks_skips = len(new_skips)

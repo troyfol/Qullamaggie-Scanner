@@ -86,21 +86,28 @@ def wait_days(n: int) -> int:
 def empty_answer(source: str, ticker: str, *, today: Optional[date] = None) -> bool:
     """Note that `source` had nothing for `ticker`. True: it now belongs on the
     source's skip list; False: ask it again (`waiting` says when)."""
+    return bool(settle(source, [ticker], today=today))
+
+
+def settle(source: str, tickers: Iterable[str], *, today: Optional[date] = None) -> set:
+    """`empty_answer` for many: those that now belong on the skip list."""
     day = today or date.today()
+    out: set = set()
     with _lock:
         data = load()
         entries = data.setdefault(source, {})
-        n, last = entries.get(ticker, [0, ""])
-        if last != day.isoformat():            # asked twice in one day counts once
-            n += 1
-        settled = (n >= config.ASK_AGAIN_TIMES or not hopeful(ticker, today=day)) \
-            and not reporting(ticker, today=day)
-        if settled:
-            entries.pop(ticker, None)
-        else:
-            entries[ticker] = [n, day.isoformat()]
+        for ticker in dict.fromkeys(tickers):
+            n, last = entries.get(ticker, [0, ""])
+            if last != day.isoformat():        # asked twice in one day counts once
+                n += 1
+            if (n >= config.ASK_AGAIN_TIMES or not hopeful(ticker, today=day)) \
+                    and not reporting(ticker, today=day):
+                entries.pop(ticker, None)
+                out.add(ticker)
+            else:
+                entries[ticker] = [n, day.isoformat()]
         _save(data)
-    return settled
+    return out
 
 
 def answered(source: str, tickers: Iterable[str]) -> None:
@@ -126,11 +133,6 @@ def asked_before(source: str) -> set:
     """Tickers this source had nothing for at least once, and that are not on
     its skip list."""
     return set(load().get(source) or {})
-
-
-def settle(source: str, tickers: Iterable[str], *, today: Optional[date] = None) -> set:
-    """`empty_answer` for many: those that now belong on the skip list."""
-    return {t for t in dict.fromkeys(tickers) if empty_answer(source, t, today=today)}
 
 
 # ── Answers that never came ────────────────────────────────────────────
