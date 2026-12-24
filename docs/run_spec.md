@@ -91,14 +91,17 @@ Trade_Scanner_CLI refresh status | stop
 Each target is the Data-menu action of the same name, run with the same code.
 `daily` is the app's launch sequence (store passes, universe, OHLCV update,
 split artifacts, Nasdaq calendar + Yahoo slice, earnings smart refresh), then
-the finviz attribute and estimate-revisions sweeps when they are due
-(`--no-sweeps` leaves those out). `--force` runs a step that isn't due.
+the weekly finviz sweep (attributes, estimate revisions, new quarters) when it
+is due (`--no-sweeps` leaves it out). `--force` runs a step that isn't due.
 
 - **Unattended rules:**
   - an earnings smart refresh over 1,000 tickers is skipped unless
     `--allow-bulk`;
+  - Zacks runs after Finviz; a symbol it doesn't know isn't a block, and a
+    refusal counts as one only when AAPL is refused too (10.0.0);
   - a Zacks block gets new cookies from Firefox, out of sight (9.5.0); if that
-    doesn't work, Zacks alone stops;
+    doesn't work, Zacks alone stops, is asked once more at the end (step
+    `zacks-again`), and what is left comes first the next night (10.0.0);
   - a missing Zacks cookie or Finnhub key skips that source;
   - Nasdaq not answering for 5 calendar days in a row ends its sweep (9.7.0);
   - a newest session that came back without prices for many tickers is tried
@@ -119,6 +122,12 @@ the finviz attribute and estimate-revisions sweeps when they are due
   - a weekly attribute refresh asks again for up to 300 "not found" tickers on
     a listed exchange that still trade and were listed 90+ days ago (9.7.2);
   - the ticker list is due by calendar days, like the sweeps (9.7.2);
+  - a request without an answer is a failure, asked again once; a price update
+    with more than 25 and more than 1% of them isn't marked done (10.0.0);
+  - days Yahoo's daily history has no prices for are filled from its quote
+    service or hourly prices until its own arrive (10.0.0);
+  - a lost connection is waited for, up to 6 hours; a step silent for an hour is
+    left behind with a warning (10.0.0);
   - a schema mismatch is refused.
 - **The one-copy guard:** a refresh holds it for its whole run. If the app is
   open, the refresh is **handed to the app**, which runs it and toasts;
@@ -134,11 +143,15 @@ the finviz attribute and estimate-revisions sweeps when they are due
 - **Exit codes:** 0 done (warnings included); 1 a step failed; 2 an invalid
   option for that target; 3 refused (a refresh is running, or `--no-handoff`
   with the app open); 4 the store's schema doesn't match this build.
-- **Scheduled runs (9.4.1):** when the app is closed, a refresh job first asks
-  "Run in the background", "Open the app" or "Cancel this run" (9.7.0; 60
-  seconds without an answer: the background);
-  `--no-prompt` in the job's command turns that off. A typed `refresh` never
-  asks. Refresh jobs may run up to 72 hours. 9.5.0: a running job shows a
+- **Scheduled runs (10.0.0) run in the app**, which the job opens minimized when
+  it is closed and which stays open afterwards. The job watches, and runs the
+  refresh itself if the app doesn't come up or ends on the way (`without_app` in
+  the run's record). `--no-handoff` keeps the app out of it. A job starts up to
+  45 minutes after its time. When the app is closed it first asks "Run it
+  minimized", "Open the app" or "Cancel this run" (60 seconds without an answer:
+  minimized); `--no-prompt` in the job's command turns that off. A typed
+  `refresh` never asks and never opens the app. Refresh jobs may run up to 72
+  hours. 9.5.0: a running job shows a
   progress window in the tray (the README's *Watching a job run*).
 
 **Exit codes**
