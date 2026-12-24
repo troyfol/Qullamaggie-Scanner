@@ -106,6 +106,7 @@ def test_funds_and_an_unreadable_store_keep_their_quarters_out(fv, monkeypatch):
     assert FF.run_sweep(["X"])["quarters"] == 0, "not asked for"
     monkeypatch.setattr(eh, "load_earnings_history", lambda: None)
     monkeypatch.setattr(eh, "history_read_failed", lambda: True)
+    assert FF.KnownQuarters.load() is None, "nothing can be called new"
     assert FF.run_sweep(["X"], no_quarters=set())["quarters"] == 0
 
 

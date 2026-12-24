@@ -373,6 +373,15 @@ def test_a_priced_bar_is_never_touched_and_no_row_is_added(world):
     assert df.loc["2026-12-18", "Volume"] == 1000, "volume is only revised up"
 
 
+@pytest.mark.parametrize("change", [{"Close": 0}, {"Close": float("nan")}, {"High": 0.5},
+                                    {"Low": 1.5}, {"Open": None}])
+def test_a_bar_that_makes_no_sense_is_not_written(world, change):
+    save("A", frame(DAYS[:-1], nulls=["2026-12-18"]))
+    bar = {"Open": 1, "High": 1, "Low": 1, "Close": 1, "Volume": 1, **change}
+    assert PF.write_bars("A", {"2026-12-18": bar}) == []
+    assert pd.isna(read("A").loc["2026-12-18", "Close"])
+
+
 def test_yahoos_own_bar_replaces_a_filled_one_and_closes_it(world, monkeypatch):
     """Its volume is a tenth of the filled one, which normally means the older
     bar is kept; and it is older than the refetch overlap."""
@@ -481,3 +490,18 @@ def test_waiting_ends_when_it_is_back_or_stopped(monkeypatch):
     assert net.wait_online(pause=lambda s: False, say=said.append) and len(said) == 2
     monkeypatch.setattr(net, "online", lambda timeout=None: False)
     assert not net.wait_online(pause=lambda s: True)
+
+
+def test_waiting_ends_after_the_longest_wait(monkeypatch):
+    clock = [0.0]
+
+    def pause(sec):
+        clock[0] += sec
+        assert clock[0] < 10 * 3600, "it waits for ever"
+        return False
+    monkeypatch.setattr(net, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(net, "online", lambda timeout=None: False)
+    said = []
+    assert not net.wait_online(pause=pause, say=said.append, max_hours=2)
+    assert 2 * 3600 <= clock[0] <= 2 * 3600 + config.NET_WAIT_EVERY_SEC
+    assert "Still no internet" in said[-1]

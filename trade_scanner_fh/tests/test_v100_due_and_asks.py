@@ -123,6 +123,16 @@ def test_no_reason_to_hope_goes_straight_to_the_skip_list(tmp_parquets, hopeful)
     assert asks.asked_before("finviz") == set()
 
 
+def test_a_company_that_reported_lately_is_never_skip_listed(tmp_parquets, hopeful, monkeypatch):
+    """However often it was empty; it is only asked less often."""
+    monkeypatch.setattr(asks, "reporting", lambda t, today=None: t in ("NIKE", "NEWCO"))
+    for i in range(config.ASK_AGAIN_TIMES + 3):
+        day = D + timedelta(days=20 * i)
+        assert not asks.empty_answer("zacks", "NIKE", today=day)
+        assert not asks.empty_answer("zacks", "NEWCO", today=day)
+    assert "NIKE" in asks.waiting("zacks", today=day + timedelta(days=13))
+
+
 def test_two_empty_answers_on_one_day_count_once(tmp_parquets, hopeful):
     asks.empty_answer("finviz", "NEWCO", today=D)
     asks.empty_answer("finviz", "NEWCO", today=D)
