@@ -123,6 +123,31 @@ def fetch_calendar_day(day: date, *, timeout: float = FETCH_TIMEOUT_SEC,
     return df
 
 
+def _moved_on(ticker_dates: dict, read_days: set, today: date) -> dict:
+    """`{ticker: stored last report date}` of the dates Nasdaq moved on (10.0.1,
+    BUG-10.0.1-01). It lists an estimated date, and when that passes without a
+    report puts a later one in its place, a week on as a rule. The passed one
+    stayed in the store as the last report: BHP had "reported" on 2026-12-22.
+
+    Taken back is what this sweep shows itself: the day was read again and no
+    longer names the ticker, which now has a date at most
+    EARNINGS_MOVED_DATE_DAYS later. A real report whose numbers any source has
+    keeps its date through the per-quarter history."""
+    stored = ec.source_dates_lookup("nasdaq")
+    out: dict = {}
+    for ticker, listed in ticker_dates.items():
+        last = stored.get(ticker, (None, None))[0]
+        if last is None or pd.isna(last):
+            continue
+        day = pd.Timestamp(last).date()
+        if day > today or day not in read_days or day in listed:
+            continue
+        coming = [d for d in listed if d > today]
+        if coming and (min(coming) - day).days <= config.EARNINGS_MOVED_DATE_DAYS:
+            out[ticker] = pd.Timestamp(last)
+    return out
+
+
 def bulk_fill_nasdaq(
     universe_symbols: list[str],
     blacklist: set[str],
@@ -174,6 +199,7 @@ def bulk_fill_nasdaq(
     limit = int(config.NASDAQ_CONSEC_FAIL_LIMIT)
     ended_before: Optional[date] = None      # the first day never asked about
     unpublished: list[date] = []
+    read_days: set[date] = set()             # days Nasdaq named companies for
     run_id = earnings_raw.new_run_id()
 
     def _stopped() -> bool:
@@ -206,6 +232,7 @@ def bulk_fill_nasdaq(
             if df is None:
                 unpublished.append(day)
             elif not df.empty:
+                read_days.add(day)
                 # finance-calendars indexes by 'symbol'.
                 for sym in df.index:
                     sym_upper = str(sym).upper()
@@ -266,8 +293,14 @@ def bulk_fill_nasdaq(
             "source": "nasdaq",
         })
 
+    moved = _moved_on(ticker_dates, read_days, today)
     existing = ec.load_earnings_cache()
-    ec._merge_and_save(new_rows, existing, source="nasdaq")
+    ec._merge_and_save(new_rows, existing, source="nasdaq", withdrawn=moved)
+    if moved:
+        names = sorted(moved)
+        log.info("Nasdaq bulk fill: %d passed report date(s) moved on by Nasdaq, no longer "
+                 "taken for a report: %s%s", len(names), ", ".join(names[:15]),
+                 f" and {len(names) - 15} more" if len(names) > 15 else "")
 
     # Reconcile so the freshly-written nasdaq-source rows get folded
     # into the priority chain alongside any existing Zacks/Finnhub

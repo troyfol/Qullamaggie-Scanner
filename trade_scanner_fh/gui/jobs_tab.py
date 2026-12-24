@@ -22,7 +22,7 @@ from PyQt6.QtGui import QColor, QDesktopServices
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
-    QPushButton, QStackedWidget, QTableWidget, QTableWidgetItem, QTimeEdit,
+    QPushButton, QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QTimeEdit,
     QVBoxLayout, QWidget,
 )
 
@@ -218,6 +218,27 @@ class JobEntryDialog(QDialog):
         self.time_edit.setTime(QTime(17, 30))
         form.addRow("Time (local):", self.time_edit)
 
+        # 10.0.1: a random start. `_within` = the job's own one; None = untouched,
+        # so the default of what the job runs (45 minutes for a refresh, else 0).
+        self._within: Optional[int] = None
+        self.spin_within = QSpinBox()
+        self.spin_within.setRange(0, jobs.MAX_START_WINDOW_MIN)
+        self.spin_within.setSingleStep(15)
+        self.spin_within.setSuffix(" min")
+        self.spin_within.setSpecialValueText("off: exactly on time")
+        self.spin_within.setToolTip(
+            "Start at a random moment in this many minutes after the time, a different one\n"
+            "each time, so no web site is asked at the same minute every night.\n"
+            "0 = start exactly on time.")
+        self.window_label = QLabel()
+        row_within = QHBoxLayout()
+        row_within.setContentsMargins(0, 0, 0, 0)
+        row_within.addWidget(self.spin_within)
+        row_within.addWidget(self.window_label, 1)
+        self._within_row = QWidget()
+        self._within_row.setLayout(row_within)
+        form.addRow("Random start within:", self._within_row)
+
         days = QHBoxLayout()
         self.day_checks = []
         for i, name in enumerate(jobs.DAY_LABELS):
@@ -269,6 +290,7 @@ class JobEntryDialog(QDialog):
         self.chk_bulk.toggled.connect(self._refresh)
         self.chk_prompt.toggled.connect(self._refresh)
         self.time_edit.timeChanged.connect(self._refresh)
+        self.spin_within.valueChanged.connect(self._on_within)
         for chk in self.day_checks:
             chk.toggled.connect(self._refresh)
         self._on_target()
@@ -305,6 +327,7 @@ class JobEntryDialog(QDialog):
             self.chk_styled.setChecked("--styled" in job.argv)
         hh, mm = (int(x) for x in job.time.split(":"))
         self.time_edit.setTime(QTime(hh, mm))
+        self._within = job.within
         for i, chk in enumerate(self.day_checks):
             chk.setChecked(i in job.days)
         self.chk_enabled.setChecked(job.enabled)
@@ -340,6 +363,23 @@ class JobEntryDialog(QDialog):
     def at(self) -> str:
         t = self.time_edit.time()
         return f"{t.hour():02d}:{t.minute():02d}"
+
+    def within(self) -> Optional[int]:
+        """The random start in minutes; None = never touched, the default."""
+        return self._within
+
+    def _on_within(self, minutes: int):
+        self._within = minutes
+        self._refresh()
+
+    def _show_window(self):
+        minutes = jobs.default_window(self.argv()) if self._within is None else self._within
+        self.spin_within.blockSignals(True)
+        self.spin_within.setValue(minutes)
+        self.spin_within.blockSignals(False)
+        ends = jobs.window_text(self.at(), minutes).split("-")
+        self.window_label.setText(
+            f"between {ends[0]} and {ends[1]}, a different moment each time" if minutes else "")
 
     def _fill_modes(self):
         from .. import refresh as _refresh
@@ -379,11 +419,14 @@ class JobEntryDialog(QDialog):
         after = bool(self.after())
         self._form.setRowVisible(self.combo_after, after)
         self._form.setRowVisible(self.time_edit, not after)
+        self._form.setRowVisible(self._within_row, not after)
+        self._show_window()
         self._form.setRowVisible(self._days_row, not after)
         if after:                                  # it is never asked about
             self._form.setRowVisible(self.chk_prompt, False)
         try:
-            notes = [] if after else jobs.timing_warnings(self.at(), self.days(), self.argv())
+            notes = [] if after else jobs.timing_warnings(self.at(), self.days(), self.argv(),
+                                                          within=self.within())
         except jobs.JobError:
             notes = []
         self.timing.setText("\n".join(f"Note: {n}" for n in notes))
@@ -438,9 +481,10 @@ class BackgroundJobsTab(QWidget):
             "logged on). Anything the command line can run can be scheduled: a "
             "preset or spec scan, a data refresh, a backtest, validate, describe. "
             "A <b>data refresh runs in the app</b> (10.0.0): it opens the app minimized "
-            "if it is closed, leaves it open, and starts up to "
-            f"{jobs.REFRESH_START_SPREAD_MIN} minutes after its time. Each run shows a "
-            "toast and keeps a record. The same jobs are managed by "
+            "if it is closed, and leaves it open. A job can have a <b>random start</b> "
+            "(10.0.1): a different moment each time, within the minutes you set, so no site "
+            "is asked at the same minute every night. A refresh has "
+            f"{jobs.REFRESH_START_SPREAD_MIN} minutes unless you change it. Each run shows a toast and keeps a record. The same jobs are managed by "
             "<code>Trade_Scanner_CLI schedule</code>.")
         intro.setWordWrap(True)
         lay.addWidget(intro)
@@ -567,7 +611,7 @@ class BackgroundJobsTab(QWidget):
                 if row.get("registered") is False:
                     nxt = "task missing - Refresh re-registers"
                 cells = (row["name"], row["command"],
-                         f"after {row['after']}" if row.get("after") else row["time"],
+                         f"after {row['after']}" if row.get("after") else row["window"],
                          row["days"] or "-", nxt, last_text)
                 for c, text in enumerate(cells, start=1):
                     item = QTableWidgetItem(text)
@@ -618,6 +662,7 @@ class BackgroundJobsTab(QWidget):
         while dlg.exec() == QDialog.DialogCode.Accepted:
             done = self._call(jobs.add_job, dlg.edit_name.text(), dlg.argv(),
                               at=dlg.at(), days=dlg.days(), after=dlg.after(),
+                              within=dlg.within(),
                               enabled=dlg.chk_enabled.isChecked(),
                               replace=job.name if job else None)
             if done is not None:

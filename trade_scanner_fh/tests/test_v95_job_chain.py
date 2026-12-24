@@ -381,4 +381,4 @@ def test_the_form(ts, _qapp):
     tab = BackgroundJobsTab()
     cells = [[tab.table.item(r, c).text() for c in range(1, 6)] for r in range(3)]
     assert cells[1][2:] == ["after Daily refresh", "-", "when it has finished"]
-    assert cells[0][2:4] == ["23:58", "Daily"]
+    assert cells[0][2:4] == ["23:58-00:43", "Daily"]

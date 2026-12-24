@@ -72,7 +72,9 @@ EXECUTION_LIMIT = "PT24H"        # a stuck run is stopped after a day
 REFRESH_EXECUTION_LIMIT = "PT72H"  # 9.4.1: a first daily refresh with the weekly
                                    # sweep due can run most of a day
 REFRESH_START_SPREAD_MIN = 45    # 10.0.0: a refresh starts up to this much after its
-                                 # time, not at the same minute every night
+                                 # time, not at the same minute every night, unless
+                                 # the job says how far itself (`within`, 10.0.1)
+MAX_START_WINDOW_MIN = 12 * 60
 TASK_DEFINITION = 2              # what a registered task looks like; a rise makes the
                                  # app register its jobs again (2: the start spread)
 PROMPT_SECONDS = 60              # 9.4.1: the start-time choice, then on its own
@@ -110,6 +112,8 @@ class Job:
     enabled: bool = True
     created: str = ""
     after: str = ""      # 9.5.0: runs when the job of this name has finished
+    within: Optional[int] = None   # 10.0.1: starts at a random moment in the minutes
+                                   # after `time`; None = the default of what it runs
 
     def to_dict(self) -> dict:
         d = {"name": self.name, "argv": list(self.argv), "time": self.time,
@@ -117,16 +121,23 @@ class Job:
              "created": self.created}
         if self.after:
             d["after"] = self.after
+        if self.within is not None:
+            d["within"] = self.within
         return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "Job":
         days = [int(x) for x in d.get("days", []) if str(x).lstrip("-").isdigit()
                 and 0 <= int(x) <= 6]
+        try:
+            within = check_within(d.get("within"))
+        except JobError:                  # edited by hand: the default
+            within = None
         return cls(name=str(d.get("name", "")), argv=[str(a) for a in d.get("argv", [])],
                    time=str(d.get("time", "17:30")), days=sorted(set(days)),
                    enabled=bool(d.get("enabled", True)),
-                   created=str(d.get("created", "")), after=str(d.get("after") or ""))
+                   created=str(d.get("created", "")), after=str(d.get("after") or ""),
+                   within=within)
 
     @property
     def command(self) -> str:
@@ -139,7 +150,8 @@ class Job:
         return days_text(self.days)
 
     def when_text(self) -> str:
-        return f"after '{self.after}'" if self.after else f"{self.time} {self.days_text()}"
+        return (f"after '{self.after}'" if self.after else
+                f"{window_text(self.time, spread_minutes(self))} {self.days_text()}")
 
 
 # ── paths ──────────────────────────────────────────────────────────────────
@@ -237,6 +249,21 @@ def parse_time(text: str) -> str:
     if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
         raise JobError(f"time {text!r}: use 24-hour HH:MM, e.g. 17:30")
     return f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
+
+
+def check_within(value) -> Optional[int]:
+    """How many minutes after its time a job may start, at random (0 = exactly on
+    time), or None (not given)."""
+    if value is None:
+        return None
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = -1
+    if isinstance(value, bool) or not 0 <= n <= MAX_START_WINDOW_MIN:
+        raise JobError(f"a random start is within 0 to {MAX_START_WINDOW_MIN} minutes, "
+                       f"not {value!r}")
+    return n
 
 
 def _day(token: str) -> int:
@@ -383,10 +410,12 @@ def normalize_argv(argv: list, *, name: str) -> list:
 DAILY_REFRESH_NAME = "Daily refresh"
 
 
-def timing_warnings(at: str, days, argv: list, *, now: Optional[datetime] = None) -> list:
+def timing_warnings(at: str, days, argv: list, *, now: Optional[datetime] = None,
+                    within: Optional[int] = None) -> list:
     """9.4.0: a scheduled price update at a bad time of day, in plain words.
     Only for refreshes that update prices (`daily`, `ohlcv`). The job's time is
-    local; the market's clock is New York's."""
+    local; the market's clock is New York's. `within`: how much later it
+    may start (10.0.1), None = the default."""
     if not argv or argv[0] != "refresh" or (len(argv) > 1 and argv[1] not in ("daily", "ohlcv")):
         return []
     from zoneinfo import ZoneInfo
@@ -404,20 +433,60 @@ def timing_warnings(at: str, days, argv: list, *, now: Optional[datetime] = None
                    f"bar is not settled, so the price update stops at the previous session "
                    f"(a bar fetched for today is provisional). For today's prices, schedule "
                    f"it after 17:00 New York time.")
-    # 10.0.0: it starts up to REFRESH_START_SPREAD_MIN after its time.
-    if 20 * 60 - REFRESH_START_SPREAD_MIN < minute < 21 * 60 + 30:
-        out.append(f"{at} is {et:%H:%M} New York time, and it starts up to "
-                   f"{REFRESH_START_SPREAD_MIN} minutes later: Yahoo often has no prices for "
+    # 10.0.0: it can start this much after its time.
+    spread = default_window(argv) if within is None else within
+    if 20 * 60 <= minute < 21 * 60 + 30 or minute < 20 * 60 < minute + spread:
+        later = f", and it starts up to {spread} minutes later" if spread else ""
+        latest = 20 * 60 - spread                 # the last time that ends before 20:00
+        best = (f"17:05-{latest // 60}:{latest % 60:02d} or after 21:30"
+                if latest > 17 * 60 + 5 else "After 21:30")
+        out.append(f"{at} is {et:%H:%M} New York time{later}: Yahoo often has no prices for "
                    f"the newest session about 20:00-21:20 on weekdays, so the update has to "
-                   f"wait for them. 17:05-19:15 or after 21:30 New York time avoids it.")
+                   f"wait for them. {best} New York time avoids it.")
     return out
 
 
 # ── when it runs next ──────────────────────────────────────────────────────
 
+def default_window(argv: list) -> int:
+    """`within` of a job that says nothing: a refresh asks web sites, which should
+    not happen at the same minute every night."""
+    return REFRESH_START_SPREAD_MIN if argv and argv[0] == "refresh" else 0
+
+
 def spread_minutes(job: Job) -> int:
-    """How long after its time Task Scheduler may start it (10.0.0)."""
-    return REFRESH_START_SPREAD_MIN if job.command == "refresh" and not job.after else 0
+    """How long after its time Task Scheduler may start it (10.0.0; 10.0.1: the
+    job's own `within`)."""
+    if job.after:
+        return 0
+    return default_window(job.argv) if job.within is None else job.within
+
+
+def window_text(at: str, minutes: int) -> str:
+    """'23:58-00:43', or just the time without a window."""
+    if not minutes:
+        return at
+    hh, mm = (int(x) for x in at.split(":"))
+    end = (hh * 60 + mm + minutes) % (24 * 60)
+    return f"{at}-{end // 60:02d}:{end % 60:02d}"
+
+
+def waiting_since(job: Job, last: Optional[dict], now: Optional[datetime] = None
+                  ) -> Optional[datetime]:
+    """10.0.1: the start time that has passed while the job is still to start
+    within its window, or None. `last` is its last run record."""
+    now, spread = now or datetime.now(), spread_minutes(job)
+    if not (job.enabled and spread and job.days):
+        return None
+    hh, mm = (int(x) for x in job.time.split(":"))
+    for back in (0, 1):                           # a window can cross midnight
+        day = now.date() - timedelta(days=back)
+        at = datetime(day.year, day.month, day.day, hh, mm)
+        if day.weekday() in job.days and at <= now < at + timedelta(minutes=spread):
+            began = str((last or {}).get("started") or "")
+            new = job.created > at.isoformat()    # added after its time: from the next day
+            return None if new or began >= at.isoformat() else at
+    return None
 
 
 def next_run(job: Job, now: Optional[datetime] = None) -> Optional[datetime]:
@@ -638,9 +707,12 @@ def check_after(jobs: list, after: str, *, name: str, old: Optional[Job] = None)
 
 
 def add_job(name: str, argv: list, *, at: str = "", days=(), enabled: bool = True,
-            replace: Optional[str] = None, after: str = "") -> Job:
+            replace: Optional[str] = None, after: str = "",
+            within: Optional[int] = None) -> Job:
     """Create a job (or, with `replace`, change the job of that name; it may
     be renamed). It runs `at` a time on `days`, or `after` another job (9.5.0).
+    10.0.1: `within` N minutes of `at`, at a random moment (0 = exactly on time,
+    None = the default: REFRESH_START_SPREAD_MIN for a refresh, else 0).
     The task is registered first, so a refusal from Task Scheduler leaves the
     job list as it was."""
     jobs = load_jobs()
@@ -656,9 +728,9 @@ def add_job(name: str, argv: list, *, at: str = "", days=(), enabled: bool = Tru
     if after:
         job.after = check_after(jobs, after, name=name, old=old)
         if old is not None:               # kept for the day it gets a time again
-            job.time, job.days = old.time, list(old.days)
+            job.time, job.days, job.within = old.time, list(old.days), old.within
     else:
-        job.time = parse_time(at)
+        job.time, job.within = parse_time(at), check_within(within)
         job.days = parse_days(days) if isinstance(days, str) else sorted(set(days))
         if not job.days:
             raise JobError("pick at least one day")
@@ -820,7 +892,9 @@ def status(now: Optional[datetime] = None) -> list:
     live = running_now()
     rows = []
     for j in jobs:
-        nxt = next_run(j, now)
+        last = last_run(j.name)
+        waiting = None if j.name.lower() in live else waiting_since(j, last, now)
+        nxt, spread = waiting or next_run(j, now), spread_minutes(j)
         first = find(jobs, j.after) if j.after else None
         rows.append({
             "name": j.name, "command": j.command_line(), "argv": list(j.argv),
@@ -832,8 +906,14 @@ def status(now: Optional[datetime] = None) -> list:
             "missing" if first is None else "on" if first.enabled else "off",
             "registered": None if present is None else j.name.lower() in present,
             "next_run": nxt.isoformat(timespec="minutes") if nxt else None,
-            "spread_min": spread_minutes(j),
-            "last_run": last_run(j.name),
+            # 10.0.1: the random start: how many minutes, from when to when, and
+            # the latest moment of the next one (`waiting`: that one is still to come).
+            "spread_min": spread,
+            "window": None if j.after else window_text(j.time, spread),
+            "start_by": (nxt + timedelta(minutes=spread)).isoformat(timespec="minutes")
+            if nxt and spread else None,
+            "waiting": waiting is not None,
+            "last_run": last,
             "running": live.get(j.name.lower()),
         })
     return rows
@@ -843,6 +923,8 @@ def next_text(row: dict) -> str:
     """The "next run" of a `status` row, in words."""
     if not row.get("after"):
         nxt = (row.get("next_run") or "").replace("T", " ")
+        if row.get("waiting"):
+            return f"any moment, by {row['start_by'][11:16]}"
         spread = f" (+0-{row['spread_min']} min)" if nxt and row.get("spread_min") else ""
         return nxt + spread or "-"
     if not row["enabled"]:

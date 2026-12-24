@@ -307,7 +307,7 @@ def _job_line(row: dict) -> str:
     if row.get("registered") is False:
         state += ", task missing (run: schedule sync)"
     from .jobs import next_text
-    when = f"after '{row['after']}'" if row.get("after") else f"{row['time']} {row['days']}"
+    when = f"after '{row['after']}'" if row.get("after") else f"{row['window']} {row['days']}"
     return (f"  {row['name']}  [{when}, {state}]\n"
             f"      {row['command']}\n      next {next_text(row)}; {tail}")
 
@@ -333,19 +333,27 @@ def cmd_schedule(args) -> int:
             if after and args.days:
                 raise jobs.JobError("--days goes with --at: a job that runs after another "
                                     "runs whenever that one does")
+            if after and args.within is not None:
+                raise jobs.JobError("--within goes with --at: a job that runs after another "
+                                    "starts when that one has finished")
             job = jobs.add_job(name, cmd, at=args.at or "", days=args.days or "mon-fri",
-                               enabled=not args.disabled, after=after,
+                               enabled=not args.disabled, after=after, within=args.within,
                                replace=name if args.replace else None)
             _err(f"scheduled '{job.name}': {job.when_text()} -> "
                  f"Trade_Scanner_CLI {job.command_line()}")
-            warnings = [] if job.after else jobs.timing_warnings(job.time, job.days, job.argv)
+            spread = jobs.spread_minutes(job)
+            if spread:
+                a, b = jobs.window_text(job.time, spread).split("-")
+                _err(f"  It starts at a random moment between {a} and {b}, a different one "
+                     f"each time (--within).")
+            warnings = [] if job.after else jobs.timing_warnings(
+                job.time, job.days, job.argv, within=spread)
             for w in warnings:
                 _err(f"  note: {w}")
             if job.argv[:2] == ["refresh", "daily"]:
-                _err(f"  It starts within {jobs.REFRESH_START_SPREAD_MIN} minutes of that time "
-                     f"and runs in the app, which it opens minimized (or finds open) and "
-                     f"leaves open. The first run after a market close updates every "
-                     f"ticker's prices: about 2 hours. The app can be used meanwhile.")
+                _err("  It runs in the app, which it opens minimized (or finds open) and "
+                     "leaves open. The first run after a market close updates every "
+                     "ticker's prices: about 2 hours. The app can be used meanwhile.")
             _emit({"ok": True, "exit_code": 0, "job": job.to_dict(),
                    "task": jobs.task_path(job.name), "warnings": warnings})
         elif act == "list":
@@ -639,7 +647,7 @@ def build_parser() -> argparse.ArgumentParser:
                     "a toast and keeps a record (schedule runs NAME).")
     ss = sc.add_subparsers(dest="action", required=True)
     a = ss.add_parser("add", help="add (or with --replace, change) a job",
-                      usage="%(prog)s NAME (--at HH:MM [--days DAYS] | --after JOB) "
+                      usage="%(prog)s NAME (--at HH:MM [--within MIN] [--days DAYS] | --after JOB) "
                             "[--disabled] [--replace] COMMAND ...",
                       epilog='examples: schedule add "Momo sweep" --at 17:30 '
                              '--days mon-fri scan --preset "breakout"; '
@@ -654,6 +662,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--days", default=None,
                    help="mon-fri (default), daily, weekdays, weekends, "
                         "mon,wed,fri, ...")
+    _within_arg(a)
     a.add_argument("--disabled", action="store_true", help="add it switched off")
     a.add_argument("--replace", action="store_true",
                    help="change the existing job of this name")
@@ -662,9 +671,11 @@ def build_parser() -> argparse.ArgumentParser:
         "daily-refresh", help="schedule the daily data refresh (what the app does at "
                               "launch) - a shortcut for: schedule add \"Daily refresh\" "
                               "--at HH:MM refresh daily",
-        epilog="example: schedule daily-refresh --at 17:05")
+        epilog="examples: schedule daily-refresh --at 17:05; "
+               "schedule daily-refresh --at 23:30 --within 90 --days daily")
     dr.add_argument("--at", required=True, help="local time, 24-hour HH:MM")
     dr.add_argument("--days", default="mon-fri", help="mon-fri (default), daily, ...")
+    _within_arg(dr)
     dr.add_argument("--name", default="Daily refresh", help='the job\'s name (default '
                                                             '"Daily refresh")')
     dr.add_argument("--no-sweeps", action="store_true",
@@ -700,7 +711,16 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-_ADD_VALUE_OPTS = ("--at", "--after", "--days")
+def _within_arg(p) -> None:
+    from .jobs import MAX_START_WINDOW_MIN, REFRESH_START_SPREAD_MIN
+    p.add_argument("--within", type=int, default=None, metavar="MIN",
+                   help="start at a random moment in the MIN minutes after --at, a different "
+                        "one each time, so no site is asked at the same minute every night "
+                        f"(10.0.1; 0 to {MAX_START_WINDOW_MIN}; 0 = exactly on time; default "
+                        f"{REFRESH_START_SPREAD_MIN} for a refresh, 0 for anything else)")
+
+
+_ADD_VALUE_OPTS = ("--at", "--after", "--days", "--within")
 
 
 def split_job_command(argv: list) -> tuple:

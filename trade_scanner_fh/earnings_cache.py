@@ -185,7 +185,8 @@ def save_source_dates(df: pd.DataFrame) -> None:
     )
 
 
-def record_source_dates(rows: list[dict], source: str) -> None:
+def record_source_dates(rows: list[dict], source: str,
+                        withdrawn: dict | None = None) -> None:
     """Upsert this source's ``(ticker, last, next)`` observations.
 
     Keyed on ``(ticker, source)``, so a nasdaq sweep can never overwrite what
@@ -194,6 +195,10 @@ def record_source_dates(rows: list[dict], source: str) -> None:
     A NULL date does not erase a known one, mirroring `_collapse_by_ticker`:
     finviz writes only a forward date, and NaT there means "this fill didn't
     learn it", never "it was cleared".
+
+    10.0.1 (BUG-10.0.1-01): what a source took back itself is named in
+    ``withdrawn``, ``{ticker: last_earnings it no longer lists}``. That date is
+    dropped from this source's row, and only when it is still the one stored.
     """
     if not rows:
         return
@@ -217,6 +222,10 @@ def record_source_dates(rows: list[dict], source: str) -> None:
             safe_store.hold(path, new_df, f"{path.name} can't be read")
             return
         new_df = safe_store.with_held(path, new_df)
+        if withdrawn and base is not None and not base.empty:
+            gone = (base["source"].astype(str) == source) & (
+                base["last_earnings"] == pd.to_datetime(base["ticker"].map(withdrawn)))
+            base.loc[gone, "last_earnings"] = pd.NaT
         if base is not None and not base.empty:
             combined = pd.concat([base, new_df], ignore_index=True)
         else:
@@ -318,19 +327,21 @@ def _collapse_by_ticker(combined: pd.DataFrame) -> pd.DataFrame:
 
 
 def _merge_and_save(new_rows: list[dict], existing: pd.DataFrame | None,
-                    *, source: str | None = None):
+                    *, source: str | None = None,
+                    withdrawn: dict | None = None):
     """Merge new earnings rows with existing cache and save.
 
     Audit 2026-08-16 (F4): also records the rows in the per-source store when
     ``source`` is given, so the reconciler can tell whose date is whose. The
     consumer-file write is unchanged, which keeps a fill's result visible
-    immediately even before the reconcile that follows it.
+    immediately even before the reconcile that follows it. ``withdrawn``: see
+    `record_source_dates`.
     """
     if not new_rows:
         return
     if source:
         try:
-            record_source_dates(new_rows, source)
+            record_source_dates(new_rows, source, withdrawn)
         except Exception as exc:      # never let provenance break a fill
             log.warning("per-source date record failed for %s: %s",
                         source, exc)

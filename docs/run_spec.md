@@ -51,7 +51,7 @@ Trade_Scanner_CLI refresh TARGET [options] | refresh status | refresh stop      
 | `scan` | Runs the spec. Writes the results and a run report, and prints the report (JSON) to stdout. Progress goes to stderr. `--preset NAME` (9.1.0) runs a saved preset as it stands: the same as a spec that is only `{"spec_version": 1, "base": {"preset": NAME}}`, with results defaulting to `<preset>_results.csv` in the current folder. `--toast` shows a Windows notification with the result. `--styled` (9.2.0) also writes `<results>.tsfh.parquet` beside the results: every column, including the hidden ones behind the app's red-on-fail cells, match colours and Chg, so the app's Runs tab opens the run styled. |
 | `validate` | Resolves and checks the spec without scanning, and prints the periods it would scan and the resolved settings. |
 | `describe` | Prints every filter family, setting, range, default and output column as JSON. This is how a program (or an LLM) finds out what it can set. |
-| `schedule` | (9.1.0) Runs any of these commands (or `backtest`, or `refresh`) at set times through Windows Task Scheduler, with a toast and a record of each run. See the README's *Scheduled jobs and toasts*. 9.4.0: `schedule daily-refresh --at HH:MM [--days DAYS] [--name NAME] [--no-sweeps] [--allow-bulk] [--replace]` schedules the daily refresh. 9.5.0: `schedule progress` prints what every running job is doing (JSON on stdout: step, done, total); `--window` opens the progress window. |
+| `schedule` | (9.1.0) Runs any of these commands (or `backtest`, or `refresh`) at set times through Windows Task Scheduler, with a toast and a record of each run. See the README's *Scheduled jobs and toasts*. 9.4.0: `schedule daily-refresh --at HH:MM [--days DAYS] [--name NAME] [--no-sweeps] [--allow-bulk] [--replace]` schedules the daily refresh. 10.0.1: `--within MIN` with `--at` starts any job at a random moment in the MIN minutes after its time (0 to 720; 0 = exactly on time; default 45 for a refresh, 0 for anything else); `schedule list` has `window`, `start_by` and `waiting` for it. 9.5.0: `schedule progress` prints what every running job is doing (JSON on stdout: step, done, total); `--window` opens the progress window. |
 | `refresh` | (9.4.0) The app's data refreshes, with no window. **Writes the data folder.** See [Data refreshes](#data-refreshes-940) below. 9.5.0: `schedule add NAME --after JOB ...` runs a job when another has finished, and skips it when that one failed or was stopped |
 
 The same commands can be typed in the app's **Command** tab (9.2.0); there a
@@ -158,7 +158,7 @@ is due (`--no-sweeps` leaves it out). `--force` runs a step that isn't due.
   it is closed and which stays open afterwards. The job watches, and runs the
   refresh itself if the app doesn't come up or ends on the way (`without_app` in
   the run's record). `--no-handoff` keeps the app out of it. A job starts up to
-  45 minutes after its time. When the app is closed it first asks "Run it
+  45 minutes after its time (`schedule ... --within MIN` changes that, 10.0.1). When the app is closed it first asks "Run it
   minimized", "Open the app" or "Cancel this run" (60 seconds without an answer:
   minimized); `--no-prompt` in the job's command turns that off. A typed
   `refresh` never asks and never opens the app. Refresh jobs may run up to 72

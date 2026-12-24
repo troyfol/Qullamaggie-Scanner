@@ -1673,6 +1673,11 @@ EARNINGS_REFRESH_UNCAPTURED_FRESH_DAYS = 21
 # report; a date further ahead of the newest captured one is another quarter,
 # whichever source it comes from, a passed schedule included.
 EARNINGS_SAME_REPORT_DAYS = 20
+# 10.0.1 (BUG-10.0.1-01): an estimated date Nasdaq withdrew after it had passed,
+# with a new one at most this much later, was moved on: there was no report. Of
+# 735 such dates in the sweeps of 2026-08 to 2026-12, 22 were real reports. A
+# date withdrawn WITHOUT a new one was real 7 times in 10, so it is kept.
+EARNINGS_MOVED_DATE_DAYS = 30
 # How long a scheduled date that passed without a report keeps a ticker due.
 EARNINGS_PASSED_DATE_DAYS = 120
 # 10.0.1 (BUG-10.0.0-04): companies no calendar follows. The newest report date

@@ -99,7 +99,7 @@ def calendar(tmp_parquets, monkeypatch):
         return got
     monkeypatch.setattr(nasdaq_fill, "fetch_calendar_day", fetch)
     monkeypatch.setattr(earnings_cache, "_merge_and_save",
-                        lambda rows, existing, source=None: c.saved.extend(rows))
+                        lambda rows, existing, **k: c.saved.extend(rows))
     monkeypatch.setattr(earnings_raw, "append_nasdaq_rows", lambda *a: None)
     monkeypatch.setattr(earnings_reconcile, "reconcile_earnings_dates", lambda **k: None)
     c.run = lambda **k: nasdaq_fill.bulk_fill_nasdaq(

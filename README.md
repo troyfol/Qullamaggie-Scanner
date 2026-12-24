@@ -40,6 +40,11 @@ features at a live order-entry platform.
   - **Put not-covered tickers on a source's skip list** straight from the
     finished-jobs window, or in the app under **Data → Not-Covered Tickers…**:
     one list per source, with the ones that never report ticked for you.
+  - **A random start for scheduled jobs.** Set how many minutes after its time a job
+    may start, in the app's form or with `--within MIN`: a different moment each
+    night, so no site sees a pattern.
+  - **A report date that Nasdaq moved on no longer counts as a report** in the
+    scans (Last Report Date, Days Since ER).
   - **Zacks is asked for share classes under its own name** (BRK.B, not BRK-B).
   - **The progress window stays open** until its job is over.
 - **New in v10.0.0** — see the
@@ -989,7 +994,7 @@ variable at the copy.
 | `validate --spec FILE` | Resolves the spec exactly as a scan would (defaults, then a base preset, then the spec's own keys) and checks it against the registry. Prints the resolved settings, the periods it would scan and the newest date in the price cache. Scans nothing. | Nothing |
 | `scan (--spec FILE \| --preset NAME) [--out FILE] [--allow-writes] [--quiet] [--styled] [--toast] [--label TEXT]` | Runs the scan. Results go to `--out` (or the spec's `output.path`, else `<spec>_results.csv`) as `.csv`, `.xlsx` (a sheet per period), `.parquet` or `.json`; the run report goes to stdout and beside the results as `<results>.report.json`. **9.1.0:** `--preset` runs a saved preset as it stands, with no spec file (results default to `<preset>_results.csv` in the current folder); `--toast` shows a Windows notification with the result. **9.2.0:** `--styled` also writes `<results>.tsfh.parquet`, the in-app file the Runs tab opens styled. | The results file and its report (and the in-app file with `--styled`) |
 | `backtest --config FILE [--out DIR] [--quiet] [--toast] [--label TEXT]` | Runs a backtest: point-in-time scans at past dates, then what followed. See [Backtesting](#backtesting-v900). | Its output folder and the ledger beside it |
-| `schedule add\|list\|remove\|enable\|disable\|run\|runs\|sync\|daily-refresh …` | **9.1.0.** Runs any of the commands above at set times through Windows Task Scheduler. See [Scheduled jobs and toasts](#scheduled-jobs-and-toasts-v910). **9.4.0:** `daily-refresh --at HH:MM` schedules the daily refresh. **9.4.1:** `--no-prompt` (no start window). **9.5.0:** `progress [--window]` says what is running (or opens the progress window). | Its job list (`scheduled_jobs.json`) and the Task Scheduler tasks; each run's record in `job_runs/` |
+| `schedule add\|list\|remove\|enable\|disable\|run\|runs\|sync\|daily-refresh …` | **9.1.0.** Runs any of the commands above at set times through Windows Task Scheduler. See [Scheduled jobs and toasts](#scheduled-jobs-and-toasts-v910). **9.4.0:** `daily-refresh --at HH:MM` schedules the daily refresh. **9.4.1:** `--no-prompt` (no start window). **10.0.1:** `--within MIN` (a random start). **9.5.0:** `progress [--window]` says what is running (or opens the progress window). | Its job list (`scheduled_jobs.json`) and the Task Scheduler tasks; each run's record in `job_runs/` |
 | `refresh daily\|universe\|ohlcv\|…\|status\|stop` | **9.4.0.** The app's data refreshes without the window; `daily` is what the app does at launch. See [Data refreshes without the app](#data-refreshes-without-the-app-940). | The data stores (it holds the app's one-copy guard; while the app is open it hands the refresh to the app) |
 
 `--version` prints the version. Progress goes to **stderr**; the JSON result
@@ -1126,6 +1131,7 @@ still going after 24 hours is stopped (a refresh job: 72 hours, since 9.4.1).
 ```text
 Trade_Scanner_CLI schedule add "Evening sweep" --at 17:30 --days mon-fri scan --preset "breakout 1d-6m"
 Trade_Scanner_CLI schedule add "Weekly study" --at 06:00 --days sat backtest --config C:\Scans\study.json
+Trade_Scanner_CLI schedule daily-refresh --at 23:30 --within 90 --days daily   # between 23:30 and 01:00
 Trade_Scanner_CLI schedule add "Morning scan" --after "Daily refresh" scan --preset "breakout 1d-6m"
 Trade_Scanner_CLI schedule list                    # every job, its next start and last result
 Trade_Scanner_CLI schedule run "Evening sweep"     # start it now, exactly as a scheduled start
@@ -1141,6 +1147,13 @@ Trade_Scanner_CLI schedule sync                    # re-register every job (afte
   wraps (`fri-mon`). `--disabled` adds a job switched off; `--replace` changes
   the job of that name. Everything after the job's name and options is the
   command it runs (put `--` before it if you like).
+- **A random start (10.0.1).** `--within 90`, or *Random start within* in the form,
+  starts the job at a random moment in the 90 minutes after its time, a
+  different one each time, so no web site is asked at the same minute every
+  night. 0 to 720 minutes; 0 starts it exactly on time. Without it, a refresh
+  has 45 minutes and every other job starts on time. The list shows both ends
+  (`23:30-01:00`), and *any moment, by 01:00* while the start is still to come.
+  Windows picks the moment; *Run now* starts at once.
 - **One after another (9.5.0).** `--after "Daily refresh"` instead of `--at`
   runs the job when that one has finished; in the form, *When: After another
   job has finished*. It starts when **all** of the first job has ended, so on
@@ -1289,7 +1302,8 @@ Trade_Scanner_CLI schedule daily-refresh --at 17:05
 
 That schedules **the daily refresh** for 17:05 on weekdays (`--days` changes
 that). It starts at a different time every day, up to 45 minutes later, so that
-no site is asked at the same second every night. It does **what the app does
+no site is asked at the same minute every night (`--within MIN` changes the 45,
+10.0.1). It does **what the app does
 when you open it**:
 
 1. the store passes;
@@ -1454,7 +1468,7 @@ the app's one-copy guard for the whole run:
 **When to schedule it.** The first refresh after a market close updates every
 ticker's prices, which takes about 2 hours; the app can be used meanwhile.
 `schedule add` / `daily-refresh` and the form warn about two bad times (New York
-time; they count the 45 minutes a start may be later):
+time; they count how much later a random start may be):
 
 - **Before 17:00 on a weekday:** today's bar isn't settled, so the update
   stops at the previous session.
@@ -1977,7 +1991,9 @@ Every refresh works this out again, after the report dates are up to date.
 2. **Due**, if one of these is true:
    - there is no reported quarter on file;
    - a source has a report date that is newer than the newest report on file. A
-     scheduled date that has passed counts, whichever source it came from.
+     scheduled date that has passed counts, whichever source it came from. One
+     that Nasdaq moved on doesn't (10.0.1): the passed day no longer names the
+     company, and a new date follows within 30 days.
 3. **Overdue without a date** (10.0.1): no calendar has a coming report, and the
    next one is more than two weeks late by the company's own rhythm (a quarter,
    a half-year). Up to 50 a night, most traded first, and each at most every two
@@ -4869,7 +4885,7 @@ never touched by a rebuild.
 | `sector_industry.parquet` | DataFrame | finviz quote-page header (attribute sweep, earnings fills, revisions sweep) | **v9.0.0.** `symbol, sector, industry, fetched_at`; newest wins; a row with neither is a "checked, none listed" marker (funds) that never erases known values |
 | `sector_overrides.csv` | CSV | You (right-click → Set sector / industry…, Data → Sector / Industry Overrides…, or by hand) | **v9.0.0.** `ticker,sector,industry` (blank = keep the scraped value; `#` comments allowed). Wins over every scraped value; global, never in a preset, never written by a fill |
 | `filter_favorites.json` | JSON | The ☆ on a filter row | **v9.0.0.** Favorite row keys, shared by every preset and never saved in one |
-| `scheduled_jobs.json` | JSON | `jobs.py` (`Trade_Scanner_CLI schedule`, Scans → Schedule… → Background jobs) | **9.1.0.** The background jobs of this data folder: name, the command (`argv`), time, days, on / off. An unreadable file is reported, never silently replaced. Each job is a Task Scheduler task under `\Trade Scanner FH\store-<id>\` |
+| `scheduled_jobs.json` | JSON | `jobs.py` (`Trade_Scanner_CLI schedule`, Scans → Schedule… → Background jobs) | **9.1.0.** The background jobs of this data folder: name, its random start (`within`, minutes, 10.0.1; absent = the default), the command (`argv`), time, days, on / off. An unreadable file is reported, never silently replaced. Each job is a Task Scheduler task under `\Trade Scanner FH\store-<id>\` |
 | `refresh_state.json` | JSON | The app's launch and `refresh` (9.4.0) | When the OHLCV update, the Nasdaq sweep and the weekly Finviz sweep last ran, for THIS data folder (the app also keeps its old registry values) |
 | `refresh_status.json`, `refresh_stop.request` | JSON / text | A running `refresh` | What it is doing (the app's "already running" message, `refresh status`); a request to stop it |
 | `refresh_requests/*.json` | JSON | A refresh that found the app open, or a scheduled one (10.0.0) | **9.4.0.** The command handed to the app, which runs it and removes the file. 10.0.0: beside it the app's answer to the job that watches (running / done / closed), removed when the job has read it |
@@ -5008,7 +5024,7 @@ data directory.
 
 ## Testing
 
-Test suite at `trade_scanner_fh/tests/`: **4,504 tests, all passing** for
+Test suite at `trade_scanner_fh/tests/`: **4,573 tests, all passing** for
 v10.0.1 (3,543 at v9.0.0). v9.0.0 added about 960 across the filter registry (a drift guard, a
 property test that the funnel stage and the Display Only flag always agree,
 and parity fixtures generated by the real v8.2.0 code), every new family
@@ -5089,6 +5105,8 @@ client's rate limiter).
 | `test_v96_ohlcv_session.py` | **9.6.0.** The empty-price check judges the session the update aimed for (the 2026-12-15 night), nothing after it is written, the split / dividend re-anchor still happens, a priced re-send repairs an empty bar |
 | `test_v97_empty_bars.py` | **9.7.0.** Bars that came back without a price: which count as missing, the second try (test a few, most-traded first), the launch gates, a background job's 15-minute tries and how they end |
 | `test_v1001_due.py` | **10.0.1.** Who gets an earnings update: ADRs at Finviz only, companies no calendar follows (their own rhythm, a night's share), and new quarters counted apart from data, in the engine, the weekly sweep, the app and the reports |
+| `test_v1001_moved_dates.py` | **10.0.1.** A report date that Nasdaq moved on is no report: what counts as moved, days that weren't read, other sources' dates, real reports, the due rule and what the scans read |
+| `test_v1001_start_window.py` | **10.0.1.** A job's random start: the task, the job list, waiting for it past midnight, the notes about bad times, `--within`, the form and the table |
 | `test_v1001_not_covered.py` | **10.0.1.** Not-covered tickers of a run and in the app, the list with the ticks, adding by hand (two programs at once, an unreadable file, a running refresh), the app taking changes over, share classes at Zacks, the progress window staying open |
 | `test_v100_scheduled_app.py` | **10.0.0.** A scheduled refresh in the app: opened minimized, handed over and watched, the job doing it when the app can't, closing the app on the way, a second start, the spread start time, renewing old tasks |
 | `test_v100_prices.py` | **10.0.0.** The price update: a request without an answer is a failure, a lost connection is waited for, a second try, when an update is finished, empty days filled from quotes and hourly prices |
@@ -5420,7 +5438,7 @@ sector / industry.
 | `cli.py` + `launch_cli.py` | `Trade_Scanner_CLI`: scan / validate / describe / backtest |
 | `tickers.py`, `lookup_core.py`, `skiplists.py`, `export_safety.py` | The ticker parser, lookup report, skip-list manager and formula neutraliser, moved out of `gui/` (re-exported from their old homes) |
 | `single_instance.py` | One running app per data folder (a named mutex). 9.1.0: `hold()` (a writing command-line run takes it for its whole run) and `held_elsewhere()` (a probe that never creates it) |
-| `jobs.py` (9.1.0) | Background jobs: the job list, checking a job's command, Task Scheduler through `schtasks` (one folder per data folder), the runner a task starts (`Trade_Scanner_FH.exe --run-job NAME`, branched off in `launch_scanner.py` before Qt), run records; 9.4.1: the start window's choice and starting the app (`start_choice`, `launch_app`), 72 hours for refresh tasks. 9.5.0: a job that runs after another (`follow`). 10.0.0: a scheduled refresh handed to the app, opened minimized, and watched (`hand_to_app`), the start spread over 45 minutes, renewing tasks an older version registered (`needs_sync`) |
+| `jobs.py` (9.1.0) | Background jobs: the job list, checking a job's command, Task Scheduler through `schtasks` (one folder per data folder), the runner a task starts (`Trade_Scanner_FH.exe --run-job NAME`, branched off in `launch_scanner.py` before Qt), run records; 9.4.1: the start window's choice and starting the app (`start_choice`, `launch_app`), 72 hours for refresh tasks. 9.5.0: a job that runs after another (`follow`). 10.0.0: a scheduled refresh handed to the app, opened minimized, and watched (`hand_to_app`), the start spread over 45 minutes, renewing tasks an older version registered (`needs_sync`). 10.0.1: a job's own random start (`within`) |
 | `app_show.py` (10.0.0) | A second start brings the open copy forward instead of saying it is running |
 | `runfile.py` (9.2.0) | In-app run files (`.tsfh.parquet`): every column of every period, hidden ones JSON-encoded with type tags, the report and settings in the parquet metadata |
 | `runs_index.py` (9.2.0) | What the Runs tab lists: discovery, grouping a run's files, ticker search, the default folders |
@@ -5531,6 +5549,24 @@ of whether the sweep ever runs.
   had data. The summary, the notification, the finished-jobs window (with the
   tickers), the app's log and its progress bars say how many tickers got a new
   quarter. The weekly sweep tells new quarters from corrected ones.
+
+- **A report date that Nasdaq moved on is no report.** Nasdaq lists an estimated
+  date, and when that passes without a report puts a new one in its place, a
+  week later as a rule. The app kept the passed one as the last report: BHP
+  "reported" on 2026-12-22, so Days Since ER was wrong, its latest quarter was
+  empty, and it was asked about every night for three weeks. The date goes when
+  Nasdaq's next calendar shows that it moved. Of 735 such dates since August, 22
+  were real reports, and those keep their date once a source has their numbers. A
+  date withdrawn without a new one stays, because most of those were real.
+
+**Scheduled jobs**
+
+- **A random start you can set.** A refresh has started up to 45 minutes after its
+  time since 10.0.0. Now each job has its own number of minutes (0 to 720): *Random
+  start within* in the form, `--within MIN` on the command line. Scans and
+  backtests can have one too. The jobs' list shows from when to when, and says
+  *any moment, by 01:00* while a start is still to come. The notes about bad times of
+  day count it. See [Scheduled jobs and toasts](#scheduled-jobs-and-toasts-v910).
 
 **Skip lists**
 
@@ -7400,6 +7436,11 @@ These are properties the codebase depends on. Breaking any one is a regression w
 114. **Who a source is asked about is one rule** (10.0.1): `Run.left_out` in the
     engine, `_auto_skip_set` in the app, both from
     `config.EARNINGS_ADR_SOURCES`.
+115. **An empty date means "not learned", never "taken back"** (10.0.1). A source's
+    known date is dropped only by naming it: `earnings_cache.record_source_dates(…,
+    withdrawn=…)`, which the Nasdaq sweep does for dates that moved on
+    (`nasdaq_fill._moved_on`). It needs both: the day was read again without the
+    ticker, and a new date is listed within `EARNINGS_MOVED_DATE_DAYS`.
 
 ---
 
