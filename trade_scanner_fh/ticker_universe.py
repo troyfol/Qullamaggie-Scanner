@@ -17,6 +17,7 @@ Public API:
 
 import ftplib
 import io
+import json
 import logging
 import re
 import time
@@ -28,7 +29,7 @@ import pandas as pd
 import requests
 import yfinance as yf
 
-from . import config
+from . import config, net
 
 log = logging.getLogger("scanner.universe")
 
@@ -124,7 +125,9 @@ def _parse_nasdaqtraded(text: str) -> pd.DataFrame:
         footer = lines.pop()
         log.info("FTP nasdaqtraded.txt footer: %s", footer.strip())
 
-    df = pd.read_csv(io.StringIO("\n".join(lines)), sep="|", dtype=str)
+    # keep_default_na: NA is a ticker (Nano Labs), not an empty cell (10.0.0).
+    df = pd.read_csv(io.StringIO("\n".join(lines)), sep="|", dtype=str,
+                     keep_default_na=False)
     df.columns = [c.strip() for c in df.columns]
     log.info("FTP nasdaqtraded.txt: %d rows parsed", len(df))
 
@@ -152,7 +155,9 @@ def _parse_listed_file(text: str, source_label: str) -> pd.DataFrame:
     if lines and lines[-1].startswith("File Creation Time"):
         lines.pop()
 
-    df = pd.read_csv(io.StringIO("\n".join(lines)), sep="|", dtype=str)
+    # keep_default_na: NA is a ticker (Nano Labs), not an empty cell (10.0.0).
+    df = pd.read_csv(io.StringIO("\n".join(lines)), sep="|", dtype=str,
+                     keep_default_na=False)
     df.columns = [c.strip() for c in df.columns]
     log.info("FTP %s: %d rows parsed", source_label, len(df))
 
@@ -171,38 +176,49 @@ def _parse_listed_file(text: str, source_label: str) -> pd.DataFrame:
     return out
 
 
+_sleep = time.sleep
+
+
+def _try(what: str, fetch):
+    """`fetch()`, a few times: one hiccup shouldn't cost a source. None when
+    it never answered; the last failure is in the log."""
+    tries = int(config.UNIVERSE_SOURCE_TRIES)
+    for n in range(1, tries + 1):
+        try:
+            return fetch()
+        except Exception as exc:                          # noqa: BLE001
+            # Without internet another try is only a wait.
+            if n == tries or (net.is_connection_error(exc) and not net.online()):
+                log.exception("Failed to fetch %s (tried %d time(s))", what, n)
+                return None
+            waits = config.UNIVERSE_SOURCE_RETRY_SEC
+            wait = waits[min(n, len(waits)) - 1]
+            log.warning("%s failed (%s); again in %s s", what, exc, wait)
+            _sleep(wait)
+    return None
+
+
+_FTP_FILES = (("nasdaqtraded.txt", "nasdaq_ftp_traded"),
+              ("nasdaqlisted.txt", "nasdaq_ftp_listed"),
+              ("otherlisted.txt", "nasdaq_ftp_other"))
+
+
 def _fetch_nasdaq_ftp() -> pd.DataFrame:
-    """Download all three FTP files, parse, and merge into one DataFrame."""
-    frames = []
-
-    # nasdaqtraded.txt — the master file
-    try:
-        text = _download_ftp_file("nasdaqtraded.txt")
-        traded = _parse_nasdaqtraded(text)
-        frames.append(traded)
-    except Exception:
-        log.exception("Failed to fetch/parse nasdaqtraded.txt")
-
-    # nasdaqlisted.txt
-    try:
-        text = _download_ftp_file("nasdaqlisted.txt")
-        listed = _parse_listed_file(text, "nasdaq_ftp_listed")
-        frames.append(listed)
-    except Exception:
-        log.exception("Failed to fetch/parse nasdaqlisted.txt")
-
-    # otherlisted.txt
-    try:
-        text = _download_ftp_file("otherlisted.txt")
-        other = _parse_listed_file(text, "nasdaq_ftp_other")
-        frames.append(other)
-    except Exception:
-        log.exception("Failed to fetch/parse otherlisted.txt")
-
-    if not frames:
-        return pd.DataFrame()
-
-    merged = pd.concat(frames, ignore_index=True)
+    """Download all three FTP files, parse, and merge into one DataFrame. The
+    ones that could not be read are named in `.attrs["failed"]` (10.0.0)."""
+    frames, failed = [], []
+    for filename, label in _FTP_FILES:
+        def fetch(filename=filename, label=label):
+            text = _download_ftp_file(filename)
+            return _parse_nasdaqtraded(text) if label == "nasdaq_ftp_traded" \
+                else _parse_listed_file(text, label)
+        got = _try(filename, fetch)
+        if got is None:
+            failed.append(label)
+        else:
+            frames.append(got)
+    merged = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    merged.attrs["failed"] = failed
     return merged
 
 
@@ -235,10 +251,11 @@ def _read_capped(resp, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
-def _fetch_github_tickers() -> set[str]:
-    """Download the all_tickers.txt file from GitHub."""
+def _fetch_github_tickers() -> Optional[set]:
+    """The all_tickers.txt file from GitHub; None when it can't be had."""
     log.info("GitHub: downloading all_tickers.txt ...")
-    try:
+
+    def fetch():
         resp = requests.get(
             config.GITHUB_TICKERS_URL,
             headers=_HTTP_HEADERS, timeout=30, stream=True,
@@ -251,17 +268,15 @@ def _fetch_github_tickers() -> set[str]:
         }
         log.info("GitHub: %d tickers downloaded", len(tickers))
         return tickers
-    except Exception:
-        log.exception("Failed to fetch GitHub tickers")
-        return set()
+    return _try("GitHub tickers", fetch)
 
 
 # ============================================================================
 # Source 3: SEC EDGAR
 # ============================================================================
 
-def _fetch_sec_edgar() -> set[str]:
-    """Download SEC EDGAR company_tickers.json.
+def _fetch_sec_edgar() -> Optional[set]:
+    """Download SEC EDGAR company_tickers.json. None when it can't be had.
 
     SEC's fair-access policy returns 403 Forbidden for generic User-Agents,
     so EDGAR requires a real contact email (see config.get_sec_user_agent).
@@ -277,7 +292,8 @@ def _fetch_sec_edgar() -> set[str]:
         )
         return set()
     log.info("SEC EDGAR: downloading company_tickers.json ...")
-    try:
+
+    def fetch():
         resp = requests.get(
             config.SEC_TICKERS_URL,
             headers={
@@ -298,9 +314,7 @@ def _fetch_sec_edgar() -> set[str]:
         }
         log.info("SEC EDGAR: %d tickers downloaded", len(tickers))
         return tickers
-    except Exception:
-        log.exception("Failed to fetch SEC EDGAR tickers")
-        return set()
+    return _try("SEC EDGAR tickers", fetch)
 
 
 # ============================================================================
@@ -490,6 +504,62 @@ def _validate_via_yfinance(symbols: list[str]) -> tuple[set[str], set[str]]:
 # Public API
 # ============================================================================
 
+def _read_list(csv_path: Path) -> pd.DataFrame:
+    """The saved list. The symbol is read as it stands: NA is a ticker."""
+    return pd.read_csv(csv_path, converters={"symbol": str})
+
+
+# ── What each source gave (10.0.0) ──
+SOURCES_FILE = "universe_sources.json"       # beside universe.csv
+SOURCE_NAMES = {"nasdaq_ftp_traded": "Nasdaq's main list", "nasdaq_ftp_listed":
+                "Nasdaq's own listings", "nasdaq_ftp_other": "Nasdaq's other-exchange list",
+                "github": "the GitHub list", "sec_edgar": "the SEC's list"}
+
+
+def _read_sources(csv_path: Path) -> dict:
+    try:
+        d = json.loads(csv_path.with_name(SOURCES_FILE).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def incomplete_sources(csv_path: Optional[Path] = None) -> dict:
+    """`{source: why}` for the sources whose tickers in the saved list are the
+    previous ones, because they could not be read when it was made."""
+    d = _read_sources(csv_path if csv_path is not None else config.TICKER_CSV)
+    got = d.get("incomplete")
+    return dict(got) if isinstance(got, dict) else {}
+
+
+def _judge_sources(counts: dict, failed: dict, usual: dict, small: dict,
+                   *, now: Optional[datetime] = None) -> dict:
+    """Add to `failed` the sources that answered with much less than usual.
+    `small`: `{source: since when}`, updated here - one that stays that small for
+    UNIVERSE_SOURCE_ACCEPT_DAYS has simply become smaller."""
+    now = now or datetime.now()
+    share = float(config.UNIVERSE_SOURCE_MIN_SHARE)
+    for label, n in counts.items():
+        had = usual.get(label)
+        if label in failed:
+            continue
+        if not isinstance(had, int) or n >= had * share:
+            small.pop(label, None)
+            continue
+        try:
+            since = datetime.fromisoformat(small[label])
+        except (KeyError, TypeError, ValueError):
+            since = now
+            small[label] = now.isoformat(timespec="seconds")
+        if (now - since).days >= config.UNIVERSE_SOURCE_ACCEPT_DAYS:
+            small.pop(label, None)
+            log.warning("%s has held about %s tickers for %d days (%s before): taken as it is.",
+                        SOURCE_NAMES.get(label, label), f"{n:,}", (now - since).days, f"{had:,}")
+            continue
+        failed[label] = f"it held only {n:,} tickers, {had:,} before"
+    return failed
+
+
 def _load_previous_universe(csv_path: Path) -> set:
     """Symbols from the existing universe.csv, or an empty set if there is no
     file yet.
@@ -508,8 +578,7 @@ def _load_previous_universe(csv_path: Path) -> set:
     if not csv_path.exists():
         return set()
     try:
-        prev_df = pd.read_csv(csv_path)
-        return set(prev_df["symbol"].unique())
+        return set(_read_list(csv_path)["symbol"].unique())
     except Exception as exc:
         log.error(
             "Could not read the existing universe at %s (%s) — ABORTING the "
@@ -537,6 +606,7 @@ def universe_age_days(csv_path: Optional[Path] = None, *, today=None) -> Optiona
 def refresh_universe(
     force: bool = False,
     skip_validation: bool = False,
+    pause=None,
 ) -> pd.DataFrame:
     """
     Multi-source ticker universe refresh:
@@ -548,6 +618,9 @@ def refresh_universe(
       6. Save to config.TICKER_CSV
 
     If the CSV is fresh (< UNIVERSE_STALE_DAYS) and force=False, returns cached.
+    10.0.0: a list made while a source was missing is fresh for a day only.
+    `pause(seconds)` waits, and returns True to stop: with it, a lost internet
+    connection is waited out first.
     """
     csv_path: Path = config.TICKER_CSV
 
@@ -557,9 +630,15 @@ def refresh_universe(
         # this step a few seconds earlier than the week before ("6 days,
         # 23:59:52 old -- skipping refresh", 2026-12-19).
         days = universe_age_days(csv_path)
-        if days is not None and days < config.UNIVERSE_STALE_DAYS:
+        missing = incomplete_sources(csv_path)
+        if days is not None and days < (1 if missing else config.UNIVERSE_STALE_DAYS):
             log.info("Universe CSV is %d calendar day(s) old -- skipping refresh.", days)
-            return pd.read_csv(csv_path)
+            return _read_list(csv_path)
+        if missing:
+            log.info("The ticker list was made without %s: fetching it again.",
+                     ", ".join(SOURCE_NAMES.get(k, k) for k in missing))
+    if pause is not None:
+        net.wait_online(pause=pause)
 
     log.info("=" * 60)
     log.info("Ticker Universe Update Started")
@@ -574,6 +653,10 @@ def refresh_universe(
 
     # ── Source 1: NASDAQ FTP ──
     ftp_df = _fetch_nasdaq_ftp()
+    failed = {k: "it could not be read" for k in ftp_df.attrs.get("failed", ())}
+    counts: dict = {}
+    if not ftp_df.empty and "source" in ftp_df.columns:
+        counts = {str(k): int(v) for k, v in ftp_df["source"].value_counts().items()}
     ftp_count = 0
     if not ftp_df.empty:
         # Normalise symbols. Audit 2026-08-12 (EFF-10): vectorised `.str`
@@ -593,10 +676,18 @@ def refresh_universe(
 
     # ── Source 2: GitHub ──
     github_syms = _fetch_github_tickers()
+    if github_syms is None:
+        failed["github"], github_syms = "it could not be read", set()
+    elif github_syms:
+        counts["github"] = len(github_syms)
     github_syms = {_normalise_symbol(s) for s in github_syms}
 
     # ── Source 3: SEC EDGAR ──
     sec_syms = _fetch_sec_edgar()
+    if sec_syms is None:
+        failed["sec_edgar"], sec_syms = "it could not be read", set()
+    elif sec_syms:
+        counts["sec_edgar"] = len(sec_syms)
     sec_syms = {_normalise_symbol(s) for s in sec_syms}
 
     # ── Merge ──
@@ -632,6 +723,27 @@ def refresh_universe(
         combined = pd.concat([ftp_df, extra_df], ignore_index=True)
     else:
         combined = ftp_df.copy() if not ftp_df.empty else pd.DataFrame()
+
+    # ── A source that gave nothing, or far too little ──
+    # Its tickers stay as the last list had them. Those of Nasdaq's main list go
+    # first: that is where a ticker's exchange and its ETF mark come from.
+    before = _read_sources(csv_path)
+    usual, small = dict(before.get("counts") or {}), dict(before.get("small_since") or {})
+    failed = _judge_sources(counts, failed, usual, small)
+    if "nasdaq_ftp_traded" not in failed:       # it holds everything on this one
+        failed.pop("nasdaq_ftp_listed", None)
+    for label, why in failed.items():
+        log.warning("%s: %s; its tickers stay as they were.", SOURCE_NAMES.get(label, label), why)
+    if failed and combined.empty:
+        raise RuntimeError("No tickers obtained from any source.")
+    if failed and prev_syms:
+        prev_df = _read_list(csv_path)
+        if "source" in prev_df.columns:
+            mains = prev_df[prev_df["source"].isin(set(failed) & {"nasdaq_ftp_traded"})]
+            rest = prev_df[prev_df["source"].isin(set(failed) - {"nasdaq_ftp_traded"})]
+            parts = [d for d in (mains, combined, rest) if not d.empty]
+            combined = pd.concat(parts, ignore_index=True)
+            log.info("Kept %d rows of the previous list for them.", len(mains) + len(rest))
 
     if combined.empty:
         raise RuntimeError("No tickers obtained from any source.")
@@ -712,6 +824,14 @@ def refresh_universe(
     # fails to parse — matches the "atomic writes everywhere" invariant the
     # parquet caches already follow. This was the lone non-atomic CSV holdout.
     config.atomic_write_csv(out, csv_path, index=False)
+    try:
+        config.atomic_write_text(csv_path.with_name(SOURCES_FILE), json.dumps({
+            "written": datetime.now().isoformat(timespec="seconds"),
+            # What a source held when it was last read properly.
+            "counts": {**usual, **{k: n for k, n in counts.items() if k not in failed}},
+            "incomplete": failed, "small_since": small}, indent=1))
+    except OSError as exc:
+        log.warning("%s not written: %s", SOURCES_FILE, exc)
     log.info("Saved -> %s", csv_path)
 
     log.info("=" * 60)
@@ -738,4 +858,4 @@ def load_universe() -> pd.DataFrame:
         raise FileNotFoundError(
             f"No cached universe at {csv_path}. Run refresh_universe() first."
         )
-    return pd.read_csv(csv_path)
+    return _read_list(csv_path)

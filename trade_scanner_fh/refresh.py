@@ -442,12 +442,20 @@ def _passes(run: Run, st: Step):
 
 
 def _universe(run: Run, st: Step):
-    from .ticker_universe import refresh_universe
+    from .ticker_universe import SOURCE_NAMES, incomplete_sources, refresh_universe
     first = not Path(config.TICKER_CSV).exists()
-    df = refresh_universe(force=bool(run.opts.force or first), skip_validation=True)
+    df = refresh_universe(force=bool(run.opts.force or first), skip_validation=True,
+                          pause=run.stop_event.wait)
     run.reload_universe()
     st.counts = {"tickers": int(len(df)) if df is not None else 0}
     st.summary = f"{st.counts['tickers']:,} tickers" + (" (first download)" if first else "")
+    missing = incomplete_sources()        # 10.0.0
+    if missing:
+        names = ", ".join(SOURCE_NAMES.get(k, k) for k in missing)
+        st.counts["incomplete"] = sorted(missing)
+        st.status, st.summary = "warning", f"{st.summary}; without {names}"
+        run.warn(f"the ticker list was made without {names} ({'; '.join(missing.values())}): "
+                 f"its tickers stay as they were, and it is fetched again tomorrow")
 
 
 def last_bar_counts(health) -> Optional[dict]:

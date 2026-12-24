@@ -1118,6 +1118,16 @@ UNIVERSE_STALE_DAYS = 7
 # percent — delistings and new listings — so 25% is far above any legitimate
 # move while still catching a throttled validation pass.
 UNIVERSE_MAX_SHRINK_PCT = 25.0
+# 10.0.0 (BUG-9.7.2-12): the list is put together from five files. One that
+# can't be read (after UNIVERSE_SOURCE_TRIES tries), or that holds less than this
+# share of what it held last time, keeps its tickers from the previous list, and
+# the list is fetched again the next day instead of a week later. Without that
+# the SEC's file failing took some 3,100 tickers out for a week - well inside the
+# limit above.
+UNIVERSE_SOURCE_TRIES = 3
+UNIVERSE_SOURCE_RETRY_SEC = (10, 60)
+UNIVERSE_SOURCE_MIN_SHARE = 0.7
+UNIVERSE_SOURCE_ACCEPT_DAYS = 14
 
 # -- Reference / Benchmark Tickers ----------------------------------------
 # Always kept in OHLCV cache; used for RS calculations, never in scan results.
