@@ -634,6 +634,25 @@ def spot_fill_zacks(
 # Daily smart-refresh candidate selection (Phase 5 §5.1)
 # ──────────────────────────────────────────────────────────────────────
 
+def _newest_known_report(source_dates: Optional[pd.DataFrame], today: pd.Timestamp) -> dict:
+    """`{ticker: newest report date any source knows}`, up to `today`: a past
+    `last_earnings`, or a scheduled `next_earnings` that has come (and is no
+    older than EARNINGS_PASSED_DATE_DAYS)."""
+    if source_dates is None or source_dates.empty or "ticker" not in source_dates.columns:
+        return {}
+    oldest = today - pd.Timedelta(days=config.EARNINGS_PASSED_DATE_DAYS)
+    best: dict = {}
+    for col in ("last_earnings", "next_earnings"):
+        if col not in source_dates.columns:
+            continue
+        ts = pd.to_datetime(source_dates[col], errors="coerce")
+        ok = ts.notna() & (ts <= today) & (ts >= oldest)
+        for t, d in zip(source_dates.loc[ok, "ticker"].astype(str), ts[ok]):
+            if t not in best or d > best[t]:
+                best[t] = d
+    return best
+
+
 def find_smart_refresh_candidates(
     universe_symbols: list[str],
     blacklist: set[str],
@@ -641,6 +660,7 @@ def find_smart_refresh_candidates(
     today: Optional[pd.Timestamp] = None,
     history_df: Optional[pd.DataFrame] = None,
     dates_df: Optional[pd.DataFrame] = None,
+    source_dates_df: Optional[pd.DataFrame] = None,
 ) -> list[str]:
     """Return the subset of `universe_symbols` that look "earnings stale"
     — likely to have a reported quarter we haven't captured yet — and so
@@ -658,6 +678,13 @@ def find_smart_refresh_candidates(
       C. The ticker has no `last_earnings` in the calendar at all (nothing
          to reason about) AND our most-recent captured report is more than
          EARNINGS_REFRESH_NOCAL_STALE_DAYS (default 90) days old.
+
+    10.0.0 (BUG-9.7.2-08): for B, "last_earnings" is the newest report date
+    ANY source knows, and a scheduled date that has passed counts as one
+    (`source_dates_df`, the per-source store). Dillard's report of 2026-11-12
+    was scheduled, then vanished from the calendar, and nothing ever asked for
+    it. Such a date has to be more than EARNINGS_SAME_REPORT_DAYS after the
+    captured one, or it is that same report a few days off.
 
     Re-poll guard (applies to B and C, not A): a ticker whose last fetch
     (`updated_at`) is within EARNINGS_REFRESH_RECHECK_GUARD_DAYS (default
@@ -702,6 +729,8 @@ def find_smart_refresh_candidates(
         # Lazy import to avoid pulling earnings_cache at module load
         from .. import earnings_cache as ec
         dates_df = ec.load_earnings_cache()
+        if source_dates_df is None:
+            source_dates_df = ec.load_source_dates()
 
     # Per-ticker: latest *real* captured report (future rows excluded) and
     # latest fetch time (for the re-poll guard).
@@ -744,6 +773,9 @@ def find_smart_refresh_candidates(
             if isinstance(t, str) and t
         }
 
+    known = _newest_known_report(source_dates_df, today)
+    same_report = pd.Timedelta(days=config.EARNINGS_SAME_REPORT_DAYS)
+
     guard_cut = today - pd.Timedelta(days=config.EARNINGS_REFRESH_RECHECK_GUARD_DAYS)
     nocal_cut = today - pd.Timedelta(days=config.EARNINGS_REFRESH_NOCAL_STALE_DAYS)
     fresh_cut = today - pd.Timedelta(
@@ -765,6 +797,10 @@ def find_smart_refresh_candidates(
 
         le = last_earn.get(t)
         le_known = le is not None and not pd.isna(le)
+        other = known.get(t)
+        if other is not None and (not cap_known or other > captured + same_report) \
+                and (not le_known or other > le):
+            le, le_known = other, True
 
         # Uncaptured-fresh: the calendar shows a report newer than anything
         # we've captured AND that report is recent (within the fresh window).

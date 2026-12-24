@@ -1474,6 +1474,22 @@ SKIP_RECHECK_MAX = 500
 # leaves the list; one it still lacks is dated again. The attributes list had no
 # re-check at all: DDC (about $4.4M a day) was back on finviz and never asked.
 FINVIZ_NOT_FOUND_RECHECK_MAX = 300
+# 10.0.0 (BUG-9.7.2-11), asks.py: a ticker a source had nothing for is asked
+# again after these many days when something is to be expected (a report date
+# near today, or a new listing), and skip-listed after ASK_AGAIN_TIMES.
+SOURCE_ASKS_FILE = "source_asks.json"
+ASK_AGAIN_DAYS = (1, 3, 7, 14)
+ASK_AGAIN_TIMES = 5
+ASK_AGAIN_REPORT_DAYS = 45           # a report date this near counts
+ASK_AGAIN_NEW_DAYS = 200             # a price history that began this recently
+ASK_AGAIN_MAX_PER_RUN = 150          # of them in one refresh, most traded first
+# Skip-listed tickers that still trade and have a recent report on file from
+# another source are asked again, this many a night, most traded first (984 on
+# the Zacks list and 1,317 on the Finviz list when measured on 2026-12-23; the
+# weekly Finviz sweep covers the latter by itself).
+SKIP_DOUBT_AGE_DAYS = 30
+SKIP_DOUBT_REPORT_DAYS = 200
+ZACKS_DOUBT_MAX_PER_RUN = 40
 # Same defense for the other attacker-controllable upstreams (Imperva-fronted
 # Zacks; Finnhub). A legitimate page/response is tens of KB, so a 25 MB ceiling
 # never trips on real data but caps the memory + parse cost of a hostile or
@@ -1603,6 +1619,12 @@ EARNINGS_REFRESH_RECHECK_GUARD_DAYS = 5
 # forever. ~3 weeks comfortably covers slow finviz/zacks publication plus
 # weekends/holidays.
 EARNINGS_REFRESH_UNCAPTURED_FRESH_DAYS = 21
+# 10.0.0 (BUG-9.7.2-08): two report dates at most this far apart are the same
+# report; a date further ahead of the newest captured one is another quarter,
+# whichever source it comes from, a passed schedule included.
+EARNINGS_SAME_REPORT_DAYS = 20
+# How long a scheduled date that passed without a report keeps a ticker due.
+EARNINGS_PASSED_DATE_DAYS = 120
 
 # -- Market close (for the launch-time OHLCV "already current" gate) --------
 # US equity regular-session close. Used to decide whether the cached OHLCV

@@ -23,6 +23,7 @@ spec / CLI can read the same skip lists; `gui.blacklists` re-exports it.
 from __future__ import annotations
 
 import logging
+import time
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Optional
@@ -39,6 +40,13 @@ log = logging.getLogger("scanner.gui")
 # v9.0.0 (Phase 8): lives in `trade_scanner_fh.tickers` (Qt-free, shared
 # with the run spec / CLI); re-exported so every caller is unchanged.
 from .tickers import normalize_ticker  # noqa: E402,F401
+
+
+READ_ATTEMPTS = 4
+READ_BACKOFF_SEC = 0.4
+# Lists whose last read failed (their paths): saving one must not drop what is
+# on disk (10.0.0).
+_unread: set = set()
 
 
 class BlacklistManager:
@@ -90,10 +98,25 @@ class BlacklistManager:
         would abort launch with no GUI to report it."""
         if self.path.exists():
             try:
+                self._read_text()             # retries; the parser reads again
                 return self._load_txt_set()
             except Exception as exc:
                 log.warning("Failed to load %s: %s", self.label, exc)
+                _unread.add(str(self.path))   # 10.0.0: see `save_entries`
         return set()
+
+    def _read_text(self) -> str:
+        """The file's text, waiting out a short hold by another program."""
+        for attempt in range(READ_ATTEMPTS):
+            try:
+                return self.path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                raise
+            except OSError:
+                if attempt == READ_ATTEMPTS - 1:
+                    raise
+                time.sleep(READ_BACKOFF_SEC * (attempt + 1))
+        raise OSError(f"{self.path.name} unreadable")
 
     def save(self, tickers: set[str]) -> None:
         """Persist ``tickers`` to disk (atomic write via temp + rename).
@@ -113,9 +136,10 @@ class BlacklistManager:
         if not self.path.exists():
             return out
         try:
-            text = self.path.read_text(encoding="utf-8")
+            text = self._read_text()
         except Exception as exc:
             log.warning("Failed to load %s: %s", self.label, exc)
+            _unread.add(str(self.path))
             return out
         if self.fmt == "csv":
             for t in text.strip().split(","):
@@ -146,7 +170,18 @@ class BlacklistManager:
         self, entries: dict[str, tuple[Optional[date], str]],
     ) -> None:
         """Persist ticker → (added_on, reason). ``csv`` format drops metadata
-        (the universal blacklist is hand-edited and has no re-check rule)."""
+        (the universal blacklist is hand-edited and has no re-check rule).
+
+        10.0.0 (BUG-9.7.2-07): when this list could not be read earlier, the
+        caller's set lacks what is on disk, and writing it would throw that
+        away. The file is read again and its entries are kept; while it still
+        can't be read, nothing is written (OSError)."""
+        if str(self.path) in _unread and self.path.exists():
+            _unread.discard(str(self.path))
+            on_disk = self.load_entries()
+            if str(self.path) in _unread:
+                raise OSError(f"the {self.label} can't be read, so it isn't written either")
+            entries = {**on_disk, **entries}
         if self.fmt == "csv":
             config.atomic_write_text(
                 self.path, ", ".join(sorted(entries)),
@@ -218,7 +253,7 @@ class BlacklistManager:
         disk so a legacy set-based save doesn't reset every entry's age.
         """
         if self.fmt == "csv":
-            config.atomic_write_text(self.path, ", ".join(sorted(tickers)))
+            self.save_entries({t: (None, "") for t in tickers})
             return
         prior = self.load_entries()
         entries = {
@@ -226,6 +261,36 @@ class BlacklistManager:
             for t in tickers if t and t.strip()
         }
         self.save_entries(entries)
+
+
+def add_entries(path, label: str, reasons: dict, *, today: Optional[date] = None) -> int:
+    """Add `{ticker: reason}` to a per-source list, dated today, leaving every
+    other entry alone (10.0.0). An entry that is there keeps its reason and
+    gets today's date: the source was asked again. Returns how many are new.
+    Raises OSError when the list can't be read or written."""
+    mgr = BlacklistManager(path, label=label)
+    entries = mgr.load_entries()
+    day = today or date.today()
+    new = 0
+    for t, reason in reasons.items():
+        t = (t or "").strip()
+        if t:
+            new += t not in entries
+            entries[t] = (day, reason if t not in entries else (entries[t][1] or reason))
+    mgr.save_entries(entries)
+    return new
+
+
+def remove_entries(path, label: str, tickers) -> int:
+    """Take `tickers` off a per-source list; returns how many were on it."""
+    mgr = BlacklistManager(path, label=label)
+    entries = mgr.load_entries()
+    gone = [t for t in set(tickers) if t in entries]
+    if gone:
+        for t in gone:
+            entries.pop(t)
+        mgr.save_entries(entries)
+    return len(gone)
 
 
 def save_with_reasons(path, label: str, tickers, reasons: Optional[dict] = None) -> None:

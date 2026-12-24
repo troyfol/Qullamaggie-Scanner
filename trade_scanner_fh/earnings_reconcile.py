@@ -2,7 +2,8 @@
 
 Multi-source priority chain (current ordering):
 
-    last_earnings: nasdaq > yahoo > finviz > zacks > finnhub
+    last_earnings: nasdaq > yahoo > finviz > zacks > finnhub, among the
+                   sources that know the newest report (10.0.0)
     next_earnings: same chain. Finnhub future rows must NOT carry
                    report_date_proxy=True.
 
@@ -208,16 +209,25 @@ def _pick_last(
     ticker: str,
     lookups: dict[str, dict[str, tuple[pd.Timestamp, pd.Timestamp]]],
 ) -> tuple[Optional[pd.Timestamp], Optional[str]]:
-    """Walk _LAST_PRIORITY and return the first non-null last_earnings.
-    ``lookups`` is keyed by source name (one of the priority entries)."""
+    """The newest report any source knows, as the first source in
+    _LAST_PRIORITY gives it.
+    ``lookups`` is keyed by source name (one of the priority entries).
+
+    10.0.0 (BUG-9.7.2-08): the priority used to decide alone, so a calendar
+    that had lost a company's latest report (Nasdaq: DDS, GSHD) hid it from
+    every other source, for the date filters and for the due rule. Now the
+    priority chooses among the sources that know the newest report: dates up
+    to EARNINGS_SAME_REPORT_DAYS apart are the same one."""
+    found = []
     for src in _LAST_PRIORITY:
         entry = lookups.get(src, {}).get(ticker)
-        if entry is None:
-            continue
-        last_ts = entry[0]
-        if pd.notna(last_ts):
-            return pd.Timestamp(last_ts), src
-    return None, None
+        if entry is not None and pd.notna(entry[0]):
+            found.append((pd.Timestamp(entry[0]), src))
+    if not found:
+        return None, None
+    newest = max(ts for ts, _src in found)
+    same = pd.Timedelta(days=config.EARNINGS_SAME_REPORT_DAYS)
+    return next((ts, src) for ts, src in found if newest - ts <= same)
 
 
 def _pick_next(

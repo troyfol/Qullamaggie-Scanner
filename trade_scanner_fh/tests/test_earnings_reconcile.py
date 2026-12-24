@@ -198,17 +198,13 @@ def test_stale_yahoo_next_falls_through_to_zacks(tmp_parquets):
     z, y, aug = er.reconcile_earnings_dates(
         ["AAPL"], today=pd.Timestamp("2026-04-30"),
     )
-    # last comes from Yahoo (2026-01-29 last is still > 2025-10-30 last;
-    # wait — Yahoo's last is 2025-10-30, Zacks's is 2026-01-29. Yahoo
-    # outranks Zacks, so last=2025-10-30 from yahoo. next: Yahoo's
-    # 2025-12-15 fails > today filter, Zacks has no future → NaT.
-    # That's a mixed-source row but with only the "last" position
-    # filled and from a non-history source → classified as "y" (pure
-    # date-source passthrough).
-    assert (z, y, aug) == (0, 1, 0)
+    # 10.0.0 (BUG-9.7.2-08): Zacks knows a report three months newer than
+    # Yahoo's last one, so that is the last report, whatever the priority.
+    # next: Yahoo's 2025-12-15 is past, Zacks has no future one -> NaT.
+    assert (z, y, aug) == (1, 0, 0)
     df = ec.load_earnings_cache()
     aapl = df.loc[df["ticker"] == "AAPL"].iloc[0]
-    assert aapl["last_earnings"] == pd.Timestamp("2025-10-30")
+    assert aapl["last_earnings"] == pd.Timestamp("2026-01-29")
     assert pd.isna(aapl["next_earnings"])
 
 

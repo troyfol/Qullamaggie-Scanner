@@ -206,6 +206,13 @@ def _isolate_main_window(monkeypatch, tmp_path_factory):
     from trade_scanner_fh import safe_store as _ss
     monkeypatch.setattr(_ss, "BACKOFF_SEC", 0.0)
     _ss.forget()
+    from trade_scanner_fh import skiplists as _sl
+    monkeypatch.setattr(_sl, "READ_BACKOFF_SEC", 0.0)
+    _sl._unread.clear()
+    from trade_scanner_fh import asks as _asks
+    monkeypatch.setattr(_asks, "path",
+                        lambda: (state_dir if _cfg.DATA_DIR == _import_data_dir
+                                 else Path(_cfg.DATA_DIR)) / _cfg.SOURCE_ASKS_FILE)
     # 9.2.0: every finished window scan saves an in-app run file beside
     # DATA_DIR (gui/app_runs.py) - for a test that would be the package
     # folder or the shared pytest base folder. Each test gets its own.
