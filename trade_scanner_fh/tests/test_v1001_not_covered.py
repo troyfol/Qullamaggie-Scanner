@@ -99,6 +99,7 @@ def test_one_empty_look_does_not_close_the_window(win):  # noqa: F811
     a.begin("Prices")
     w = win()
     w.poll()
+    assert pw.EMPTY_LOOKS >= 3
     real, w._read = w._read, lambda: []
     for _ in range(3):                                   # never enough in a row
         for _ in range(pw.EMPTY_LOOKS - 1):
@@ -123,6 +124,7 @@ def test_a_file_being_replaced_is_read_a_moment_later(tmp_path, monkeypatch):
     p = tmp_path / "x.json"
     p.write_text(json.dumps({"id": "x"}), encoding="utf-8")
     real, calls = Path.read_text, []
+    assert jp.READ_TRIES >= 3, "one look more isn't enough: 2% of them came back empty"
 
     def busy(self, *a, **k):
         calls.append(1)
@@ -637,7 +639,7 @@ def test_the_finished_jobs_window_adds_to_the_real_list(_qapp, tmp_parquets, mon
 
 def test_a_run_that_cannot_be_read_still_has_its_card(_qapp, tmp_parquets, monkeypatch):
     from trade_scanner_fh.gui.report_window import RunCard
-    monkeypatch.setattr(nc, "of_run", lambda e: 1 / 0)
+    monkeypatch.setattr(nc, "of_run", lambda e: None.steps)     # a record not as expected
     assert RunCard(_run_entry({})).skip_buttons == {}
 
 

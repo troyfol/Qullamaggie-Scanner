@@ -126,6 +126,7 @@ is due (`--no-sweeps` leaves it out). `--force` runs a step that isn't due.
     with more than 25 and more than 1% of them isn't marked done (10.0.0);
   - days Yahoo's daily history has no prices for are filled from its quote
     service or hourly prices until its own arrive (10.0.0);
+  - a ticker you put on a skip list by hand is never asked about again (10.0.1);
   - a lost connection is waited for, up to 6 hours; a step silent for an hour is
     left behind with a warning (10.0.0);
   - a schema mismatch is refused.
@@ -138,6 +139,9 @@ is due (`--no-sweeps` leaves it out). `--force` runs a step that isn't due.
   `steps`, each with `name`, `title`, `status` (`ok` / `skipped` /
   `warning` / `failed` / `stopped`), `summary`, `counts` and `seconds`. Then
   `warnings`, plus `handed_off: true` when the app took the refresh over.
+  An earnings source's counts name in `not_covered` every ticker it has
+  nothing for, each with what it said (10.0.1); `failures` has the first 25 of
+  each kind.
   Progress goes to stderr, and every line also goes to
   `scanner_data/logs/refresh_<time>.log`.
 - **Exit codes:** 0 done (warnings included); 1 a step failed; 2 an invalid
