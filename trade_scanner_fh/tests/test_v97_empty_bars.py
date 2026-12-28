@@ -259,11 +259,11 @@ def test_the_real_file_gets_its_price(store, monkeypatch, tmp_path):
 
     def raw(symbol, start, end):
         asked.append(symbol)
-        return _frame(list(pd.bdate_range(start, "2026-12-18")), close=103.0)
+        return _frame(list(pd.bdate_range(start, "2026-12-18")), close=100.05)
     monkeypatch.setattr(data_engine, "_download_raw", raw)
     OU.OhlcvUpdate(["T", "U"]).run()
     df = pd.read_parquet(tmp_path / "T.parquet")
-    assert asked == ["T"] and df["Close"].iloc[-1] == 103.0
+    assert asked == ["T"] and df["Close"].iloc[-1] == 100.05
     assert df.index[-1].date() == D17, "nothing after the session"
 
 

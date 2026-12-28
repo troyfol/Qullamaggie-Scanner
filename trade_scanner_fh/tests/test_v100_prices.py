@@ -410,9 +410,11 @@ def test_a_dividend_on_a_filled_day_still_re_anchors(world, monkeypatch):
     r = DE.download_one("A", ask_again=[D21], filled_days=[D21])
     assert len(y.asked) == 2 and not r.was_incremental, "the full history was asked for"
     assert (read("A")["Close"] == 98.0).all() and r.settled_days == [D21]
-    # the same dividend on a day Yahoo itself had priced is old news
+    # On a day Yahoo itself had priced it is old news only once the older prices
+    # have it (10.0.2, BUG-10.0.1-04: it used to be skipped either way).
     save("B", frame(DAYS[:-1]))
     y.answers["B"] = real
+    assert not DE.download_one("B").was_incremental and (read("B")["Close"] == 98.0).all()
     assert DE.download_one("B").was_incremental
 
 

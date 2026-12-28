@@ -99,7 +99,8 @@ def test_null_resend_never_replaces_a_priced_cached_bar(
     """The bug itself. Before v8.0.1 the cached 09-23 Close of 100.0 became
     NaN in both modes."""
     store()
-    _serve(monkeypatch, nulls=["2026-09-23"])
+    # Within OHLCV_BASIS_TOL: 3% on every day would be another price basis (10.0.2).
+    _serve(monkeypatch, close=100.05, nulls=["2026-09-23"])
     kw = {"overwrite": True, "force_start": pd.Timestamp("2026-09-20").date()} \
         if overwrite else {}
     res = data_engine.download_one("T", **kw)

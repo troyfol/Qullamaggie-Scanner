@@ -736,8 +736,15 @@ MAX_MISSING_DAYS_FLAG = 5        # flag if > N trading days missing in a row
 # to fix; recency is ruled out too (median 345 bars after the ex-date, none
 # within 5, so the refetch-overlap window is not the mechanism).
 #
-# DO NOT REBUILD THESE TICKERS — it cannot help, exactly as with the four
-# already-known bad-at-source names. They are excluded at SCAN time only, so
+# 10.0.2 (BUG-10.0.1-05): that is one kind, prices converted twice. The other
+# kind was never converted: the older prices step by the INVERSE of the ratio,
+# as you would expect of an unadjusted split. Up to 10.0.1 it was neither held
+# out nor repaired. The update now converts a split that comes late
+# (`data_engine._basis_moved`), so what is listed of this kind is mostly wrong
+# at Yahoo itself (EMBJ's 4-for-1 of 2026-11-16).
+#
+# A REBUILD HELPS ONCE AT MOST: a ticker that is still listed after one is wrong
+# at the source, exactly as with the four already-known names. They are excluded at SCAN time only, so
 # downloads keep refreshing them and the exclusion reverses itself for free if
 # the upstream ever fixes the series.
 #
@@ -810,6 +817,10 @@ SPLIT_SEAM_WEAK_LOG_RATIO = 2.0 * math.log(SPLIT_SEAM_TOL)
 # not evidence of anything; MUD's x0.101 across a 1-for-10 is 30x its own noise
 # and is not in doubt. 3.0 sits in the empty space between the two populations.
 SPLIT_SEAM_MIN_ISOLATION = 3.0
+# 10.0.2: how many bars before the ex-date a change of basis is looked for too
+# (`data_engine._early_seam`). A refresh of the last days carries it back by at
+# most the refetch overlap or a short deep refresh.
+SPLIT_SEAM_EARLY_BARS = 10
 
 # Relative tolerance (% of the bar's own price level) before an OHLC bound
 # violation — High below Open/Low/Close, or Low above Open/Close — is treated
@@ -830,6 +841,11 @@ OHLC_INVARIANT_TOL_PCT = 0.1
 # (the one that matters most); there is no setting that restores the old
 # never-look-back behaviour, which was the bug.
 OHLCV_REFETCH_OVERLAP_DAYS = 5
+# 10.0.2: the days asked again show whether the cached prices are still on
+# Yahoo's basis (`data_engine._basis_moved`). The oldest of them may differ by
+# this much (as a log ratio) before that is looked into. Below the smallest
+# monthly fund payout (about 0.3%), above what a settled close is corrected by.
+OHLCV_BASIS_TOL = 0.001
 
 # How far BELOW the cached value a re-sent bar's Volume may fall before the
 # bar is rejected in favour of the cache (audit 2026-08-16, F5).

@@ -71,7 +71,7 @@ def test_a_priced_cached_bar_still_beats_a_lower_volume_resend(store, monkeypatc
     """The guard's own reason stays: settled volume is revised up, not down."""
     days = list(pd.bdate_range("2026-12-01", "2026-12-16"))
     store(dates=list(pd.bdate_range("2026-12-01", "2026-12-15")))
-    _provider(monkeypatch, days=days, close=101.0, volume=500_000.0)
+    _provider(monkeypatch, days=days, close=100.05, volume=500_000.0)
     data_engine.download_one("T")
     bar = _read(tmp_path).loc[pd.Timestamp(D15)]
     assert bar["Close"] == 100.0 and bar["Volume"] == 1_000_000.0
@@ -160,7 +160,7 @@ def test_only_a_stray_row_leaves_the_file_as_it_was(store, monkeypatch, tmp_path
 def test_rows_already_on_disk_are_never_removed(store, monkeypatch, tmp_path):
     """The never-shrink rule: the cap is on what comes in."""
     store(dates=list(pd.bdate_range("2026-12-01", "2026-12-17")), nulls=["2026-12-17"])
-    _provider(monkeypatch, days=list(pd.bdate_range("2026-12-01", "2026-12-16")))
+    _provider(monkeypatch, days=list(pd.bdate_range("2026-12-01", "2026-12-16")), close=100.0)
     res = data_engine.download_one("T", through=D16)
     assert res.status == "ok"
     assert _read(tmp_path).index.max() == pd.Timestamp(D17)

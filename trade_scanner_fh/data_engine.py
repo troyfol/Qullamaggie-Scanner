@@ -1543,6 +1543,119 @@ def _rescale_to(old_df: pd.DataFrame, new_df: pd.DataFrame,
     return out
 
 
+class BasisMove(NamedTuple):
+    """The cached closes up to `until` are on another price basis than Yahoo's."""
+    factor: float                   # Yahoo's close / the cached one
+    until: pd.Timestamp             # the last cached day on the old basis
+    days: int                       # how many of the days asked again show it
+
+
+def _basis_moved(old_df: Optional[pd.DataFrame], new_df: pd.DataFrame, last_date,
+                 filled_days=()) -> Optional[BasisMove]:
+    """10.0.2 (BUG-10.0.1-04, -06): have the cached prices missed a split or a
+    dividend, or taken one Yahoo has withdrawn since?
+
+    The update acts on a split or dividend dated after the last cached bar. One
+    that Yahoo sends late falls on a day the file already has (often as an empty
+    bar), and one it takes back leaves nothing to see at all: either way the
+    older prices stayed on the wrong basis for good, a false jump that no filter
+    can tell from a real one. ETHA's 1-for-3 of 2026-10-06 was one of 75.
+
+    What they have in common: Yahoo's closes for the days asked again differ
+    from the cached ones by ONE factor, from the oldest of those days on. Two
+    such days are proof. A single one counts when a split or dividend in the
+    answer explains its factor, or when its volume moved by the inverse factor
+    (JZ, whose split Yahoo withdrew together with the days around it); without
+    that it is one corrected print.
+
+    Left out: the last cached bar (still provisional) and days another source
+    filled (their closes differ a little by nature)."""
+    if (old_df is None or old_df.empty or new_df.empty
+            or "Close" not in old_df.columns or "Close" not in new_df.columns):
+        return None
+
+    def _closes(df: pd.DataFrame) -> pd.Series:
+        c = pd.to_numeric(_without_days(df, filled_days)["Close"], errors="coerce")
+        idx = pd.DatetimeIndex(c.index)
+        c.index = (idx.tz_localize(None) if idx.tz is not None else idx).normalize()
+        return c[c > 0]
+
+    old, new = _closes(old_df), _closes(new_df)
+    both = pd.concat([old[~old.index.duplicated(keep="last")].rename("old"),
+                      new[~new.index.duplicated(keep="last")].rename("new")],
+                     axis=1, join="inner").sort_index()
+    both = both[both.index < _naive_day(last_date)]
+    if both.empty:
+        return None
+    lr = np.log(both["new"] / both["old"])
+    first = float(lr.iloc[0])
+    if abs(first) <= config.OHLCV_BASIS_TOL:
+        return None
+    # How far apart the days of one basis may be: far less than the factor
+    # itself, so that a small dividend's days don't run into the days after it.
+    spread = max(min(0.002, abs(first) / 3), 0.02 * abs(first))
+    off = (lr - first).abs() > spread
+    n = int(off.to_numpy().argmax()) if off.any() else len(lr)
+    if (n < 2 and not _explained(first, both, new_df)
+            and not _volume_moved_too(first, both.index[0], old_df, new_df)):
+        return None
+    return BasisMove(float(np.exp(lr.iloc[:n].median())), both.index[n - 1], n)
+
+
+def _explained(log_factor: float, both: pd.DataFrame, new_df: pd.DataFrame) -> bool:
+    """Does a split or dividend in the answer, dated after the oldest common day,
+    move prices by this factor?"""
+    idx = pd.DatetimeIndex(new_df.index)
+    later = (idx.tz_localize(None) if idx.tz is not None else idx).normalize() > both.index[0]
+    close = float(both["new"].iloc[0])
+    wants = []
+    if "Stock Splits" in new_df.columns:
+        r = pd.to_numeric(new_df["Stock Splits"], errors="coerce")[later]
+        wants += [-np.log(float(x)) for x in r[r > 0]]
+    if "Dividends" in new_df.columns:
+        d = pd.to_numeric(new_df["Dividends"], errors="coerce")[later]
+        wants += [np.log(close / (close + float(x))) for x in d[d > 0]]
+    return any(abs(log_factor - w) <= 0.1 * abs(w) for w in wants if w)
+
+
+def _volume_moved_too(log_factor: float, day, old_df: pd.DataFrame,
+                      new_df: pd.DataFrame) -> bool:
+    """Did that day's volume move by the inverse of the price factor, as only a
+    split's does? Factors under 1.5 are left out: a volume is corrected by as much
+    every day."""
+    if abs(log_factor) < np.log(1.5):
+        return False
+
+    def _volume(df: pd.DataFrame) -> float:
+        if "Volume" not in df.columns:
+            return 0.0
+        idx = pd.DatetimeIndex(df.index)
+        at = (idx.tz_localize(None) if idx.tz is not None else idx).normalize() == day
+        v = pd.to_numeric(df["Volume"], errors="coerce")[at]
+        return float(v.iloc[-1]) if len(v) and v.iloc[-1] > 0 else 0.0
+
+    old, new = _volume(old_df), _volume(new_df)
+    return bool(old and new and abs(np.log(new / old) + log_factor) <= 0.1 * abs(log_factor))
+
+
+def _rescale_until(old_df: pd.DataFrame, move: BasisMove) -> pd.DataFrame:
+    """`old_df` with the bars up to `move.until` on Yahoo's price basis (for a
+    file whose history Yahoo no longer sends in full). A factor a dividend can't
+    explain is a split's, and that one moves the volume too."""
+    out = old_df.copy()
+    idx = pd.DatetimeIndex(out.index)
+    old = np.asarray((idx.tz_localize(None) if idx.tz is not None else idx).normalize()
+                     <= move.until)
+    for col in ("Open", "High", "Low", "Close"):
+        if col in out.columns:
+            out[col] = out[col].where(~old, out[col] * move.factor)
+    if "Volume" in out.columns and not 0.5 <= move.factor <= 1.1:
+        volume = out["Volume"].astype(float)
+        out["Volume"] = (volume.where(~old, volume / move.factor)
+                         .round().astype(old_df["Volume"].dtype))
+    return out
+
+
 def _read_or_none(path: Path) -> Optional[pd.DataFrame]:
     """The cached frame, or None when the file is missing or unreadable (then
     there is nothing to protect)."""
@@ -1708,14 +1821,29 @@ def download_one(
                 corp_action = ("dividend", unseen.loc[
                     unseen["Dividends"] != 0
                 ].index.tolist())
+        # 10.0.2: one that came late, or was taken back. `kept` is the frame the
+        # merge below needs anyway, so this costs no second read.
+        kept = moved = None
+        if corp_action is None and last_date is not None and not new_df.empty:
+            kept = _read_or_none(pq)
+            moved = _basis_moved(kept, new_df, last_date, filled_days)
+            if moved is not None:
+                corp_action = ("price basis", [moved.until])
         if corp_action is not None:
             kind, action_dates = corp_action
-            log.info(
-                "%s — %s detected on %s, re-downloading full history "
-                "(re-anchors the adjustment basis)",
-                symbol, kind,
-                ", ".join(str(d.date()) for d in action_dates),
-            )
+            if moved is not None:
+                log.info(
+                    "%s — cached prices up to %s are on another basis (Yahoo's are x%.4g on "
+                    "%d day(s)): a late or withdrawn split or dividend, re-downloading full "
+                    "history", symbol, moved.until.date(), moved.factor, moved.days,
+                )
+            else:
+                log.info(
+                    "%s — %s detected on %s, re-downloading full history "
+                    "(re-anchors the adjustment basis)",
+                    symbol, kind,
+                    ", ".join(str(d.date()) for d in action_dates),
+                )
             full_start = (
                 datetime.now() - timedelta(days=365 * config.OHLCV_HISTORY_YEARS)
             ).strftime("%Y-%m-%d")
@@ -1734,9 +1862,12 @@ def download_one(
                 result.history_kept = True
                 result.error_msg = (f"Yahoo sent {lost[1]:,} of the {lost[0]:,} cached days; "
                                     f"the cached history was kept")
-                ratios = (unseen["Stock Splits"] if "Stock Splits" in unseen.columns
-                          else pd.Series(dtype=float))
-                rescaled = _rescale_to(cached, new_df, float(ratios[ratios > 0].prod()))
+                if moved is not None:
+                    rescaled = _rescale_until(cached, moved)
+                else:
+                    ratios = (unseen["Stock Splits"] if "Stock Splits" in unseen.columns
+                              else pd.Series(dtype=float))
+                    rescaled = _rescale_to(cached, new_df, float(ratios[ratios > 0].prod()))
                 if rescaled is None:
                     # No day in common to take the factor from: mixing two
                     # price bases would fake a jump, so nothing is written.
@@ -1757,7 +1888,8 @@ def download_one(
         # Merge with existing cache if incremental
         prior_rows = None
         if last_date is not None and pq.exists():
-            old_df = rescaled if rescaled is not None else pd.read_parquet(pq)
+            old_df = (rescaled if rescaled is not None
+                      else kept if kept is not None else pd.read_parquet(pq))
             prior_rows = len(old_df)
             # v8.0.1: before either merge rule below — a null re-send must not
             # displace real cached prices, overwrite requested or not.
@@ -2582,12 +2714,17 @@ class SeamFinding(NamedTuple):
 
 def _seam_verdict(step: float, ratio: float) -> str:
     """Classify one ex-date's price step. ``UNADJUSTED`` when the step tracks
-    the split ratio, ``adjusted`` when it tracks 1.0, ``ambiguous`` when it is
-    near neither."""
+    the split ratio or its inverse, ``adjusted`` when it tracks 1.0,
+    ``ambiguous`` when it is near neither.
+
+    Both directions are wrong files (10.0.2, BUG-10.0.1-05). The older prices of
+    a 1-for-10 (ratio 0.1) that were never converted step UP x10, the inverse;
+    ones converted twice step down x0.1. Up to 10.0.1 only the second kind was
+    seen, so a file that had missed its split passed as fine."""
     if not (np.isfinite(step) and np.isfinite(ratio)) or step <= 0 or ratio <= 0:
         return "bad_price"
     tol = np.log(config.SPLIT_SEAM_TOL)
-    near_ratio = abs(np.log(step / ratio)) <= tol
+    near_ratio = min(abs(np.log(step / ratio)), abs(np.log(step * ratio))) <= tol
     near_one = abs(np.log(step)) <= tol
     if near_ratio and near_one:
         # The two hypotheses' tolerance bands OVERLAP whenever the ratio sits
@@ -2656,6 +2793,35 @@ def _step_isolation(close: pd.Series, pos: int, step: float,
     return abs(float(np.log(step))) / scale
 
 
+def _early_seam(close: pd.Series, pos: int, ratio: float):
+    """``(step, "UNADJUSTED", level, isolation)`` when the prices change basis a
+    few bars BEFORE the ex-date at ``pos``, else None (10.0.2, BUG-10.0.1-05).
+
+    A refresh of the last days only brought those over to the new basis and left
+    the older ones: NBIZ's 1-for-4 of 2026-09-22 steps x3.8 on 09-18. More bars
+    are looked at than for the ex-date itself, so more is asked of them: a ratio
+    no ordinary day reaches, a level that stays, and a step that stands out."""
+    if abs(np.log(ratio)) < config.SPLIT_SEAM_WEAK_LOG_RATIO:
+        return None
+    first = max(0, pos - config.SPLIT_SEAM_EARLY_BARS - 1)
+    seg = close.iloc[first:pos].dropna()
+    seg = seg[seg > 0]
+    tol = np.log(config.SPLIT_SEAM_TOL)
+    for (_, a), (ts, b) in zip(seg.iloc[:-1].items(), seg.iloc[1:].items()):
+        step = float(b) / float(a)
+        if abs(np.log(step * ratio)) > tol:
+            continue
+        at = close.index.get_loc(ts)
+        level = _level_ratio(close, at, config.SPLIT_SEAM_LEVEL_BARS)
+        # Twice the room of the step: a price often falls on after a reverse split.
+        if not (np.isfinite(level) and abs(np.log(level * ratio)) <= 2 * tol):
+            continue
+        isolation = _step_isolation(close, at, step)
+        if isolation >= config.SPLIT_SEAM_MIN_ISOLATION:
+            return step, "UNADJUSTED", level, isolation
+    return None
+
+
 def find_seams_in_frame(symbol: str, df: pd.DataFrame) -> list[SeamFinding]:
     """Seam findings for one already-loaded OHLCV frame.
 
@@ -2692,6 +2858,17 @@ def find_seams_in_frame(symbol: str, df: pd.DataFrame) -> list[SeamFinding]:
     splits = pd.to_numeric(df["Stock Splits"], errors="coerce").fillna(0.0)
     n = len(df)
     out: list[SeamFinding] = []
+    empty = close.isna().to_numpy()
+
+    def _priced(i: int, way: int) -> int:
+        """The bar at ``i``, or the nearest one before (-1) or after (+1) it that
+        is not empty: the ex-date's own bar often is (EMBJ's 4-for-1 of
+        2026-11-16), and the step across it is the one to judge."""
+        for k in range(config.SPLIT_SEAM_LEVEL_BARS):
+            j = i + way * k
+            if 0 <= j < n and not empty[j]:
+                return j
+        return i
 
     def _step(a: int, b: int) -> float:
         """Close ratio between bar ``a`` and bar ``b``, or NaN if unusable."""
@@ -2712,7 +2889,9 @@ def find_seams_in_frame(symbol: str, df: pd.DataFrame) -> list[SeamFinding]:
         # basis exactly on the stamped ex-date: GTIC's 1-for-100 leaves the
         # ex-date bar on the old basis and steps the session after. Checking
         # only pos-1 -> pos would read that file as cleanly adjusted.
-        candidates = [_step(pos - 1, pos), _step(pos, pos + 1)]
+        here = _priced(pos, +1)
+        candidates = [_step(_priced(pos - 1, -1), here),
+                      _step(here, _priced(here + 1, +1))]
         verdicts = [(_seam_verdict(s, r), s) for s in candidates
                     if np.isfinite(s)]
         if not verdicts:
@@ -2726,6 +2905,10 @@ def find_seams_in_frame(symbol: str, df: pd.DataFrame) -> list[SeamFinding]:
         else:
             verdict, step = "ambiguous", verdicts[0][1]
 
+        early = None if verdict == "UNADJUSTED" else _early_seam(close, pos, r)
+        if early is not None:
+            out.append(SeamFinding(symbol, ts, r, *early))
+            continue
         level = _level_ratio(close, pos, config.SPLIT_SEAM_LEVEL_BARS)
         isolation = float("nan")
         if verdict == "UNADJUSTED":
@@ -2869,7 +3052,9 @@ def rebuild_split_seam_skip(
     lines = [
         "# GENERATED by data_engine.rebuild_split_seam_skip() — do not hand-edit.",
         "# Tickers whose cached price series is discontinuous at a split ex-date.",
-        "# Source defect (a fresh pull reproduces it) — DO NOT REBUILD THESE.",
+        "# A rebuild helps when the older prices were never converted (they step by",
+        "# the inverse of the split ratio). A ticker that is still listed after one",
+        "# is wrong at the source: DO NOT REBUILD it again.",
         "# Excluded at scan time only; downloads keep refreshing them.",
         "# TICKER<TAB>newest seam ex-date. The scan drops a ticker only when",
         "# that date can actually reach the window it is scanning.",
